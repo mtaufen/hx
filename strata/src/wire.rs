@@ -33,6 +33,17 @@ pub struct WireStats {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum WireIntegrityMode {
+    /// Compute / verify both per-node canonical BLAKE3 Merkle root and whole-frame BLAKE3 MAC.
+    FullMerkleAndMac,
+    /// Compute / verify whole-frame BLAKE3 MAC only (skips per-node Merkle hashing).
+    MacOnly,
+    /// Skip all BLAKE3 cryptographic hashing (zero-filled 64B trailer on export;
+    /// still enforces magic, bounds, symbols, and O(N) Anti-DAG-Bomb validation on import).
+    NoHash,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum WireError {
     BadMagic,
     Truncated,
@@ -1741,16 +1752,17 @@ fn intern_slice_range(syms: &mut SymbolTable, bytes: &[u8], pos: usize, slen: us
     syms.intern(&bytes[pos..pos + slen])
 }
 
-/// Export canonical wire bytes (`STRATA01`) from `(arena, syms, root_slot, root_val)`.
-/// Performs canonical post-order cloning so:
-/// 1. Every `Ref44` points strictly backward.
-/// 2. Representation is 100% canonical.
-/// 3. Final frame carries both BLAKE3 `merkle_root` and whole-frame BLAKE3 integrity digest!
-pub fn export_wire(
+/// Export canonical wire bytes (`STRATA01`) from `(arena, syms, root_slot, root_val)`
+/// with configurable `WireIntegrityMode`:
+/// - `FullMerkleAndMac`: canonical clone + per-node BLAKE3 Merkle root + whole-frame BLAKE3 MAC.
+/// - `MacOnly`: canonical clone + whole-frame BLAKE3 MAC (Merkle slot zeroed).
+/// - `NoHash`: canonical clone only (64B integrity trailer zeroed; zero cryptographic hashing).
+pub fn export_wire_with_mode(
     src: &Arena,
     src_syms: &SymbolTable,
     root_slot: usize,
     root_val: Val64,
+    mode: WireIntegrityMode,
 ) -> Option<Vec<u8>>
     requires
         src.wf(),
@@ -1769,8 +1781,13 @@ pub fn export_wire(
     dst.write_word_mutable(trailer_slot, trailer_val.raw);
     dst.freeze();
 
-    let mut cache = MerkleCache::new();
-    let mroot = merkle_hash_val(&dst, &dst_syms, trailer_slot, trailer_val, &mut cache, 0)?;
+    let mroot: Digest32 = match mode {
+        WireIntegrityMode::FullMerkleAndMac => {
+            let mut cache = MerkleCache::new();
+            merkle_hash_val(&dst, &dst_syms, trailer_slot, trailer_val, &mut cache, 0)?
+        },
+        WireIntegrityMode::MacOnly | WireIntegrityMode::NoHash => [0u8; 32],
+    };
 
     let word_cnt = dst.len();
     let sym_cnt_usize = dst_syms.symbols.len();
@@ -1831,21 +1848,68 @@ pub fn export_wire(
     push_u64_wire(&mut out, word_cnt as u64);
     push_words_le_bulk(&mut out, dst.words.as_slice());
 
-    // Merkle root (32B)
+    // Merkle root (32B, or zeroed if skipped)
     push_bytes_slice(&mut out, &mroot);
 
-    // Whole-frame BLAKE3 integrity digest (32B, SIMD-accelerated when simd-blake3 is active)
+    // Whole-frame BLAKE3 integrity digest (32B, or zeroed if NoHash)
     if out.len() >= usize::MAX { return None; }
-    let frame_hash = fast_blake3_hash(out.as_slice());
+    let frame_hash: Digest32 = match mode {
+        WireIntegrityMode::FullMerkleAndMac | WireIntegrityMode::MacOnly => {
+            fast_blake3_hash(out.as_slice())
+        },
+        WireIntegrityMode::NoHash => [0u8; 32],
+    };
     if out.len() > usize::MAX - 32 { return None; }
     push_bytes_slice(&mut out, &frame_hash);
     Some(out)
 }
 
-fn decode_wire_impl(
+/// Export canonical wire bytes (`STRATA01`) with full BLAKE3 Merkle root and whole-frame MAC.
+pub fn export_wire(
+    src: &Arena,
+    src_syms: &SymbolTable,
+    root_slot: usize,
+    root_val: Val64,
+) -> Option<Vec<u8>>
+    requires
+        src.wf(),
+        src_syms.wf(),
+{
+    export_wire_with_mode(src, src_syms, root_slot, root_val, WireIntegrityMode::FullMerkleAndMac)
+}
+
+/// Export canonical wire bytes (`STRATA01`) with whole-frame BLAKE3 MAC only (skips per-node Merkle hashing).
+pub fn export_wire_mac_only(
+    src: &Arena,
+    src_syms: &SymbolTable,
+    root_slot: usize,
+    root_val: Val64,
+) -> Option<Vec<u8>>
+    requires
+        src.wf(),
+        src_syms.wf(),
+{
+    export_wire_with_mode(src, src_syms, root_slot, root_val, WireIntegrityMode::MacOnly)
+}
+
+/// Export canonical wire bytes (`STRATA01`) with no cryptographic hashing (skips both Merkle root and frame MAC).
+pub fn export_wire_no_hash(
+    src: &Arena,
+    src_syms: &SymbolTable,
+    root_slot: usize,
+    root_val: Val64,
+) -> Option<Vec<u8>>
+    requires
+        src.wf(),
+        src_syms.wf(),
+{
+    export_wire_with_mode(src, src_syms, root_slot, root_val, WireIntegrityMode::NoHash)
+}
+
+pub fn decode_wire_with_mode(
     bytes: &[u8],
     budget: WireBudget,
-    verify_merkle: bool,
+    mode: WireIntegrityMode,
 ) -> Result<(Arena, SymbolTable, usize, Val64, Digest32, WireStats), WireError> {
     if bytes.len() < 8 + 4 + 8 + 64 {
         return Err(WireError::Truncated);
@@ -1861,21 +1925,32 @@ fn decode_wire_impl(
         m = m + 1;
     }
 
-    // Verify whole-frame BLAKE3 integrity digest (zero-copy prefix slice!)
     let payload_end = bytes.len() - 32;
-    let expected_mac = fast_blake3_hash_prefix(bytes, payload_end);
-    let mut mi: usize = 0;
-    while mi < 32
-        invariant
-            mi <= 32,
-            payload_end + 32 == bytes@.len(),
-            bytes@.len() <= usize::MAX,
-        decreases 32 - mi,
-    {
-        if bytes[payload_end + mi] != expected_mac[mi] {
-            return Err(WireError::IntegrityMismatch);
+    let verify_mac = match mode {
+        WireIntegrityMode::FullMerkleAndMac | WireIntegrityMode::MacOnly => true,
+        WireIntegrityMode::NoHash => false,
+    };
+    let verify_merkle = match mode {
+        WireIntegrityMode::FullMerkleAndMac => true,
+        WireIntegrityMode::MacOnly | WireIntegrityMode::NoHash => false,
+    };
+
+    if verify_mac {
+        // Verify whole-frame BLAKE3 integrity digest (zero-copy prefix slice!)
+        let expected_mac = fast_blake3_hash_prefix(bytes, payload_end);
+        let mut mi: usize = 0;
+        while mi < 32
+            invariant
+                mi <= 32,
+                payload_end + 32 == bytes@.len(),
+                bytes@.len() <= usize::MAX,
+            decreases 32 - mi,
+        {
+            if bytes[payload_end + mi] != expected_mac[mi] {
+                return Err(WireError::IntegrityMismatch);
+            }
+            mi = mi + 1;
         }
-        mi = mi + 1;
     }
 
     let mut pos: usize = 8;
@@ -1964,7 +2039,7 @@ pub fn decode_wire_checked(
     bytes: &[u8],
     budget: WireBudget,
 ) -> Result<(Arena, SymbolTable, usize, Val64, Digest32, WireStats), WireError> {
-    decode_wire_impl(bytes, budget, true)
+    decode_wire_with_mode(bytes, budget, WireIntegrityMode::FullMerkleAndMac)
 }
 
 /// Fast wire decoder: verifies Magic, whole-frame BLAKE3 MAC, SymbolTable, and full Anti-DAG-Bomb
@@ -1974,7 +2049,16 @@ pub fn decode_wire_mac_only(
     bytes: &[u8],
     budget: WireBudget,
 ) -> Result<(Arena, SymbolTable, usize, Val64, Digest32, WireStats), WireError> {
-    decode_wire_impl(bytes, budget, false)
+    decode_wire_with_mode(bytes, budget, WireIntegrityMode::MacOnly)
+}
+
+/// Zero-hash wire decoder: skips all BLAKE3 hashing while still enforcing Magic, bounds,
+/// SymbolTable uniqueness, and full O(N) Anti-DAG-Bomb structural validation (`validate_wire_dag`).
+pub fn decode_wire_no_hash(
+    bytes: &[u8],
+    budget: WireBudget,
+) -> Result<(Arena, SymbolTable, usize, Val64, Digest32, WireStats), WireError> {
+    decode_wire_with_mode(bytes, budget, WireIntegrityMode::NoHash)
 }
 
 /// Vacuum (and optionally cryptographically wipe) an Arena + SymbolTable into a fresh compact frozen Arena.

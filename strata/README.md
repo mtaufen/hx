@@ -1,6 +1,6 @@
 # STRATA
 
-> **AI Disclosure:** This project—including its architecture synthesis, Rust implementation, Verus formal specifications and proofs, integration tests, benchmarks, and documentation—was designed and authored with AI assistance (Shelley). All machine-checked invariants were verified with Verus (`verus --crate-type=lib src/lib.rs --triggers-mode silent`: 536 verified functions/lemmas in `strata`, 0 errors) and all runtime tests were executed with `cargo test` (8 integration tests passing).
+> **AI Disclosure:** This project—including its architecture synthesis, Rust implementation, Verus formal specifications and proofs, integration tests, benchmarks, and documentation—was designed and authored with AI assistance (Shelley). All machine-checked invariants were verified with Verus (`verus --crate-type=lib src/lib.rs --triggers-mode silent`: 547 verified functions/lemmas in `strata`, 0 errors) and all runtime tests were executed with `cargo test` (8 integration tests passing).
 
 **STRATA** is a formally verified, memory-efficient, hybrid mutable/persistent data-structure engine and self-describing canonical wire format implemented in Rust and proved with [Verus](https://github.com/verus-lang/verus). It combines O(1) in-place transient mutation, persistent copy-on-write (CoW) snapshots, cryptographic secure deletion and vacuum compaction, incremental canonical BLAKE3 Merkle hashing, and an anti-DAG-bomb wire protocol.
 
@@ -37,9 +37,12 @@
 5. **Richer Programming-Language Core Types**
    - Supports `Nil`, `Bool`, `F64`, `I48`/`I64`, `U64`, `Dec128`, arbitrary-precision `BigInt`, `Str`, `Bin`, `Vec` (16-way trie), `Map` (16-way CHAMP HAMT), `Record` + interned `Shape` (binary-searched sorted symbol IDs enabling O(1) slot updates), `Set`, `Variant`, `OrderedMap`, and O(1) zero-copy `SliceView`s.
 
-6. **Self-Describing Wire Format (`STRATA01`) with Anti-DAG-Bomb Verification**
-   - `export_wire` performs a canonical post-order clone so every `Ref44` points **strictly backward** (`target < cur_node_addr`), strips dead CoW slack, materializes slices (preventing secret prefix/suffix retention leaks), and appends both a canonical BLAKE3 Merkle root and a whole-frame BLAKE3 integrity digest.
-   - `validate_wire_dag` verifies acyclicity (strictly backward refs) and computes bottom-up saturating `expanded_nodes` and `max_depth` in one linear pass over the wire words, rejecting exponential DAG bombs and depth bombs before decoding.
+6. **Self-Describing Wire Format (`STRATA01`) with Anti-DAG-Bomb Verification & Selectable Hashing**
+   - `export_wire` performs a canonical post-order clone so every `Ref44` points **strictly backward** (`target < cur_node_addr`), strips dead CoW slack, materializes slices (preventing secret prefix/suffix retention leaks), and supports three `WireIntegrityMode` tiers:
+     - `FullMerkleAndMac` (`export_wire` / `import_wire`): canonical BLAKE3 Merkle root + whole-frame BLAKE3 MAC.
+     - `MacOnly` (`export_wire_mac_only` / `import_wire_mac_only`): whole-frame SIMD BLAKE3 MAC only (skips per-node Merkle hashing; `FullMerkleAndMac` import rejects `MacOnly` frames with `MerkleMismatch`).
+     - `NoHash` (`export_wire_no_hash` / `import_wire_no_hash`): zero cryptographic hashing for trusted transports/storage (`FullMerkleAndMac`/`MacOnly` imports reject `NoHash` frames with `IntegrityMismatch`).
+   - `validate_wire_dag` runs in **all** modes, verifying acyclicity (strictly backward refs) and computing bottom-up saturating `expanded_nodes` and `max_depth` in one linear pass over the wire words to reject exponential DAG bombs and depth bombs before decoding.
 
 ---
 
@@ -58,8 +61,8 @@
 | `src/hamt.rs` | 16-way hybrid CHAMP HAMT (`KIND_MAP`) with verified `popcount16`/`mask_index`, in-place mutable overwrites, frozen CoW, singleton branch collapse on delete, and secure deletion |
 | `src/vec_trie.rs` | 16-way Vector Trie (`KIND_VEC`) with pre-sized transient leaf/internal nodes, O(N) bottom-up `vec_from_slice`, and flattened O(1) `SliceView` (`KIND_SLICE_VIEW`) over `Vec`/`Str`/`Bin` |
 | `src/merkle.rs` | Representation-independent canonical BLAKE3 Merkle hashing (O(N) range-aware DFS for `Vec`/`SliceView`, structural `DOM_MAP` for HAMTs) with O(1) open-addressed `MerkleCache` |
-| `src/wire.rs` | Canonical post-order `canonical_clone_val`, `vacuum_arena`, bulk LE `STRATA01` `export_wire` / `decode_wire_checked` / `decode_wire_mac_only`, and O(N) `validate_wire_dag` |
-| `src/strata.rs` | High-level `StrataStore` and `StrataRef` ergonomic API (including `vec_from_slice` and `import_wire_mac_only`) |
+| `src/wire.rs` | Canonical post-order `canonical_clone_val`, `vacuum_arena`, bulk LE `STRATA01` `export_wire*` / `decode_wire*` (`WireIntegrityMode`: `FullMerkleAndMac`, `MacOnly`, `NoHash`), and O(N) `validate_wire_dag` |
+| `src/strata.rs` | High-level `StrataStore` and `StrataRef` ergonomic API (including `vec_from_slice` and `export_wire_{mac_only,no_hash}` / `import_wire_{mac_only,no_hash}`) |
 
 ### Typical Lifecycle
 
@@ -143,7 +146,7 @@ fn example() {
 
 ## Formal Proofs & Verification Scope
 
-`verus --crate-type=lib src/lib.rs --triggers-mode silent` discharges **536 verified items (0 errors)** in `strata` (and `cargo verus verify` verifies `vstd` + `strata`).
+`verus --crate-type=lib src/lib.rs --triggers-mode silent` discharges **547 verified items (0 errors)** in `strata` (and `cargo verus verify` verifies `vstd` + `strata`).
 
 ### Formally Proved in Verus
 
@@ -193,24 +196,28 @@ cargo run --release
 
 ### 1. Small Structured RPC Payload (~9 fields + 3 tags)
 
-Wire sizes: **Proto3** `116 B` | **JSON** `291 B` | **STRATA** `491 B` (includes 32 B Merkle root + 32 B frame MAC + symbol table)
+Wire sizes: **Proto3** `116 B` | **JSON** `291 B` | **STRATA** `491 B` (includes 64 B MAC/Merkle trailer + symbol table)
 
 | Benchmark | Time/op | Notes |
 |---|---:|---|
-| Raw construct `TelemetryEvent` struct | **112.8 ns** | Native Rust heap fields |
-| Raw clone `TelemetryEvent` struct | **94.4 ns** | Deep heap clone |
-| STRATA build record only (in-memory) | 1.09 µs | Arena alloc, no wire/Merkle |
-| Proto3 encode (`prost` struct) | **96.0 ns** | 116 B |
-| JSON serialize (typed struct) | 430.1 ns | 291 B |
-| STRATA `export_wire` only (from store) | 6.56 µs | Canonical clone + 2× BLAKE3 |
-| STRATA build + `export_wire` | 7.73 µs | 491 B |
-| Proto3 decode (`prost` struct) | **301.0 ns** | Requires compiled schema |
-| JSON deserialize (typed struct) | 963.5 ns | Requires Rust type |
-| JSON deserialize (dynamic `Value`) | 1.52 µs | Self-describing DOM |
-| STRATA `import_wire` (MAC+DAG+Merkle) | 5.24 µs | Self-describing + verified |
-| Raw struct field read (`ev.region`) | **0.7 ns** | Compile-time struct offset |
-| JSON `Value::get("region")` | 15.8 ns | Map lookup |
-| STRATA `record_get(b"region")` | 27.2 ns | Binary-search shape + O(1) slot |
+| Raw construct `TelemetryEvent` struct | **141.8 ns** | Native Rust heap fields |
+| Raw clone `TelemetryEvent` struct | **91.2 ns** | Deep heap clone |
+| STRATA build record only (in-memory) | 925.6 ns | Arena alloc, no wire/Merkle |
+| Proto3 encode (`prost` struct) | **88.1 ns** | 116 B |
+| JSON serialize (typed struct) | 373.1 ns | 291 B |
+| STRATA `export_wire_no_hash` (from store) | **1.23 µs** | Canonical clone only (no BLAKE3) |
+| STRATA `export_wire_mac_only` (from store) | 1.81 µs | Canonical clone + 1× frame MAC |
+| STRATA `export_wire` only (from store) | 6.18 µs | Canonical clone + 2× BLAKE3 |
+| STRATA build + `export_wire` | 7.57 µs | 491 B |
+| Proto3 decode (`prost` struct) | **275.3 ns** | Requires compiled schema |
+| JSON deserialize (typed struct) | 810.6 ns | Requires Rust type |
+| STRATA `import_wire_no_hash` (small) | **836.0 ns** | Self-describing + DAG check (no BLAKE3) |
+| STRATA `import_wire_mac_only` (small) | 1.47 µs | MAC + DAG check (no Merkle) |
+| JSON deserialize (dynamic `Value`) | 1.81 µs | Self-describing DOM |
+| STRATA `import_wire` (MAC+DAG+Merkle) | 5.87 µs | Self-describing + full Merkle verified |
+| Raw struct field read (`ev.region`) | **0.8 ns** | Compile-time struct offset |
+| JSON `Value::get("region")` | 19.0 ns | Map lookup |
+| STRATA `record_get(b"region")` | 24.5 ns | Binary-search shape + O(1) slot |
 
 ### 2. Medium Heterogeneous Document (50 events + 100-entry quota map)
 
@@ -218,19 +225,22 @@ Wire sizes: **Proto3** `7,791 B` | **JSON** `16,550 B` | **STRATA** `16,881 B`
 
 | Benchmark | Time/op | Notes |
 |---|---:|---|
-| Raw construct `ConfigBundle` struct | 19.42 µs | 50 `Vec` structs + 100-entry `HashMap` |
-| Raw clone `ConfigBundle` struct | 14.01 µs | Deep heap clone |
-| Proto3 encode (bundle) | **6.58 µs** | |
-| JSON serialize (bundle) | 15.46 µs | |
-| STRATA `export_wire` (bundle) | 297.46 µs | Includes canonical HAMT + BLAKE3 Merkle |
-| Proto3 decode (`prost` struct) | 33.55 µs | |
-| JSON deserialize (`Value` DOM) | 102.22 µs | |
-| STRATA `validate_wire_dag` only (bundle) | **8.79 µs** | Linear DAG-bomb + cycle check (no hashing) |
-| STRATA `import_wire_mac_only` (bundle) | **13.64 µs** | **7.5× faster than JSON DOM, 2.5× faster than Proto3** (MAC + DAG check) |
-| STRATA `import_wire` (bundle) | 247.87 µs | MAC + DAG + full per-node BLAKE3 Merkle re-hash |
-| Raw `HashMap::get("tenant_0055")` | **16.3 ns** | SipHash `std::collections::HashMap` |
-| JSON `Value` map lookup (`"tenant_0055"`) | 49.4 ns | |
-| STRATA HAMT `map_get("tenant_0055")` | 135.3 ns | XXH32 + 16-way CHAMP |
+| Raw construct `ConfigBundle` struct | 19.35 µs | 50 `Vec` structs + 100-entry `HashMap` |
+| Raw clone `ConfigBundle` struct | 15.05 µs | Deep heap clone |
+| Proto3 encode (bundle) | **7.11 µs** | |
+| JSON serialize (bundle) | 17.06 µs | |
+| STRATA `export_wire_no_hash` (bundle) | **47.78 µs** | Canonical clone only (no BLAKE3) |
+| STRATA `export_wire_mac_only` (bundle) | 52.11 µs | Canonical clone + frame MAC |
+| STRATA `export_wire` (bundle) | 334.71 µs | Includes canonical HAMT + BLAKE3 Merkle |
+| Proto3 decode (`prost` struct) | 38.03 µs | |
+| JSON deserialize (`Value` DOM) | 106.80 µs | |
+| STRATA `validate_wire_dag` only (bundle) | **9.78 µs** | Linear DAG-bomb + cycle check (no hashing) |
+| STRATA `import_wire_no_hash` (bundle) | **10.28 µs** | **10.4× faster than JSON DOM, 3.7× faster than Proto3** (DAG check, no BLAKE3) |
+| STRATA `import_wire_mac_only` (bundle) | 14.15 µs | **7.5× faster than JSON DOM, 2.7× faster than Proto3** (MAC + DAG check) |
+| STRATA `import_wire` (bundle) | 280.52 µs | MAC + DAG + full per-node BLAKE3 Merkle re-hash |
+| Raw `HashMap::get("tenant_0055")` | **18.5 ns** | SipHash `std::collections::HashMap` |
+| JSON `Value` map lookup (`"tenant_0055"`) | 51.9 ns | |
+| STRATA HAMT `map_get("tenant_0055")` | 145.8 ns | XXH32 + 16-way CHAMP |
 
 ### 3. Large Numeric Vector (5,000 `i64`s)
 
@@ -238,59 +248,62 @@ Wire sizes: **Proto3** `13,745 B` | **JSON** `29,177 B` | **STRATA** `45,566 B`
 
 | Benchmark | Time/op | Notes |
 |---|---:|---|
-| Raw build 5,000-elem `Vec<i64>` | **5.85 µs** | Contiguous heap `Vec` |
-| STRATA `vec_from_slice` (5,000-elem) | **54.42 µs** | Bottom-up 16-way bulk builder |
-| STRATA build 5,000-elem vec (transient) | 147.38 µs | 16-way trie in-place push |
-| Proto3 encode (5,000 packed varints) | **24.26 µs** | |
-| JSON serialize (5,000 ints) | 31.35 µs | |
-| STRATA `export_wire` (5,000-elem vec) | 780.72 µs | |
-| Proto3 decode (5,000 packed varints) | **16.01 µs** | |
-| STRATA `import_wire_mac_only` (5k vec) | **41.11 µs** | **Faster than JSON deserialize** (MAC + DAG check) |
-| JSON deserialize (5,000 ints, typed) | 49.44 µs | |
-| STRATA `import_wire` (5,000-elem vec) | 677.27 µs | Full 5,000-leaf Merkle re-hash |
-| Raw `Vec<i64>[3742]` index | **0.9 ns** | O(1) pointer offset |
-| JSON `Value["values"][3742]` | 8.6 ns | |
-| STRATA `vec_get(3742)` on 5,000-elem trie | 20.5 ns | Depth-3 trie traversal |
+| Raw build 5,000-elem `Vec<i64>` | **6.70 µs** | Contiguous heap `Vec` |
+| STRATA `vec_from_slice` (5,000-elem) | **55.99 µs** | Bottom-up 16-way bulk builder |
+| STRATA build 5,000-elem vec (transient) | 153.71 µs | 16-way trie in-place push |
+| Proto3 encode (5,000 packed varints) | **26.90 µs** | |
+| JSON serialize (5,000 ints) | 35.38 µs | |
+| STRATA `export_wire_no_hash` (5k vec) | **162.41 µs** | Canonical clone only (no BLAKE3) |
+| STRATA `export_wire_mac_only` (5k vec) | 173.72 µs | Canonical clone + frame MAC |
+| STRATA `export_wire` (5,000-elem vec) | 845.42 µs | Canonical clone + Merkle + MAC |
+| Proto3 decode (5,000 packed varints) | **20.54 µs** | |
+| STRATA `import_wire_no_hash` (5k vec) | **32.17 µs** | **1.6× faster than JSON deserialize** (DAG check, no BLAKE3) |
+| STRATA `import_wire_mac_only` (5k vec) | 40.99 µs | **Faster than JSON deserialize** (MAC + DAG check) |
+| JSON deserialize (5,000 ints, typed) | 51.87 µs | |
+| STRATA `import_wire` (5,000-elem vec) | 732.65 µs | Full 5,000-leaf Merkle re-hash |
+| Raw `Vec<i64>[3742]` index | **0.8 ns** | O(1) pointer offset |
+| JSON `Value["values"][3742]` | 9.2 ns | |
+| STRATA `vec_get(3742)` on 5,000-elem trie | 22.3 ns | Depth-3 trie traversal |
 
 ### 4. Mutation, Snapshots & Structural Sharing (1,000-key Map & Record updates)
 
 | Benchmark | Time/op | Notes |
 |---|---:|---|
-| Raw `HashMap::insert` (in-place) | **43.5 ns** | Mutates existing `HashMap` |
-| STRATA transient `map_set` (in-place) | 101.7 ns | 0 arena growth (`4591 -> 4591` words) |
-| STRATA frozen `map_set` (CoW snapshot) | **557.7 ns** | Preserves prior snapshot in $O(\log_{16} N)$ |
-| JSON `Value::clone` + 1 key update | 28.55 µs | Full $O(N)$ deep clone |
-| Raw `HashMap::clone` + 1 key update | 29.38 µs | Full $O(N)$ table + key clone |
-| Proto3 clone + 1 key update + encode | 51.35 µs | 1,000-entry map snapshot + wire |
-| STRATA 100 CoW snapshots (1,000-key map) | **73.69 µs** | **+388 B/snapshot** (`+38,896 B` total); **76× faster** than `HashMap` clone |
-| Raw 100 `HashMap` snapshots (clone+upd) | 5.62 ms | Full clone × 100 maps |
-| Raw struct field write (`raw_ev.id = x`) | **0.8 ns** | In-place field write |
-| STRATA transient `record_set` (in-place) | 38.3 ns | 0 arena allocs |
-| STRATA frozen `record_set` (CoW) | **77.8 ns** | O(1) 6-word CoW, shares `Shape` |
-| Raw struct clone + 1 field write | 104.7 ns | Deep heap clone of `String`/`Vec` fields |
+| Raw `HashMap::insert` (in-place) | **40.8 ns** | Mutates existing `HashMap` |
+| STRATA transient `map_set` (in-place) | 83.5 ns | 0 arena growth (`4591 -> 4591` words) |
+| STRATA frozen `map_set` (CoW snapshot) | **521.9 ns** | Preserves prior snapshot in $O(\log_{16} N)$ |
+| JSON `Value::clone` + 1 key update | 22.95 µs | Full $O(N)$ deep clone |
+| Raw `HashMap::clone` + 1 key update | 30.52 µs | Full $O(N)$ table + key clone |
+| Proto3 clone + 1 key update + encode | 48.02 µs | 1,000-entry map snapshot + wire |
+| STRATA 100 CoW snapshots (1,000-key map) | **54.07 µs** | **+388 B/snapshot** (`+38,896 B` total); **87× faster** than `HashMap` clone |
+| Raw 100 `HashMap` snapshots (clone+upd) | 4.71 ms | Full clone × 100 maps |
+| Raw struct field write (`raw_ev.id = x`) | **0.7 ns** | In-place field write |
+| STRATA transient `record_set` (in-place) | 23.4 ns | 0 arena allocs |
+| STRATA frozen `record_set` (CoW) | **57.7 ns** | O(1) 6-word CoW, shares `Shape` |
+| Raw struct clone + 1 field write | 95.4 ns | Deep heap clone of `String`/`Vec` fields |
 
 ### 5. O(1) `SliceView`, Incremental Merkle Hashing & DAG-Bomb Defense
 
 | Benchmark | Time/op | Notes |
 |---|---:|---|
-| Raw `&[i64]` slice borrow `[2500..3500]` | **1.0 ns** | O(1) borrowed fat pointer |
-| STRATA `slice(big_vec, 2500, 1000)` | **28.6 ns** | O(1) owned 3-word `SliceView` |
-| Raw `Vec::to_vec` copy `[2500..3500]` | 110.8 ns | $O(K)$ heap memcpy (8 KB) |
-| JSON copy + serialize 1,000-elem slice | 4.71 µs | $O(K)$ copy + format |
-| JSON serialize + BLAKE3 (256-key map) | 7.75 µs | `BTreeMap` sorted + full re-hash |
-| STRATA cold `merkle_hash` (256-key map) | 109.14 µs | Full HAMT traversal + sort |
-| STRATA incremental `merkle_hash` (1-key CoW) | **2.90 µs** | **37.6× faster** than cold (**2.7× faster than JSON+BLAKE3**); reuses 346 cached subtrees |
-| JSON serialize + BLAKE3 (50-event map) | 20.34 µs | 16,550 B full re-hash |
-| STRATA cold `merkle_hash` (50-event map) | 205.56 µs | Hashes all 50 event subtrees |
-| STRATA incremental `merkle_hash` (50-event, 1 edit) | **5.29 µs** | **38.9× faster** than cold (**3.8× faster than JSON+BLAKE3**); skips 49/50 frozen subtrees |
-| STRATA reject $2^{22}$ DAG bomb (`validate_wire_dag`) | **405.2 ns** | Rejects 4.19M virtual nodes in 70 words |
+| Raw `&[i64]` slice borrow `[2500..3500]` | **0.9 ns** | O(1) borrowed fat pointer |
+| STRATA `slice(big_vec, 2500, 1000)` | **26.6 ns** | O(1) owned 3-word `SliceView` |
+| Raw `Vec::to_vec` copy `[2500..3500]` | 110.7 ns | $O(K)$ heap memcpy (8 KB) |
+| JSON copy + serialize 1,000-elem slice | 4.84 µs | $O(K)$ copy + format |
+| JSON serialize + BLAKE3 (256-key map) | 8.50 µs | `BTreeMap` sorted + full re-hash |
+| STRATA cold `merkle_hash` (256-key map) | 104.47 µs | Full HAMT traversal + sort |
+| STRATA incremental `merkle_hash` (1-key CoW) | **3.13 µs** | **33.4× faster** than cold (**2.7× faster than JSON+BLAKE3**); reuses 346 cached subtrees |
+| JSON serialize + BLAKE3 (50-event map) | 22.30 µs | 16,550 B full re-hash |
+| STRATA cold `merkle_hash` (50-event map) | 204.31 µs | Hashes all 50 event subtrees |
+| STRATA incremental `merkle_hash` (50-event, 1 edit) | **5.18 µs** | **39.4× faster** than cold (**4.3× faster than JSON+BLAKE3**); skips 49/50 frozen subtrees |
+| STRATA reject $2^{22}$ DAG bomb (`validate_wire_dag`) | **410.7 ns** | Rejects 4.19M virtual nodes in 70 words |
 
 ### Key Takeaways
 
-- **Raw structs & Proto3** dominate single-shot typed small-RPC serialization (`90–430 ns`) and direct compile-time pointer indexing (`0.7–0.9 ns`), since they skip self-describing tags, structural sharing, and cryptographic hashing.
-- **STRATA** shines on **persistent snapshots, CoW mutation, owned slices, fast MAC-verified deserialization, and incremental Merkle hashing**:
-  - **76× faster** 100-snapshot 1,000-key map lineage than `HashMap::clone` (`73.7 µs` vs `5.62 ms`), storing each snapshot in `+388 B`.
-  - **Faster than `struct::clone` + field write** on frozen CoW record updates (`77.8 ns` vs `104.7 ns`), and `38.3 ns` in-place while transient.
-  - **7.5× faster than JSON DOM & 2.5× faster than Proto3 decode** on medium bundles using `import_wire_mac_only` (`13.6 µs` vs `102.2 µs` JSON / `33.6 µs` Proto3) with full SIMD BLAKE3 frame MAC + DAG-bomb verification.
-  - **O(1) owned `SliceView`** (`28.6 ns`) regardless of slice length, while `export_wire` materializes only the sliced window so unreferenced secrets never leak on the wire.
-  - **38–39× incremental Merkle speedup** (`2.90 µs` on 256-key map, `5.29 µs` on 50-event map) — **2.7–3.8× faster than re-serializing and BLAKE3-hashing JSON** — via O(1) `MerkleCache` + structural `DOM_MAP` hashing.
+- **Raw structs & Proto3** dominate single-shot typed small-RPC serialization (`88–373 ns`) and direct compile-time pointer indexing (`0.7–0.9 ns`), since they skip self-describing tags and structural sharing.
+- **STRATA** shines on **persistent snapshots, CoW mutation, owned slices, fast self-describing wire deserialization, and incremental Merkle hashing**:
+  - **87× faster** 100-snapshot 1,000-key map lineage than `HashMap::clone` (`54.1 µs` vs `4.71 ms`), storing each snapshot in `+388 B`.
+  - **Faster than `struct::clone` + field write** on frozen CoW record updates (`57.7 ns` vs `95.4 ns`), and `23.4 ns` in-place while transient.
+  - **10.4× faster than JSON DOM & 3.7× faster than Proto3 decode** on medium bundles using `import_wire_no_hash` (`10.28 µs` vs `106.8 µs` JSON / `38.0 µs` Proto3), or `14.15 µs` with full SIMD BLAKE3 frame MAC (`import_wire_mac_only`) — both with O(N) anti-DAG-bomb checks!
+  - **O(1) owned `SliceView`** (`26.6 ns`) regardless of slice length, while `export_wire*` materializes only the sliced window so unreferenced secrets never leak on the wire.
+  - **33–39× incremental Merkle speedup** (`3.13 µs` on 256-key map, `5.18 µs` on 50-event map) — **2.7–4.3× faster than re-serializing and BLAKE3-hashing JSON** — via O(1) `MerkleCache` + structural `DOM_MAP` hashing.

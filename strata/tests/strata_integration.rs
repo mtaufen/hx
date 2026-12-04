@@ -470,4 +470,42 @@ fn test_map_delete_singleton_collapse_canonical_merkle_and_mac_only_wire() {
         StrataStore::import_wire_mac_only(&bad, budget),
         Err(WireError::IntegrityMismatch)
     ));
+
+    // MacOnly export: accepted by import_wire_mac_only & import_wire_no_hash, rejected by full import_wire
+    let wire_mac = s1.export_wire_mac_only(m1_even).unwrap();
+    assert_eq!(wire_mac.len(), wire.len());
+    let (mut dec_mac, r_mac, d_mac, st_mac) = StrataStore::import_wire_mac_only(&wire_mac, budget).unwrap();
+    assert_eq!(d_mac, [0u8; 32]);
+    assert_eq!(st_mac.node_count, st1.node_count);
+    let qk_mac = dec_mac.str_bytes(b"k_42").unwrap();
+    assert_eq!(dec_mac.read_i64(dec_mac.map_get(r_mac, qk_mac).unwrap()), Some(4200));
+    assert!(matches!(
+        StrataStore::import_wire(&wire_mac, budget),
+        Err(WireError::MerkleMismatch)
+    ));
+
+    // NoHash export: accepted by import_wire_no_hash, rejected by both import_wire and import_wire_mac_only
+    let wire_nh = s1.export_wire_no_hash(m1_even).unwrap();
+    assert_eq!(wire_nh.len(), wire.len());
+    let (mut dec_nh, r_nh, d_nh, st_nh) = StrataStore::import_wire_no_hash(&wire_nh, budget).unwrap();
+    assert_eq!(d_nh, [0u8; 32]);
+    assert_eq!(st_nh.node_count, st1.node_count);
+    let qk_nh = dec_nh.str_bytes(b"k_42").unwrap();
+    assert_eq!(dec_nh.read_i64(dec_nh.map_get(r_nh, qk_nh).unwrap()), Some(4200));
+    assert!(matches!(
+        StrataStore::import_wire(&wire_nh, budget),
+        Err(WireError::IntegrityMismatch)
+    ));
+    assert!(matches!(
+        StrataStore::import_wire_mac_only(&wire_nh, budget),
+        Err(WireError::IntegrityMismatch)
+    ));
+
+    // NoHash import still enforces Magic & Anti-DAG-Bomb structural checks
+    let mut bad_magic = wire_nh.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        StrataStore::import_wire_no_hash(&bad_magic, budget),
+        Err(WireError::BadMagic)
+    ));
 }

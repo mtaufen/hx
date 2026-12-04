@@ -917,6 +917,24 @@ impl StrataStore {
         export_wire(&self.arena, &self.syms, root.slot_base, root.val)
     }
 
+    pub fn export_wire_with_mode(&self, root: StrataRef, mode: WireIntegrityMode) -> (res: Option<Vec<u8>>)
+        requires self.wf(),
+    {
+        export_wire_with_mode(&self.arena, &self.syms, root.slot_base, root.val, mode)
+    }
+
+    pub fn export_wire_mac_only(&self, root: StrataRef) -> (res: Option<Vec<u8>>)
+        requires self.wf(),
+    {
+        export_wire_mac_only(&self.arena, &self.syms, root.slot_base, root.val)
+    }
+
+    pub fn export_wire_no_hash(&self, root: StrataRef) -> (res: Option<Vec<u8>>)
+        requires self.wf(),
+    {
+        export_wire_no_hash(&self.arena, &self.syms, root.slot_base, root.val)
+    }
+
     pub fn import_wire(bytes: &[u8], budget: WireBudget) -> Result<(StrataStore, StrataRef, Digest32, WireStats), WireError> {
         let (arena, syms, slot, val, merkle, stats) = decode_wire_checked(bytes, budget)?;
         Ok((
@@ -927,8 +945,28 @@ impl StrataStore {
         ))
     }
 
+    pub fn import_wire_with_mode(bytes: &[u8], budget: WireBudget, mode: WireIntegrityMode) -> Result<(StrataStore, StrataRef, Digest32, WireStats), WireError> {
+        let (arena, syms, slot, val, merkle, stats) = decode_wire_with_mode(bytes, budget, mode)?;
+        Ok((
+            StrataStore { arena, syms, shapes: ShapeCache::new(), merkle_cache: MerkleCache::new() },
+            StrataRef { slot_base: slot, val },
+            merkle,
+            stats,
+        ))
+    }
+
     pub fn import_wire_mac_only(bytes: &[u8], budget: WireBudget) -> Result<(StrataStore, StrataRef, Digest32, WireStats), WireError> {
         let (arena, syms, slot, val, merkle, stats) = decode_wire_mac_only(bytes, budget)?;
+        Ok((
+            StrataStore { arena, syms, shapes: ShapeCache::new(), merkle_cache: MerkleCache::new() },
+            StrataRef { slot_base: slot, val },
+            merkle,
+            stats,
+        ))
+    }
+
+    pub fn import_wire_no_hash(bytes: &[u8], budget: WireBudget) -> Result<(StrataStore, StrataRef, Digest32, WireStats), WireError> {
+        let (arena, syms, slot, val, merkle, stats) = decode_wire_no_hash(bytes, budget)?;
         Ok((
             StrataStore { arena, syms, shapes: ShapeCache::new(), merkle_cache: MerkleCache::new() },
             StrataRef { slot_base: slot, val },

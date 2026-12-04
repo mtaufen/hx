@@ -309,6 +309,26 @@ fn bench_small_rpc() {
         },
         "canonical clone + 2x BLAKE3".to_string(),
     ));
+    report(&bench(
+        "STRATA export_wire_mac_only (store)",
+        500,
+        150,
+        || {
+            let w = s_ev.export_wire_mac_only(black_box(r_ev)).unwrap();
+            black_box(w);
+        },
+        "canonical clone + 1x frame MAC".to_string(),
+    ));
+    report(&bench(
+        "STRATA export_wire_no_hash (store)",
+        500,
+        150,
+        || {
+            let w = s_ev.export_wire_no_hash(black_box(r_ev)).unwrap();
+            black_box(w);
+        },
+        "canonical clone only (no BLAKE3)".to_string(),
+    ));
 
     report(&bench(
         "JSON   deserialize (typed struct)",
@@ -350,6 +370,26 @@ fn bench_small_rpc() {
             black_box(v.2);
         },
         "self-describing + verified".to_string(),
+    ));
+    report(&bench(
+        "STRATA import_wire_mac_only (small)",
+        500,
+        150,
+        || {
+            let v = StrataStore::import_wire_mac_only(black_box(&strata_bytes), budget).unwrap();
+            black_box(v.2);
+        },
+        "MAC + DAG check (no Merkle)".to_string(),
+    ));
+    report(&bench(
+        "STRATA import_wire_no_hash (small)",
+        500,
+        150,
+        || {
+            let v = StrataStore::import_wire_no_hash(black_box(&strata_bytes), budget).unwrap();
+            black_box(v.2);
+        },
+        "DAG check only (no BLAKE3)".to_string(),
     ));
 
     // Random single-field read on dynamic DOMs
@@ -457,6 +497,26 @@ fn bench_medium_document() {
         },
         "incl. canonical HAMT+Merkle".to_string(),
     ));
+    report(&bench(
+        "STRATA export_wire_mac_only (bundle)",
+        50,
+        180,
+        || {
+            let w = s_b.export_wire_mac_only(black_box(r_b)).unwrap();
+            black_box(w);
+        },
+        "canonical clone + frame MAC".to_string(),
+    ));
+    report(&bench(
+        "STRATA export_wire_no_hash (bundle)",
+        50,
+        180,
+        || {
+            let w = s_b.export_wire_no_hash(black_box(r_b)).unwrap();
+            black_box(w);
+        },
+        "canonical clone only (no BLAKE3)".to_string(),
+    ));
 
     report(&bench(
         "JSON   deserialize (Value DOM)",
@@ -527,6 +587,16 @@ fn bench_medium_document() {
             black_box(v.2);
         },
         "MAC + DAG check (trusted Merkle hdr)".to_string(),
+    ));
+    report(&bench(
+        "STRATA import_wire_no_hash (bundle)",
+        50,
+        180,
+        || {
+            let v = StrataStore::import_wire_no_hash(black_box(&strata_bytes), budget).unwrap();
+            black_box(v.2);
+        },
+        "DAG check only (no BLAKE3)".to_string(),
     ));
 
     // Lookup in 100-entry map inside document
@@ -664,7 +734,27 @@ fn bench_large_numeric_array() {
             let w = s.export_wire(black_box(rec_ref)).unwrap();
             black_box(w);
         },
-        "".to_string(),
+        "canonical clone + Merkle + MAC".to_string(),
+    ));
+    report(&bench(
+        "STRATA export_wire_mac_only 5k vec",
+        50,
+        180,
+        || {
+            let w = s.export_wire_mac_only(black_box(rec_ref)).unwrap();
+            black_box(w);
+        },
+        "canonical clone + frame MAC".to_string(),
+    ));
+    report(&bench(
+        "STRATA export_wire_no_hash 5k vec",
+        50,
+        180,
+        || {
+            let w = s.export_wire_no_hash(black_box(rec_ref)).unwrap();
+            black_box(w);
+        },
+        "canonical clone only (no BLAKE3)".to_string(),
     ));
 
     report(&bench(
@@ -707,6 +797,16 @@ fn bench_large_numeric_array() {
             black_box(v.2);
         },
         "MAC + DAG check (trusted Merkle hdr)".to_string(),
+    ));
+    report(&bench(
+        "STRATA import_wire_no_hash 5k vec",
+        50,
+        180,
+        || {
+            let v = StrataStore::import_wire_no_hash(black_box(&strata_bytes), budget).unwrap();
+            black_box(v.2);
+        },
+        "DAG check only (no BLAKE3)".to_string(),
     ));
 
     let json_dom: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
