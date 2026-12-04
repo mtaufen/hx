@@ -561,6 +561,15 @@ fn test_long_string_collation_or_join_binds_pull_wildcard_and_bit_rot() {
     let doc0 = pw.vec_get(rw, 0).unwrap();
     assert_eq!(pw.record_get(doc0, b":doc/score").and_then(|r| pw.read_i64(r)), Some(10));
 
+    // Bind::Scalar used inside a predicate (qpred2 pattern: [(> ?score ?min)])
+    let q_pred_bind = Query::find_coll(FindExpr::Var(Var(0)))
+        .where_pat(Term::var(0), ":doc/score", Term::var(1))
+        .where_pred(PredOp::Gt, Term::var(1), Term::var(2));
+    let (spb, rpb) = db
+        .query(&q_pred_bind, &[Bind::Scalar(Var(2), QueryVal::Int(15))])
+        .unwrap();
+    assert_eq!(spb.vec_len(rpb), Some(2)); // scores 20 and 30
+
     // Bit-rot injection on EAV data block caught by verify_all_checksums()
     let mut sim_db = SlateDb::open(FaultySimStorage::new(99)).unwrap();
     sim_db.define_attr(":x/v", AttrSchema::new(ValueType::Int));

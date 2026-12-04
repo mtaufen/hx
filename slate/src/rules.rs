@@ -141,13 +141,45 @@ fn tuple_equal<S: Storage>(view: &DbView<'_, S>, a: &[u64], b: &[u64]) -> bool {
     true
 }
 
-fn contains_tuple<S: Storage>(view: &DbView<'_, S>, set: &[Vec<u64>], cand: &[u64]) -> bool {
-    for existing in set {
-        if tuple_equal(view, existing, cand) {
-            return true;
-        }
+fn tuple_hash<S: Storage>(view: &DbView<'_, S>, tup: &[u64]) -> u64 {
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+    for &raw in tup {
+        let v = Val64 { raw };
+        let k = val64_to_key16(&view.store.arena, 0, v);
+        let mut lo = [0u8; 8];
+        lo.copy_from_slice(&k.bytes[0..8]);
+        let mut hi = [0u8; 8];
+        hi.copy_from_slice(&k.bytes[8..16]);
+        let w = u64::from_le_bytes(lo) ^ u64::from_le_bytes(hi).rotate_left(17);
+        h = h.rotate_left(13) ^ w;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     }
-    false
+    h
+}
+
+struct TupleSet {
+    buckets: HashMap<u64, Vec<usize>>,
+}
+
+impl TupleSet {
+    fn new() -> Self {
+        Self { buckets: HashMap::new() }
+    }
+
+    fn contains<S: Storage>(&self, view: &DbView<'_, S>, tuples: &[Vec<u64>], cand: &[u64], h: u64) -> bool {
+        if let Some(idxs) = self.buckets.get(&h) {
+            for &idx in idxs {
+                if tuple_equal(view, &tuples[idx], cand) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn insert_idx(&mut self, h: u64, idx: usize) {
+        self.buckets.entry(h).or_default().push(idx);
+    }
 }
 
 /// Evaluate all rules in stratified semi-naive fixpoint order.
@@ -157,6 +189,7 @@ pub fn evaluate_rules<S: Storage>(
     scratch: &mut QueryScratch,
 ) -> Result<DerivedRelMap, SlateError> {
     let mut total: DerivedRelMap = HashMap::new();
+    let mut total_sets: HashMap<String, TupleSet> = HashMap::new();
     if rules.rules.is_empty() {
         return Ok(total);
     }
@@ -168,8 +201,10 @@ pub fn evaluate_rules<S: Storage>(
         }
         let mut stratum_names: HashSet<String> = HashSet::new();
         for &ri in &stratum_rule_idxs {
-            stratum_names.insert(rules.rules[ri].name.clone());
-            total.entry(rules.rules[ri].name.clone()).or_default();
+            let nm = &rules.rules[ri].name;
+            stratum_names.insert(nm.clone());
+            total.entry(nm.clone()).or_default();
+            total_sets.entry(nm.clone()).or_insert_with(TupleSet::new);
         }
 
         let mut delta: DerivedRelMap = HashMap::new();
@@ -182,15 +217,17 @@ pub fn evaluate_rules<S: Storage>(
         for &ri in &stratum_rule_idxs {
             let rule = &rules.rules[ri];
             let has_rec = !count_rule_calls(&rule.body, &stratum_names).is_empty();
-            // Even recursive rules may have a non-recursive clause OR rely on base facts in this stratum;
-            // evaluate once with current `total`.
             let rel = eval_clauses_with_rules(view, &rule.body, None, &total, None, scratch)?;
             let tups = project_head_tuples(rule, &rel);
             let t_vec = total.get_mut(&rule.name).unwrap();
+            let t_set = total_sets.get_mut(&rule.name).unwrap();
             let d_vec = delta.get_mut(&rule.name).unwrap();
             for tup in tups {
-                if !contains_tuple(view, t_vec, &tup) {
+                let h = tuple_hash(view, &tup);
+                if !t_set.contains(view, t_vec, &tup, h) {
+                    let idx = t_vec.len();
                     t_vec.push(tup.clone());
+                    t_set.insert_idx(h, idx);
                     d_vec.push(tup);
                 }
             }
@@ -208,8 +245,10 @@ pub fn evaluate_rules<S: Storage>(
                 ));
             }
             let mut next_delta: DerivedRelMap = HashMap::new();
+            let mut next_sets: HashMap<String, TupleSet> = HashMap::new();
             for nm in &stratum_names {
                 next_delta.insert(nm.clone(), Vec::new());
+                next_sets.insert(nm.clone(), TupleSet::new());
             }
 
             for &ri in &stratum_rule_idxs {
@@ -234,12 +273,17 @@ pub fn evaluate_rules<S: Storage>(
                     )?;
                     let tups = project_head_tuples(rule, &rel);
                     let t_vec = total.get(&rule.name).unwrap();
+                    let t_set = total_sets.get(&rule.name).unwrap();
                     let nd_vec = next_delta.get_mut(&rule.name).unwrap();
+                    let nd_set = next_sets.get_mut(&rule.name).unwrap();
                     for tup in tups {
-                        if !contains_tuple(view, t_vec, &tup)
-                            && !contains_tuple(view, nd_vec, &tup)
+                        let h = tuple_hash(view, &tup);
+                        if !t_set.contains(view, t_vec, &tup, h)
+                            && !nd_set.contains(view, nd_vec, &tup, h)
                         {
+                            let idx = nd_vec.len();
                             nd_vec.push(tup);
+                            nd_set.insert_idx(h, idx);
                         }
                     }
                 }
@@ -247,7 +291,14 @@ pub fn evaluate_rules<S: Storage>(
 
             for (nm, nd) in &next_delta {
                 if !nd.is_empty() {
-                    total.get_mut(nm).unwrap().extend(nd.iter().cloned());
+                    let t_vec = total.get_mut(nm).unwrap();
+                    let t_set = total_sets.get_mut(nm).unwrap();
+                    for tup in nd {
+                        let h = tuple_hash(view, tup);
+                        let idx = t_vec.len();
+                        t_vec.push(tup.clone());
+                        t_set.insert_idx(h, idx);
+                    }
                 }
             }
             delta = next_delta;

@@ -251,54 +251,102 @@ fn encode_qv_into_scratch<S: Storage>(
     }
 }
 
-fn vals_equal_with_const<S: Storage>(
-    view: &DbView<'_, S>,
-    db_raw: u64,
-    qv: &QueryVal,
-) -> Result<bool, SlateError> {
-    if let QueryVal::Raw(w) = qv {
-        if db_raw == *w {
-            return Ok(true);
-        }
-        let va = Val64 { raw: db_raw };
-        let vb = Val64 { raw: *w };
-        let ka = val64_to_key16(&view.store.arena, 0, va);
-        let kb = val64_to_key16(&view.store.arena, 0, vb);
-        return Ok(cmp_val64_exact(&view.store.arena, 0, va, &ka, 0, vb, &kb) == 0);
-    }
-    let mut tmp = StrataStore::new();
-    let (cv, in_tmp) = encode_qv_into_scratch(view, qv, &mut tmp)?;
-    let va = Val64 { raw: db_raw };
-    let ka = val64_to_key16(&view.store.arena, 0, va);
-    let (arena_b, kb) = if in_tmp {
-        (&tmp.arena, val64_to_key16(&tmp.arena, 0, cv))
-    } else {
-        (&view.store.arena, val64_to_key16(&view.store.arena, 0, cv))
-    };
-    Ok(cmp_val64_exact(&view.store.arena, 0, va, &ka, 0, cv, &kb) == 0 && arena_b_cmp_ok(view, va, &ka, arena_b, cv, &kb))
+struct PreEncodedConst {
+    val: Val64,
+    key16: CollationKey16,
+    str_or_bin: Option<(u8, Vec<u8>)>,
+    tmp: Option<StrataStore>,
 }
 
-fn arena_b_cmp_ok<S: Storage>(
-    view: &DbView<'_, S>,
+impl PreEncodedConst {
+    fn new<S: Storage>(view: &DbView<'_, S>, qv: &QueryVal) -> Result<Self, SlateError> {
+        if let QueryVal::Raw(w) = qv {
+            let val = Val64 { raw: *w };
+            let key16 = val64_to_key16(&view.store.arena, 0, val);
+            let str_or_bin = read_str_or_bin(&view.store.arena, val);
+            return Ok(Self { val, key16, str_or_bin, tmp: None });
+        }
+        let mut tmp = StrataStore::new();
+        let (val, in_tmp) = encode_qv_into_scratch(view, qv, &mut tmp)?;
+        if in_tmp {
+            let key16 = val64_to_key16(&tmp.arena, 0, val);
+            let str_or_bin = read_str_or_bin(&tmp.arena, val);
+            Ok(Self { val, key16, str_or_bin, tmp: Some(tmp) })
+        } else {
+            let key16 = val64_to_key16(&view.store.arena, 0, val);
+            let str_or_bin = read_str_or_bin(&view.store.arena, val);
+            Ok(Self { val, key16, str_or_bin, tmp: None })
+        }
+    }
+
+    #[inline]
+    fn matches_db(&self, db_arena: &strata::arena::Arena, db_raw: u64) -> bool {
+        if db_raw == self.val.raw && self.tmp.is_none() {
+            return true;
+        }
+        let va = Val64 { raw: db_raw };
+        let ka = val64_to_key16(db_arena, 0, va);
+        if crate::collation::cmp_key16(&ka, &self.key16) != 0 {
+            return false;
+        }
+        if let Some((kb_t, ref bb)) = self.str_or_bin {
+            if let Some((ka_t, ba)) = read_str_or_bin(db_arena, va) {
+                return ka_t == kb_t && ba == *bb;
+            }
+            return false;
+        }
+        let arena_b = self.tmp.as_ref().map(|t| &t.arena).unwrap_or(db_arena);
+        cmp_val64_exact(db_arena, 0, va, &ka, 0, self.val, &self.key16) == 0
+            && arena_b_cmp_ok_fast(db_arena, va, &ka, arena_b, self.val, &self.key16)
+    }
+
+    #[inline]
+    fn cmp_db(&self, db_arena: &strata::arena::Arena, db_raw: u64) -> i8 {
+        let va = Val64 { raw: db_raw };
+        let ka = val64_to_key16(db_arena, 0, va);
+        let c16 = crate::collation::cmp_key16(&ka, &self.key16);
+        if c16 != 0 {
+            return c16;
+        }
+        if let Some((_, ref bb)) = self.str_or_bin {
+            if let Some((_, ba)) = read_str_or_bin(db_arena, va) {
+                return match ba.cmp(bb) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Greater => 1,
+                    std::cmp::Ordering::Equal => 0,
+                };
+            }
+        }
+        cmp_val64_exact(db_arena, 0, va, &ka, 0, self.val, &self.key16)
+    }
+}
+
+fn arena_b_cmp_ok_fast(
+    arena_a: &strata::arena::Arena,
     va: Val64,
     ka: &CollationKey16,
     arena_b: &strata::arena::Arena,
     vb: Val64,
     kb: &CollationKey16,
 ) -> bool {
-    let c16 = crate::collation::cmp_key16(ka, kb);
-    if c16 != 0 {
-        return false;
-    }
     if val_tag(va) != ValTag::Ref44 || val_tag(vb) != ValTag::Ref44 {
-        return cmp_val64_exact(&view.store.arena, 0, va, ka, 0, vb, kb) == 0;
+        return cmp_val64_exact(arena_a, 0, va, ka, 0, vb, kb) == 0;
     }
-    let sa = read_str_or_bin(&view.store.arena, va);
+    let sa = read_str_or_bin(arena_a, va);
     let sb = read_str_or_bin(arena_b, vb);
     if let (Some((ka_t, ba)), Some((kb_t, bb))) = (sa, sb) {
         return ka_t == kb_t && ba == bb;
     }
     false
+}
+
+fn vals_equal_with_const<S: Storage>(
+    view: &DbView<'_, S>,
+    db_raw: u64,
+    qv: &QueryVal,
+) -> Result<bool, SlateError> {
+    let pre = PreEncodedConst::new(view, qv)?;
+    Ok(pre.matches_db(&view.store.arena, db_raw))
 }
 
 fn read_str_or_bin(arena: &strata::arena::Arena, v: Val64) -> Option<(u8, Vec<u8>)> {
@@ -440,6 +488,63 @@ fn build_initial_relation<S: Storage>(
     Ok(rel)
 }
 
+fn subst_term(t: &Term, scalars: &HashMap<Var, QueryVal>) -> Term {
+    match t {
+        Term::Var(v) => match scalars.get(v) {
+            Some(qv) => Term::Const(qv.clone()),
+            None => Term::Var(*v),
+        },
+        other => other.clone(),
+    }
+}
+
+fn substitute_scalar_clauses(
+    clauses: &[WhereClause],
+    scalars: &HashMap<Var, QueryVal>,
+) -> Vec<WhereClause> {
+    if scalars.is_empty() {
+        return clauses.to_vec();
+    }
+    clauses
+        .iter()
+        .map(|c| match c {
+            WhereClause::Pattern { e, a, v } => WhereClause::Pattern {
+                e: subst_term(e, scalars),
+                a: a.clone(),
+                v: subst_term(v, scalars),
+            },
+            WhereClause::Pred { op, lhs, rhs } => WhereClause::Pred {
+                op: *op,
+                lhs: subst_term(lhs, scalars),
+                rhs: subst_term(rhs, scalars),
+            },
+            WhereClause::InColl { var, vals } => WhereClause::InColl {
+                var: *var,
+                vals: vals.clone(),
+            },
+            WhereClause::Or(br) => WhereClause::Or(
+                br.iter().map(|b| substitute_scalar_clauses(b, scalars)).collect(),
+            ),
+            WhereClause::OrJoin { join_vars, branches } => WhereClause::OrJoin {
+                join_vars: join_vars.clone(),
+                branches: branches
+                    .iter()
+                    .map(|b| substitute_scalar_clauses(b, scalars))
+                    .collect(),
+            },
+            WhereClause::Not(inner) => WhereClause::Not(substitute_scalar_clauses(inner, scalars)),
+            WhereClause::NotJoin { join_vars, clauses } => WhereClause::NotJoin {
+                join_vars: join_vars.clone(),
+                clauses: substitute_scalar_clauses(clauses, scalars),
+            },
+            WhereClause::RuleCall { name, args } => WhereClause::RuleCall {
+                name: name.clone(),
+                args: args.iter().map(|t| subst_term(t, scalars)).collect(),
+            },
+        })
+        .collect()
+}
+
 fn execute_with_view<S: Storage>(
     view: &DbView<'_, S>,
     query: &Query,
@@ -447,16 +552,13 @@ fn execute_with_view<S: Storage>(
     binds: &[Bind],
     scratch: &mut QueryScratch,
 ) -> Result<(StrataStore, StrataRef), SlateError> {
+    let mut scalar_map: HashMap<Var, QueryVal> = HashMap::new();
     let mut extra_clauses: Vec<WhereClause> = Vec::new();
     let mut rel_binds: Vec<Bind> = Vec::new();
     for b in binds {
         match b {
             Bind::Scalar(v, qv) => {
-                extra_clauses.push(WhereClause::Pred {
-                    op: PredOp::Eq,
-                    lhs: Term::Var(*v),
-                    rhs: Term::Const(qv.clone()),
-                });
+                scalar_map.insert(*v, qv.clone());
             }
             Bind::Coll(v, vals) => {
                 extra_clauses.push(WhereClause::InColl {
@@ -481,7 +583,7 @@ fn execute_with_view<S: Storage>(
         evaluate_rules(view, &query.rules, scratch)?
     };
 
-    let rel = if extra_clauses.is_empty() {
+    let rel = if extra_clauses.is_empty() && scalar_map.is_empty() {
         eval_planned_clauses(
             view,
             &query.where_clauses,
@@ -493,7 +595,7 @@ fn execute_with_view<S: Storage>(
         )?
     } else {
         let mut combined = extra_clauses;
-        combined.extend(query.where_clauses.iter().cloned());
+        combined.extend(substitute_scalar_clauses(&query.where_clauses, &scalar_map));
         let bound: HashSet<Var> = initial
             .as_ref()
             .map(|r| r.vars.iter().copied().collect())
@@ -677,6 +779,11 @@ fn eval_pattern_step<S: Storage>(
         _ => None,
     };
 
+    let v_pre = match v_term {
+        Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
+        _ => None,
+    };
+
     let push_match = |e: u64, a: u32, v: u64, rows: &mut Vec<Vec<u64>>| -> Result<(), SlateError> {
         if let Some(ec) = e_const_id {
             if e != ec { return Ok(()); }
@@ -684,8 +791,8 @@ fn eval_pattern_step<S: Storage>(
         if let Some(aid) = fixed_aid {
             if a != aid { return Ok(()); }
         }
-        if let Term::Const(qv) = v_term {
-            if !vals_equal_with_const(view, v, qv)? {
+        if let Some(ref pre) = v_pre {
+            if !pre.matches_db(&view.store.arena, v) {
                 return Ok(());
             }
         }
@@ -789,6 +896,9 @@ fn eval_pattern_step<S: Storage>(
 
     let _ = a_col;
     let cand = Relation { vars: cand_vars, rows: cand_rows };
+    if rel.vars.is_empty() && rel.rows.len() == 1 {
+        return Ok(cand);
+    }
     Ok(hash_join(view, rel, cand, buckets))
 }
 
@@ -820,6 +930,10 @@ fn index_nested_loop_e<S: Storage>(
     };
 
     let mut out_rows = Vec::with_capacity(rel.rows.len());
+    let v_pre = match v_term {
+        Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
+        _ => None,
+    };
     // Cache EAV lookups per distinct entity in `rel`
     let mut e_cache: HashMap<u64, Vec<EavEntry>> = HashMap::new();
 
@@ -842,8 +956,8 @@ fn index_nested_loop_e<S: Storage>(
             if let Some(vc) = v_col {
                 if !raw_vals_equal(view, row[vc], ent.v) { continue; }
             }
-            if let Term::Const(qv) = v_term {
-                if !vals_equal_with_const(view, ent.v, qv)? { continue; }
+            if let Some(ref pre) = v_pre {
+                if !pre.matches_db(&view.store.arena, ent.v) { continue; }
             }
             let mut nr = row.clone();
             if a_new.is_some() {
@@ -1015,6 +1129,9 @@ fn hash_join<S: Storage>(
 
 fn hash_key_for_raw<S: Storage>(view: &DbView<'_, S>, raw: u64) -> u64 {
     let v = Val64 { raw };
+    if val_tag(v) != ValTag::Ref44 {
+        return raw.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
     let k = val64_to_key16(&view.store.arena, 0, v);
     let mut lo = [0u8; 8];
     lo.copy_from_slice(&k.bytes[0..8]);
@@ -1030,12 +1147,20 @@ fn eval_pred_filter<S: Storage>(
     lhs: &Term,
     rhs: &Term,
 ) -> Result<Relation, SlateError> {
+    let l_pre = match lhs {
+        Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
+        _ => None,
+    };
+    let r_pre = match rhs {
+        Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
+        _ => None,
+    };
     let mut err: Option<SlateError> = None;
     rel.rows.retain(|row| {
         if err.is_some() {
             return false;
         }
-        match eval_pred_row(view, &rel.vars, row, op, lhs, rhs) {
+        match eval_pred_row(view, &rel.vars, row, op, lhs, rhs, l_pre.as_ref(), r_pre.as_ref()) {
             Ok(b) => b,
             Err(e) => {
                 err = Some(e);
@@ -1056,13 +1181,19 @@ fn eval_pred_row<S: Storage>(
     op: PredOp,
     lhs: &Term,
     rhs: &Term,
+    l_pre: Option<&PreEncodedConst>,
+    r_pre: Option<&PreEncodedConst>,
 ) -> Result<bool, SlateError> {
     let l_raw = match lhs {
-        Term::Var(v) => Some(row[vars.iter().position(|x| x == v).unwrap()]),
+        Term::Var(v) => Some(row[vars.iter().position(|x| x == v).ok_or_else(|| {
+            SlateError::InvalidQuery(format!("unbound variable {:?} in predicate", v))
+        })?]),
         _ => None,
     };
     let r_raw = match rhs {
-        Term::Var(v) => Some(row[vars.iter().position(|x| x == v).unwrap()]),
+        Term::Var(v) => Some(row[vars.iter().position(|x| x == v).ok_or_else(|| {
+            SlateError::InvalidQuery(format!("unbound variable {:?} in predicate", v))
+        })?]),
         _ => None,
     };
 
@@ -1111,7 +1242,10 @@ fn eval_pred_row<S: Storage>(
                 }
             }
             _ => {
-                let c = cmp_db_vs_qv(view, a, qv)?;
+                let c = match r_pre {
+                    Some(pre) => pre.cmp_db(&view.store.arena, a),
+                    None => cmp_db_vs_qv(view, a, qv)?,
+                };
                 Ok(match op {
                     PredOp::Eq => c == 0,
                     PredOp::Ne => c != 0,
@@ -1124,7 +1258,10 @@ fn eval_pred_row<S: Storage>(
             }
         },
         (None, Term::Const(qv), Some(b), _) => {
-            let c = -cmp_db_vs_qv(view, b, qv)?;
+            let c = -match l_pre {
+                Some(pre) => pre.cmp_db(&view.store.arena, b),
+                None => cmp_db_vs_qv(view, b, qv)?,
+            };
             Ok(match op {
                 PredOp::Eq => c == 0,
                 PredOp::Ne => c != 0,
@@ -1358,20 +1495,24 @@ fn eval_find_exprs<S: Storage>(
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Deduplicate relation rows cleanly (set semantics)
-        let mut seen_keys: HashMap<u64, Vec<Vec<u64>>> = HashMap::new();
+        // Deduplicate relation rows cleanly (set semantics) without per-row Vec allocations
+        let mut seen_keys: HashMap<u64, Vec<usize>> = HashMap::with_capacity(rel.rows.len());
         let mut out_rows = Vec::with_capacity(rel.rows.len());
-        for row in &rel.rows {
-            let proj: Vec<u64> = cols.iter().map(|&c| row[c]).collect();
-            let hk = proj.iter().fold(0u64, |acc, &w| acc.rotate_left(13) ^ hash_key_for_raw(view, w));
+        for (r_idx, row) in rel.rows.iter().enumerate() {
+            let mut hk = 0u64;
+            for &c in &cols {
+                hk = hk.rotate_left(13) ^ hash_key_for_raw(view, row[c]);
+            }
             let bucket = seen_keys.entry(hk).or_default();
-            if !bucket.iter().any(|b| {
-                b.iter().zip(proj.iter()).all(|(&x, &y)| raw_vals_equal(view, x, y))
-            }) {
-                bucket.push(proj.clone());
-                let mut refs = Vec::with_capacity(proj.len());
-                for raw in proj {
-                    let r = export_val_from_db(view.store, Val64 { raw }, out_store)
+            let dup = bucket.iter().any(|&prev_idx| {
+                let prev = &rel.rows[prev_idx];
+                cols.iter().all(|&c| raw_vals_equal(view, prev[c], row[c]))
+            });
+            if !dup {
+                bucket.push(r_idx);
+                let mut refs = Vec::with_capacity(cols.len());
+                for &c in &cols {
+                    let r = export_val_from_db(view.store, Val64 { raw: row[c] }, out_store)
                         .ok_or(SlateError::ArenaFull)?;
                     refs.push(r);
                 }
@@ -1531,14 +1672,15 @@ fn project_and_export<S: Storage>(
     query: &Query,
     rel: &Relation,
 ) -> Result<(StrataStore, StrataRef), SlateError> {
-    let mut sorted_rel = rel.clone();
-    if !query.order_by.is_empty() && !sorted_rel.rows.is_empty() {
+    let mut sorted_opt: Option<Relation> = None;
+    if !query.order_by.is_empty() && !rel.rows.is_empty() {
+        let mut srel = rel.clone();
         let ord_cols: Vec<(usize, OrderDir)> = query
             .order_by
             .iter()
-            .filter_map(|o| sorted_rel.var_index(o.var).map(|c| (c, o.dir)))
+            .filter_map(|o| srel.var_index(o.var).map(|c| (c, o.dir)))
             .collect();
-        sorted_rel.rows.sort_by(|ra, rb| {
+        srel.rows.sort_by(|ra, rb| {
             for &(c, dir) in &ord_cols {
                 let va = Val64 { raw: ra[c] };
                 let vb = Val64 { raw: rb[c] };
@@ -1552,12 +1694,14 @@ fn project_and_export<S: Storage>(
             }
             std::cmp::Ordering::Equal
         });
+        sorted_opt = Some(srel);
     }
+    let rel_ref = sorted_opt.as_ref().unwrap_or(rel);
 
     let mut out_store = StrataStore::new();
     match &query.find {
         FindSpec::Rel(exprs) => {
-            let mut rows = eval_find_exprs(view, exprs, &sorted_rel, &mut out_store)?;
+            let mut rows = eval_find_exprs(view, exprs, rel_ref, &mut out_store)?;
             if query.offset > 0 {
                 if query.offset >= rows.len() {
                     rows.clear();
@@ -1578,7 +1722,7 @@ fn project_and_export<S: Storage>(
             Ok((out_store, root))
         }
         FindSpec::Coll(expr) => {
-            let mut rows = eval_find_exprs(view, std::slice::from_ref(expr), &sorted_rel, &mut out_store)?;
+            let mut rows = eval_find_exprs(view, std::slice::from_ref(expr), rel_ref, &mut out_store)?;
             if query.offset > 0 {
                 if query.offset >= rows.len() {
                     rows.clear();
@@ -1595,7 +1739,7 @@ fn project_and_export<S: Storage>(
             Ok((out_store, root))
         }
         FindSpec::Tuple(exprs) => {
-            let rows = eval_find_exprs(view, exprs, &sorted_rel, &mut out_store)?;
+            let rows = eval_find_exprs(view, exprs, rel_ref, &mut out_store)?;
             let root = if let Some(first) = rows.first() {
                 out_store.vec_from_slice(first).ok_or(SlateError::ArenaFull)?
             } else {
@@ -1605,7 +1749,7 @@ fn project_and_export<S: Storage>(
             Ok((out_store, root))
         }
         FindSpec::Scalar(expr) => {
-            let rows = eval_find_exprs(view, std::slice::from_ref(expr), &sorted_rel, &mut out_store)?;
+            let rows = eval_find_exprs(view, std::slice::from_ref(expr), rel_ref, &mut out_store)?;
             let root = if let Some(first) = rows.first() {
                 first[0]
             } else {

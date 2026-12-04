@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use crate::block::{
     AveBlock, AveEntry, CAP_AVE, CAP_EAV, CAP_VAE, EavBlock, EavEntry, OP_ASSERT, OP_RETRACT,
@@ -118,7 +118,7 @@ impl BlockCache {
 
 #[derive(Clone, Default)]
 pub struct EavGroove {
-    pub mem: Vec<EavEntry>,
+    pub mem: BTreeMap<(u64, u32, u64), u8>,
     pub l0: Vec<Vec<EavBlockMeta>>,
     pub l1: Vec<EavBlockMeta>,
     pub l2: Vec<EavBlockMeta>,
@@ -132,15 +132,17 @@ fn eav_ord(x: &EavEntry, y: &EavEntry) -> std::cmp::Ordering {
     }
 }
 
-fn eav_key_ord(x: &EavEntry, e: u64, a: u32, v: u64) -> std::cmp::Ordering {
-    match cmp_eav_key(x.e, x.a, x.v, e, a, v) {
-        -1 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        _ => std::cmp::Ordering::Greater,
+fn merge_eav_runs(mut runs: Vec<Vec<EavEntry>>, drop_tombstones: bool) -> Vec<EavEntry> {
+    if runs.is_empty() {
+        return Vec::new();
     }
-}
-
-fn merge_eav_runs(runs: Vec<Vec<EavEntry>>, drop_tombstones: bool) -> Vec<EavEntry> {
+    if runs.len() == 1 {
+        let mut r = runs.pop().unwrap();
+        if drop_tombstones {
+            r.retain(|x| x.op != OP_RETRACT);
+        }
+        return r;
+    }
     // Runs are ordered newest-first: runs[0] is newest.
     // Tag entries with (entry, priority = run_idx), sort stably, keep lowest run_idx per (e, a, v).
     let total: usize = runs.iter().map(|r| r.len()).sum();
@@ -227,12 +229,10 @@ fn read_eav_run_range(
     cache: &mut BlockCache,
 ) -> Result<Vec<EavEntry>, StorageError> {
     let mut out = Vec::new();
-    for m in metas {
-        if cmp_eav_key(m.max_e, m.max_a, m.max_v, lo_e, lo_a, lo_v) < 0 {
-            continue;
-        }
+    let first = metas.partition_point(|m| cmp_eav_key(m.max_e, m.max_a, m.max_v, lo_e, lo_a, lo_v) < 0);
+    for m in &metas[first..] {
         if cmp_eav_key(m.min_e, m.min_a, m.min_v, hi_e, hi_a, hi_v) > 0 {
-            continue;
+            break;
         }
         let blk = cache.get_eav(storage, m.page_id)?;
         let start = blk.lower_bound(lo_e, lo_a, lo_v);
@@ -274,26 +274,9 @@ fn read_all_eav_blocks(
 
 impl EavGroove {
     pub fn apply_batch(&mut self, batch: Vec<EavEntry>) {
-        if batch.is_empty() {
-            return;
+        for ent in batch {
+            self.mem.insert((ent.e, ent.a, ent.v), ent.op);
         }
-        let mut sorted = batch;
-        // Stable reverse-preserve: later entries in `batch` win on identical keys
-        let mut tagged: Vec<(EavEntry, usize)> = sorted.drain(..).enumerate().map(|(i, e)| (e, i)).collect();
-        tagged.sort_by(|(xa, ia), (xb, ib)| eav_ord(xa, xb).then_with(|| ib.cmp(ia)));
-        let mut dedup = Vec::with_capacity(tagged.len());
-        let mut i = 0;
-        while i < tagged.len() {
-            let ent = tagged[i].0;
-            let mut j = i + 1;
-            while j < tagged.len() && eav_ord(&tagged[j].0, &ent) == std::cmp::Ordering::Equal {
-                j += 1;
-            }
-            dedup.push(ent);
-            i = j;
-        }
-        let old_mem = std::mem::take(&mut self.mem);
-        self.mem = merge_eav_runs(vec![dedup, old_mem], false);
     }
 
     pub fn flush_mem(
@@ -305,7 +288,10 @@ impl EavGroove {
         if self.mem.is_empty() {
             return Ok(());
         }
-        let entries = std::mem::take(&mut self.mem);
+        let entries: Vec<EavEntry> = std::mem::take(&mut self.mem)
+            .into_iter()
+            .map(|((e, a, v), op)| EavEntry { e, a, v, op })
+            .collect();
         let metas = flush_eav_entries(&entries, 0, next_page, storage, cache)?;
         if !metas.is_empty() {
             self.l0.push(metas);
@@ -374,7 +360,11 @@ impl EavGroove {
         let mut dead_pages = Vec::new();
         let mut runs = Vec::new();
         if !self.mem.is_empty() {
-            runs.push(std::mem::take(&mut self.mem));
+            let mem_run: Vec<EavEntry> = std::mem::take(&mut self.mem)
+                .into_iter()
+                .map(|((e, a, v), op)| EavEntry { e, a, v, op })
+                .collect();
+            runs.push(mem_run);
         }
         let l0_runs = std::mem::take(&mut self.l0);
         for run in l0_runs.into_iter().rev() {
@@ -419,10 +409,15 @@ impl EavGroove {
     ) -> Result<Vec<EavEntry>, StorageError> {
         let mut runs = Vec::new();
         // mem (newest)
-        let s_mem = self.mem.partition_point(|x| eav_key_ord(x, lo_e, lo_a, lo_v) == std::cmp::Ordering::Less);
-        let e_mem = self.mem.partition_point(|x| eav_key_ord(x, hi_e, hi_a, hi_v) != std::cmp::Ordering::Greater);
-        if s_mem < e_mem {
-            runs.push(self.mem[s_mem..e_mem].to_vec());
+        if !self.mem.is_empty() && (lo_e, lo_a, lo_v) <= (hi_e, hi_a, hi_v) {
+            let mem_run: Vec<EavEntry> = self
+                .mem
+                .range((lo_e, lo_a, lo_v)..=(hi_e, hi_a, hi_v))
+                .map(|(&(e, a, v), &op)| EavEntry { e, a, v, op })
+                .collect();
+            if !mem_run.is_empty() {
+                runs.push(mem_run);
+            }
         }
         for run in self.l0.iter().rev() {
             let r = read_eav_run_range(run, lo_e, lo_a, lo_v, hi_e, hi_a, hi_v, storage, cache)?;
@@ -468,9 +463,9 @@ impl EavGroove {
             None => (0, u32::MAX),
         };
         let mut est = 0u64;
-        let s_mem = self.mem.partition_point(|x| eav_key_ord(x, e, lo_a, 0) == std::cmp::Ordering::Less);
-        let e_mem = self.mem.partition_point(|x| eav_key_ord(x, e, hi_a, u64::MAX) != std::cmp::Ordering::Greater);
-        est += (e_mem.saturating_sub(s_mem)) as u64;
+        if !self.mem.is_empty() {
+            est += self.mem.range((e, lo_a, 0)..=(e, hi_a, u64::MAX)).take(64).count() as u64;
+        }
         for run in &self.l0 {
             for m in run {
                 if !(cmp_eav_key(m.max_e, m.max_a, m.max_v, e, lo_a, 0) < 0
@@ -493,7 +488,7 @@ impl EavGroove {
     }
 
     pub fn total_assert_est(&self) -> u64 {
-        let mut tot = self.mem.iter().filter(|x| x.op == OP_ASSERT).count() as u64;
+        let mut tot = self.mem.values().filter(|&&op| op == OP_ASSERT).count() as u64;
         for run in &self.l0 {
             for m in run {
                 tot += m.assert_count as u64;
@@ -515,7 +510,7 @@ impl EavGroove {
 
 #[derive(Clone, Default)]
 pub struct AveGroove {
-    pub mem: Vec<AveEntry>,
+    pub mem: BTreeMap<(u32, [u8; 16], u64, u64), u8>,
     pub l0: Vec<Vec<AveBlockMeta>>,
     pub l1: Vec<AveBlockMeta>,
     pub l2: Vec<AveBlockMeta>,
@@ -523,14 +518,6 @@ pub struct AveGroove {
 
 fn ave_ord(x: &AveEntry, y: &AveEntry) -> std::cmp::Ordering {
     match cmp_ave_key(x.a, &x.key16, x.e, x.v, y.a, &y.key16, y.e, y.v) {
-        -1 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        _ => std::cmp::Ordering::Greater,
-    }
-}
-
-fn ave_key_ord(x: &AveEntry, a: u32, k: &CollationKey16, e: u64, v: u64) -> std::cmp::Ordering {
-    match cmp_ave_key(x.a, &x.key16, x.e, x.v, a, k, e, v) {
         -1 => std::cmp::Ordering::Less,
         0 => std::cmp::Ordering::Equal,
         _ => std::cmp::Ordering::Greater,
@@ -552,7 +539,17 @@ fn ave_meta_cmp_lo(
     }
 }
 
-fn merge_ave_runs(runs: Vec<Vec<AveEntry>>, drop_tombstones: bool) -> Vec<AveEntry> {
+fn merge_ave_runs(mut runs: Vec<Vec<AveEntry>>, drop_tombstones: bool) -> Vec<AveEntry> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    if runs.len() == 1 {
+        let mut r = runs.pop().unwrap();
+        if drop_tombstones {
+            r.retain(|x| x.op != OP_RETRACT);
+        }
+        return r;
+    }
     let total: usize = runs.iter().map(|r| r.len()).sum();
     let mut tagged: Vec<(AveEntry, usize)> = Vec::with_capacity(total);
     for (pri, run) in runs.into_iter().enumerate() {
@@ -639,12 +636,10 @@ fn read_ave_run_range(
     cache: &mut BlockCache,
 ) -> Result<Vec<AveEntry>, StorageError> {
     let mut out = Vec::new();
-    for m in metas {
-        if cmp_ave_key(m.max_a, &m.max_k, m.max_e, m.max_v, a, lo_k, lo_e, 0) < 0 {
-            continue;
-        }
+    let first = metas.partition_point(|m| cmp_ave_key(m.max_a, &m.max_k, m.max_e, m.max_v, a, lo_k, lo_e, 0) < 0);
+    for m in &metas[first..] {
         if cmp_ave_key(m.min_a, &m.min_k, m.min_e, m.min_v, a, hi_k, hi_e, u64::MAX) > 0 {
-            continue;
+            break;
         }
         let blk = cache.get_ave(storage, m.page_id)?;
         let start = blk.lower_bound_ak(a, lo_k, lo_e);
@@ -688,25 +683,9 @@ fn read_all_ave_blocks(
 
 impl AveGroove {
     pub fn apply_batch(&mut self, batch: Vec<AveEntry>) {
-        if batch.is_empty() {
-            return;
+        for ent in batch {
+            self.mem.insert((ent.a, ent.key16.bytes, ent.e, ent.v), ent.op);
         }
-        let mut sorted = batch;
-        let mut tagged: Vec<(AveEntry, usize)> = sorted.drain(..).enumerate().map(|(i, e)| (e, i)).collect();
-        tagged.sort_by(|(xa, ia), (xb, ib)| ave_ord(xa, xb).then_with(|| ib.cmp(ia)));
-        let mut dedup = Vec::with_capacity(tagged.len());
-        let mut i = 0;
-        while i < tagged.len() {
-            let ent = tagged[i].0;
-            let mut j = i + 1;
-            while j < tagged.len() && ave_ord(&tagged[j].0, &ent) == std::cmp::Ordering::Equal {
-                j += 1;
-            }
-            dedup.push(ent);
-            i = j;
-        }
-        let old_mem = std::mem::take(&mut self.mem);
-        self.mem = merge_ave_runs(vec![dedup, old_mem], false);
     }
 
     pub fn flush_mem(
@@ -718,7 +697,16 @@ impl AveGroove {
         if self.mem.is_empty() {
             return Ok(());
         }
-        let entries = std::mem::take(&mut self.mem);
+        let entries: Vec<AveEntry> = std::mem::take(&mut self.mem)
+            .into_iter()
+            .map(|((a, bytes, e, v), op)| AveEntry {
+                a,
+                key16: CollationKey16 { bytes },
+                e,
+                v,
+                op,
+            })
+            .collect();
         let metas = flush_ave_entries(&entries, 0, next_page, storage, cache)?;
         if !metas.is_empty() {
             self.l0.push(metas);
@@ -787,7 +775,17 @@ impl AveGroove {
         let mut dead_pages = Vec::new();
         let mut runs = Vec::new();
         if !self.mem.is_empty() {
-            runs.push(std::mem::take(&mut self.mem));
+            let mem_run: Vec<AveEntry> = std::mem::take(&mut self.mem)
+                .into_iter()
+                .map(|((a, bytes, e, v), op)| AveEntry {
+                    a,
+                    key16: CollationKey16 { bytes },
+                    e,
+                    v,
+                    op,
+                })
+                .collect();
+            runs.push(mem_run);
         }
         let l0_runs = std::mem::take(&mut self.l0);
         for run in l0_runs.into_iter().rev() {
@@ -830,10 +828,21 @@ impl AveGroove {
         cache: &mut BlockCache,
     ) -> Result<Vec<AveEntry>, StorageError> {
         let mut runs = Vec::new();
-        let s_mem = self.mem.partition_point(|x| ave_key_ord(x, a, lo_k, lo_e, 0) == std::cmp::Ordering::Less);
-        let e_mem = self.mem.partition_point(|x| ave_key_ord(x, a, hi_k, hi_e, u64::MAX) != std::cmp::Ordering::Greater);
-        if s_mem < e_mem {
-            runs.push(self.mem[s_mem..e_mem].to_vec());
+        if !self.mem.is_empty() && (a, lo_k.bytes, lo_e, 0u64) <= (a, hi_k.bytes, hi_e, u64::MAX) {
+            let mem_run: Vec<AveEntry> = self
+                .mem
+                .range((a, lo_k.bytes, lo_e, 0u64)..=(a, hi_k.bytes, hi_e, u64::MAX))
+                .map(|(&(a, bytes, e, v), &op)| AveEntry {
+                    a,
+                    key16: CollationKey16 { bytes },
+                    e,
+                    v,
+                    op,
+                })
+                .collect();
+            if !mem_run.is_empty() {
+                runs.push(mem_run);
+            }
         }
         for run in self.l0.iter().rev() {
             let r = read_ave_run_range(run, a, lo_k, lo_e, hi_k, hi_e, storage, cache)?;
@@ -865,9 +874,13 @@ impl AveGroove {
 
     pub fn estimate_range(&self, a: u32, lo_k: &CollationKey16, hi_k: &CollationKey16) -> u64 {
         let mut est = 0u64;
-        let s_mem = self.mem.partition_point(|x| ave_key_ord(x, a, lo_k, 0, 0) == std::cmp::Ordering::Less);
-        let e_mem = self.mem.partition_point(|x| ave_key_ord(x, a, hi_k, u64::MAX, u64::MAX) != std::cmp::Ordering::Greater);
-        est += (e_mem.saturating_sub(s_mem)) as u64;
+        if !self.mem.is_empty() && lo_k.bytes <= hi_k.bytes {
+            est += self
+                .mem
+                .range((a, lo_k.bytes, 0u64, 0u64)..=(a, hi_k.bytes, u64::MAX, u64::MAX))
+                .take(1024)
+                .count() as u64;
+        }
         for run in &self.l0 {
             for m in run {
                 if !(cmp_ave_key(m.max_a, &m.max_k, m.max_e, m.max_v, a, lo_k, 0, 0) < 0
@@ -896,7 +909,7 @@ impl AveGroove {
 
 #[derive(Clone, Default)]
 pub struct VaeGroove {
-    pub mem: Vec<VaeEntry>,
+    pub mem: BTreeMap<(u64, u32, u64), u8>,
     pub l0: Vec<Vec<VaeBlockMeta>>,
     pub l1: Vec<VaeBlockMeta>,
     pub l2: Vec<VaeBlockMeta>,
@@ -910,15 +923,17 @@ fn vae_ord(x: &VaeEntry, y: &VaeEntry) -> std::cmp::Ordering {
     }
 }
 
-fn vae_key_ord(x: &VaeEntry, vr: u64, a: u32, e: u64) -> std::cmp::Ordering {
-    match cmp_vae_key(x.v_ref, x.a, x.e, vr, a, e) {
-        -1 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        _ => std::cmp::Ordering::Greater,
+fn merge_vae_runs(mut runs: Vec<Vec<VaeEntry>>, drop_tombstones: bool) -> Vec<VaeEntry> {
+    if runs.is_empty() {
+        return Vec::new();
     }
-}
-
-fn merge_vae_runs(runs: Vec<Vec<VaeEntry>>, drop_tombstones: bool) -> Vec<VaeEntry> {
+    if runs.len() == 1 {
+        let mut r = runs.pop().unwrap();
+        if drop_tombstones {
+            r.retain(|x| x.op != OP_RETRACT);
+        }
+        return r;
+    }
     let total: usize = runs.iter().map(|r| r.len()).sum();
     let mut tagged: Vec<(VaeEntry, usize)> = Vec::with_capacity(total);
     for (pri, run) in runs.into_iter().enumerate() {
@@ -1003,12 +1018,10 @@ fn read_vae_run_range(
     cache: &mut BlockCache,
 ) -> Result<Vec<VaeEntry>, StorageError> {
     let mut out = Vec::new();
-    for m in metas {
-        if cmp_vae_key(m.max_vr, m.max_a, m.max_e, vr_lo, a_lo, e_lo) < 0 {
-            continue;
-        }
+    let first = metas.partition_point(|m| cmp_vae_key(m.max_vr, m.max_a, m.max_e, vr_lo, a_lo, e_lo) < 0);
+    for m in &metas[first..] {
         if cmp_vae_key(m.min_vr, m.min_a, m.min_e, vr_hi, a_hi, e_hi) > 0 {
-            continue;
+            break;
         }
         let blk = cache.get_vae(storage, m.page_id)?;
         let start = blk.lower_bound(vr_lo, a_lo, e_lo);
@@ -1050,25 +1063,9 @@ fn read_all_vae_blocks(
 
 impl VaeGroove {
     pub fn apply_batch(&mut self, batch: Vec<VaeEntry>) {
-        if batch.is_empty() {
-            return;
+        for ent in batch {
+            self.mem.insert((ent.v_ref, ent.a, ent.e), ent.op);
         }
-        let mut sorted = batch;
-        let mut tagged: Vec<(VaeEntry, usize)> = sorted.drain(..).enumerate().map(|(i, e)| (e, i)).collect();
-        tagged.sort_by(|(xa, ia), (xb, ib)| vae_ord(xa, xb).then_with(|| ib.cmp(ia)));
-        let mut dedup = Vec::with_capacity(tagged.len());
-        let mut i = 0;
-        while i < tagged.len() {
-            let ent = tagged[i].0;
-            let mut j = i + 1;
-            while j < tagged.len() && vae_ord(&tagged[j].0, &ent) == std::cmp::Ordering::Equal {
-                j += 1;
-            }
-            dedup.push(ent);
-            i = j;
-        }
-        let old_mem = std::mem::take(&mut self.mem);
-        self.mem = merge_vae_runs(vec![dedup, old_mem], false);
     }
 
     pub fn flush_mem(
@@ -1080,7 +1077,10 @@ impl VaeGroove {
         if self.mem.is_empty() {
             return Ok(());
         }
-        let entries = std::mem::take(&mut self.mem);
+        let entries: Vec<VaeEntry> = std::mem::take(&mut self.mem)
+            .into_iter()
+            .map(|((v_ref, a, e), op)| VaeEntry { v_ref, a, e, op })
+            .collect();
         let metas = flush_vae_entries(&entries, 0, next_page, storage, cache)?;
         if !metas.is_empty() {
             self.l0.push(metas);
@@ -1149,7 +1149,11 @@ impl VaeGroove {
         let mut dead_pages = Vec::new();
         let mut runs = Vec::new();
         if !self.mem.is_empty() {
-            runs.push(std::mem::take(&mut self.mem));
+            let mem_run: Vec<VaeEntry> = std::mem::take(&mut self.mem)
+                .into_iter()
+                .map(|((v_ref, a, e), op)| VaeEntry { v_ref, a, e, op })
+                .collect();
+            runs.push(mem_run);
         }
         let l0_runs = std::mem::take(&mut self.l0);
         for run in l0_runs.into_iter().rev() {
@@ -1193,10 +1197,15 @@ impl VaeGroove {
             None => (0, u32::MAX),
         };
         let mut runs = Vec::new();
-        let s_mem = self.mem.partition_point(|x| vae_key_ord(x, v_ref, a_lo, 0) == std::cmp::Ordering::Less);
-        let e_mem = self.mem.partition_point(|x| vae_key_ord(x, v_ref, a_hi, u64::MAX) != std::cmp::Ordering::Greater);
-        if s_mem < e_mem {
-            runs.push(self.mem[s_mem..e_mem].to_vec());
+        if !self.mem.is_empty() && a_lo <= a_hi {
+            let mem_run: Vec<VaeEntry> = self
+                .mem
+                .range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX))
+                .map(|(&(v_ref, a, e), &op)| VaeEntry { v_ref, a, e, op })
+                .collect();
+            if !mem_run.is_empty() {
+                runs.push(mem_run);
+            }
         }
         for run in self.l0.iter().rev() {
             let r = read_vae_run_range(run, v_ref, a_lo, 0, v_ref, a_hi, u64::MAX, storage, cache)?;
@@ -1221,9 +1230,13 @@ impl VaeGroove {
             None => (0, u32::MAX),
         };
         let mut est = 0u64;
-        let s_mem = self.mem.partition_point(|x| vae_key_ord(x, v_ref, a_lo, 0) == std::cmp::Ordering::Less);
-        let e_mem = self.mem.partition_point(|x| vae_key_ord(x, v_ref, a_hi, u64::MAX) != std::cmp::Ordering::Greater);
-        est += (e_mem.saturating_sub(s_mem)) as u64;
+        if !self.mem.is_empty() && a_lo <= a_hi {
+            est += self
+                .mem
+                .range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX))
+                .take(64)
+                .count() as u64;
+        }
         for run in &self.l0 {
             for m in run {
                 if !(cmp_vae_key(m.max_vr, m.max_a, m.max_e, v_ref, a_lo, 0) < 0
