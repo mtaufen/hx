@@ -27,16 +27,17 @@ impl BenchResult {
 }
 
 fn bench<F: FnMut()>(name: &'static str, min_iters: u64, target_ms: u128, mut f: F, extra: String) -> BenchResult {
-    // Warmup
+    // Warmup & rough calibration
     for _ in 0..min_iters.min(20).max(3) {
         f();
     }
+    let batch_mask: u64 = if min_iters >= 2000 { 255 } else if min_iters >= 200 { 31 } else { 0 };
     let start = Instant::now();
     let mut iters: u64 = 0;
     loop {
         f();
         iters += 1;
-        if iters >= min_iters && start.elapsed().as_millis() >= target_ms {
+        if (iters & batch_mask) == 0 && iters >= min_iters && start.elapsed().as_millis() >= target_ms {
             break;
         }
     }
@@ -236,6 +237,37 @@ fn bench_small_rpc() {
     );
 
     report(&bench(
+        "Raw    construct TelemetryEvent struct",
+        1000,
+        120,
+        || {
+            let v = sample_event(black_box(42));
+            black_box(v);
+        },
+        "native Rust heap fields".to_string(),
+    ));
+    report(&bench(
+        "Raw    clone TelemetryEvent struct",
+        1000,
+        120,
+        || {
+            let v = black_box(&ev).clone();
+            black_box(v);
+        },
+        "deep heap clone".to_string(),
+    ));
+    report(&bench(
+        "STRATA build record only (in-memory)",
+        500,
+        120,
+        || {
+            let mut st = StrataStore::new();
+            let r = build_strata_event(&mut st, black_box(&ev));
+            black_box(r);
+        },
+        "arena alloc, no wire/Merkle".to_string(),
+    ));
+    report(&bench(
         "JSON   serialize (typed struct)",
         1000,
         150,
@@ -325,6 +357,16 @@ fn bench_small_rpc() {
     let (mut dec_st, dec_root, _, _) = StrataStore::import_wire(&strata_bytes, budget).unwrap();
     let _ = &mut dec_st;
     report(&bench(
+        "Raw    struct field read (ev.region)",
+        10000,
+        100,
+        || {
+            let v = black_box(&ev).region.as_str();
+            black_box(v);
+        },
+        "compile-time struct offset".to_string(),
+    ));
+    report(&bench(
         "JSON   Value::get(\"region\")",
         5000,
         120,
@@ -365,6 +407,26 @@ fn bench_medium_document() {
         strata_bytes.len()
     );
 
+    report(&bench(
+        "Raw    construct ConfigBundle struct",
+        100,
+        150,
+        || {
+            let b = sample_bundle(black_box(50), black_box(100));
+            black_box(b);
+        },
+        "50 Vec structs + 100 HashMap".to_string(),
+    ));
+    report(&bench(
+        "Raw    clone ConfigBundle struct",
+        100,
+        150,
+        || {
+            let b = black_box(&bundle).clone();
+            black_box(b);
+        },
+        "deep heap clone".to_string(),
+    ));
     report(&bench(
         "JSON   serialize (bundle)",
         100,
@@ -463,6 +525,16 @@ fn bench_medium_document() {
     let quotas_ref = dec_st.record_get(dec_root, b"quotas").unwrap();
     let q_key = dec_st.str_bytes(b"tenant_0055").unwrap();
     report(&bench(
+        "Raw    HashMap::get(\"tenant_0055\")",
+        5000,
+        120,
+        || {
+            let v = *black_box(&bundle).quotas.get("tenant_0055").unwrap();
+            black_box(v);
+        },
+        "SipHash std::HashMap".to_string(),
+    ));
+    report(&bench(
         "JSON   Value map lookup (\"tenant_0055\")",
         5000,
         120,
@@ -513,6 +585,19 @@ fn bench_large_numeric_array() {
         strata_bytes.len()
     );
 
+    report(&bench(
+        "Raw    build 5,000-elem Vec<i64>",
+        500,
+        150,
+        || {
+            let mut v = Vec::new();
+            for i in 0..n {
+                v.push(black_box(i * 13 + 7));
+            }
+            black_box(v);
+        },
+        "contiguous heap Vec".to_string(),
+    ));
     report(&bench(
         "STRATA build 5,000-elem vec (transient)",
         50,
@@ -594,6 +679,16 @@ fn bench_large_numeric_array() {
 
     let json_dom: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
     report(&bench(
+        "Raw    Vec<i64>[3742] index",
+        10000,
+        100,
+        || {
+            let v = black_box(&series.values)[3742];
+            black_box(v);
+        },
+        "O(1) pointer offset".to_string(),
+    ));
+    report(&bench(
         "STRATA vec_get(3742) on 5,000-elem trie",
         5000,
         120,
@@ -627,6 +722,33 @@ fn bench_updates_transient_vs_cow() {
         base_hm.insert(k, i as i64);
     }
     let json_base: JsonValue = serde_json::to_value(&base_hm).unwrap();
+
+    let mut raw_hm = base_hm.clone();
+    let mut raw_idx = 0usize;
+    let raw_keys: Vec<String> = (0..n).map(|i| format!("k_{i:04}")).collect();
+    report(&bench(
+        "Raw    HashMap::insert (in-place)",
+        5000,
+        150,
+        || {
+            let i = raw_idx % n;
+            raw_idx += 1;
+            raw_hm.insert(raw_keys[i].clone(), (raw_idx as i64) & 0xFFFF);
+            black_box(&raw_hm);
+        },
+        "mutates existing HashMap".to_string(),
+    ));
+    report(&bench(
+        "Raw    HashMap::clone + 1 key update",
+        200,
+        150,
+        || {
+            let mut c = black_box(&base_hm).clone();
+            c.insert("k_0500".to_string(), 99999);
+            black_box(c);
+        },
+        "full O(N) table+key clone".to_string(),
+    ));
 
     // Build STRATA mutable HAMT
     let mut st_mut = StrataStore::new();
@@ -693,6 +815,22 @@ fn bench_updates_transient_vs_cow() {
         "full O(N) deep clone for snapshot".to_string(),
     ));
 
+    let mut raw_snaps = Vec::with_capacity(100);
+    let t_raw0 = Instant::now();
+    for k in 0..100usize {
+        let mut c = base_hm.clone();
+        c.insert(raw_keys[k * 7 % n].clone(), 100_000 + k as i64);
+        raw_snaps.push(c);
+    }
+    let raw_100_ns = t_raw0.elapsed().as_nanos() as f64;
+    let _ = raw_snaps;
+    println!(
+        "{:<46} {:>12} {:>10}  full clone x 100 maps",
+        "Raw    100 HashMap snapshots (clone+upd)",
+        fmt_ns(raw_100_ns),
+        1
+    );
+
     // 100 CoW snapshots of a 1,000-key map: STRATA CoW vs JSON Value::clone
     let snap_base = frozen_snap;
     let mut snap_store = StrataStore::new();
@@ -740,6 +878,30 @@ fn bench_updates_transient_vs_cow() {
         "1,000-entry map snapshot + wire".to_string(),
     ));
     let _ = &mut proto_map_msg;
+
+    // Record O(1) slot update vs Raw struct mutation/clone
+    let mut raw_ev = sample_event(42);
+    report(&bench(
+        "Raw    struct field write (raw_ev.id = x)",
+        10000,
+        100,
+        || {
+            raw_ev.id = black_box(42);
+            black_box(&raw_ev);
+        },
+        "in-place field write".to_string(),
+    ));
+    report(&bench(
+        "Raw    struct clone + 1 field write",
+        1000,
+        120,
+        || {
+            let mut c = black_box(&raw_ev).clone();
+            c.id = 99;
+            black_box(c);
+        },
+        "deep heap clone of Strings/Vec".to_string(),
+    ));
 
     // Record O(1) slot update vs JSON object update
     let mut st_rec = StrataStore::new();
@@ -790,6 +952,26 @@ fn bench_slice_and_merkle_and_security() {
     s.freeze();
     let std_vec: Vec<i64> = (0..n).collect();
 
+    report(&bench(
+        "Raw    &[i64] slice borrow [2500..3500]",
+        10000,
+        100,
+        || {
+            let sub = &black_box(&std_vec)[2500..3500];
+            black_box(sub);
+        },
+        "O(1) borrowed fat pointer".to_string(),
+    ));
+    report(&bench(
+        "Raw    Vec::to_vec copy [2500..3500]",
+        2000,
+        120,
+        || {
+            let sub = black_box(&std_vec)[2500..3500].to_vec();
+            black_box(sub);
+        },
+        "O(K) heap memcpy (8 KB)".to_string(),
+    ));
     report(&bench(
         "STRATA slice(big_vec, 2500, 1000)",
         5000,
@@ -986,7 +1168,7 @@ fn bench_slice_and_merkle_and_security() {
 }
 
 fn main() {
-    println!("STRATA vs JSON (serde_json) vs Proto3 (prost) Benchmark Suite");
+    println!("STRATA vs Raw Rust Structs vs JSON (serde_json) vs Proto3 (prost) Benchmark Suite");
     println!("Release build (opt-level = 3, LTO = thin)");
 
     bench_small_rpc();
