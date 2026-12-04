@@ -18,6 +18,7 @@ verus! {
 //                    each covering `stride = 16^depth` elements except possibly last.
 
 pub const VEC_MAX_DEPTH: u8 = 7;
+pub const VEC_PREALLOC_FLAG: u8 = 0x10;
 
 pub open spec fn spec_pow16(depth: u8) -> u64 {
     if depth == 0 { 1u64 }
@@ -47,18 +48,19 @@ pub fn pow16(depth: u8) -> (p: u64)
     else { 268435456u64 }
 }
 
-pub fn vec_read_meta(arena: &Arena, node_addr: usize) -> (res: Option<(u8, u64, usize)>)
+pub fn vec_read_meta_full(arena: &Arena, node_addr: usize) -> (res: Option<(u8, u64, usize, bool)>)
     requires arena.wf(),
     ensures
         match res {
-            Some((depth, total_len, num_slots)) => {
+            Some((depth, total_len, num_slots, prealloc)) => {
                 depth <= VEC_MAX_DEPTH
                 && total_len >= 1
                 && total_len <= 0x0000_FFFF_FFFF_FFFFu64
                 && 1 <= num_slots && num_slots <= 16
                 && node_addr + 1 + num_slots <= arena.words@.len()
+                && (prealloc ==> node_addr + 17 <= arena.words@.len())
                 && spec_header_kind(arena.words@[node_addr as int]) == KIND_VEC
-                && spec_header_flags(arena.words@[node_addr as int]) == depth
+                && (spec_header_flags(arena.words@[node_addr as int]) & 0x0Fu8) == depth
                 && spec_header_len(arena.words@[node_addr as int]) == total_len
                 && (depth == 0 ==> num_slots as u64 == total_len)
                 && (depth > 0 ==> total_len <= (num_slots as u64) * spec_pow16(depth)
@@ -75,10 +77,14 @@ pub fn vec_read_meta(arena: &Arena, node_addr: usize) -> (res: Option<(u8, u64, 
     if header_kind(hdr) != KIND_VEC {
         return None;
     }
-    let depth = header_flags(hdr);
-    if depth > VEC_MAX_DEPTH {
+    let raw_flags = header_flags(hdr);
+    if (raw_flags & !0x17u8) != 0u8 {
         return None;
     }
+    let depth = raw_flags & 0x0Fu8;
+    let prealloc = (raw_flags & VEC_PREALLOC_FLAG) != 0u8;
+    assert(depth <= VEC_MAX_DEPTH) by (bit_vector)
+        requires (raw_flags & !0x17u8) == 0u8, depth == (raw_flags & 0x0Fu8);
     let total_len = header_len(hdr);
     assert(total_len <= 0x0000_FFFF_FFFF_FFFFu64) by (bit_vector)
         requires total_len == (hdr & 0x0000_FFFF_FFFF_FFFFu64);
@@ -92,7 +98,8 @@ pub fn vec_read_meta(arena: &Arena, node_addr: usize) -> (res: Option<(u8, u64, 
     }
     let slots_u64 = (total_len - 1) / stride + 1;
     let num_slots = slots_u64 as usize;
-    if 1 + num_slots > arena_len - node_addr {
+    let req_slots: usize = if prealloc { 16 } else { num_slots };
+    if 1 + req_slots > arena_len - node_addr {
         return None;
     }
     assert(total_len <= (num_slots as u64) * stride && (num_slots as u64 - 1) * stride < total_len) by (nonlinear_arith)
@@ -101,6 +108,30 @@ pub fn vec_read_meta(arena: &Arena, node_addr: usize) -> (res: Option<(u8, u64, 
             stride >= 1u64 && stride <= 268435456u64,
             slots_u64 == ((total_len - 1) as u64 / stride) + 1,
             num_slots as u64 == slots_u64;
+    Some((depth, total_len, num_slots, prealloc))
+}
+
+pub fn vec_read_meta(arena: &Arena, node_addr: usize) -> (res: Option<(u8, u64, usize)>)
+    requires arena.wf(),
+    ensures
+        match res {
+            Some((depth, total_len, num_slots)) => {
+                depth <= VEC_MAX_DEPTH
+                && total_len >= 1
+                && total_len <= 0x0000_FFFF_FFFF_FFFFu64
+                && 1 <= num_slots && num_slots <= 16
+                && node_addr + 1 + num_slots <= arena.words@.len()
+                && spec_header_kind(arena.words@[node_addr as int]) == KIND_VEC
+                && (spec_header_flags(arena.words@[node_addr as int]) & 0x0Fu8) == depth
+                && spec_header_len(arena.words@[node_addr as int]) == total_len
+                && (depth == 0 ==> num_slots as u64 == total_len)
+                && (depth > 0 ==> total_len <= (num_slots as u64) * spec_pow16(depth)
+                    && (num_slots as u64 - 1) * spec_pow16(depth) < total_len)
+            },
+            None => true,
+        },
+{
+    let (depth, total_len, num_slots, _) = vec_read_meta_full(arena, node_addr)?;
     Some((depth, total_len, num_slots))
 }
 
@@ -111,33 +142,33 @@ pub fn vec_alloc_single(
 ) -> (res: Option<usize>)
     requires
         old(arena).wf(),
-        old(arena).words@.len() + 2 <= usize::MAX,
+        old(arena).words@.len() + 17 <= usize::MAX,
     ensures
         final(arena).wf(),
         final(arena).freeze_watermark == old(arena).freeze_watermark,
         final(arena).words@.len() >= old(arena).words@.len(),
         forall |i: int| 0 <= i < old(arena).freeze_watermark ==> final(arena).words@[i] == old(arena).words@[i],
         match res {
-            Some(addr) => final(arena).freeze_watermark <= addr && addr + 2 <= final(arena).words@.len(),
+            Some(addr) => final(arena).freeze_watermark <= addr && addr + 17 <= final(arena).words@.len(),
             None => true,
         },
 {
-    let addr = arena.alloc_words(2);
+    let addr = arena.alloc_words(17);
     let arena_len = arena.len();
     let rv = if val_tag(val) == ValTag::Ref44 {
         if val_base >= arena_len {
-            let _ = arena.try_free_words(addr, 2, false);
+            let _ = arena.try_free_words(addr, 17, false);
             return None;
         }
         match rebase_val64(val, val_base, addr + 1, arena_len, false) {
             Some(r) => r,
             None => {
-                let _ = arena.try_free_words(addr, 2, false);
+                let _ = arena.try_free_words(addr, 17, false);
                 return None;
             }
         }
     } else { val };
-    arena.write_word_mutable(addr, pack_header(KIND_VEC, 0u8, 1u64));
+    arena.write_word_mutable(addr, pack_header(KIND_VEC, VEC_PREALLOC_FLAG, 1u64));
     arena.write_word_mutable(addr + 1, rv.raw);
     Some(addr)
 }
@@ -254,7 +285,7 @@ pub fn vec_set(
         if arena.len() > usize::MAX - node_words { return None; }
         let new_addr = arena.alloc_words(node_words);
         let new_len = arena.len();
-        arena.write_word_mutable(new_addr, arena.read_word(node_addr));
+        arena.write_word_mutable(new_addr, pack_header(KIND_VEC, 0u8, total_len));
         let mut i: usize = 0;
         while i < num_slots
             invariant
@@ -310,7 +341,7 @@ pub fn vec_set(
     if arena.len() > usize::MAX - node_words { return None; }
     let new_addr = arena.alloc_words(node_words);
     let new_len = arena.len();
-    arena.write_word_mutable(new_addr, arena.read_word(node_addr));
+    arena.write_word_mutable(new_addr, pack_header(KIND_VEC, depth, total_len));
     let mut i: usize = 0;
     while i < num_slots
         invariant
@@ -350,7 +381,7 @@ fn vec_alloc_spine(
     requires
         old(arena).wf(),
         depth <= VEC_MAX_DEPTH,
-        old(arena).words@.len() <= usize::MAX - 32,
+        old(arena).words@.len() <= usize::MAX - 200,
     ensures
         final(arena).wf(),
         final(arena).freeze_watermark == old(arena).freeze_watermark,
@@ -366,12 +397,12 @@ fn vec_alloc_spine(
         return vec_alloc_single(arena, val_base, val);
     }
     let child_addr = vec_alloc_spine(arena, depth - 1, val_base, val)?;
-    if arena.len() > usize::MAX - 2 { return None; }
-    let addr = arena.alloc_words(2);
+    if arena.len() > usize::MAX - 17 { return None; }
+    let addr = arena.alloc_words(17);
     let arena_len = arena.len();
-    assert(addr + 2 <= arena_len);
+    assert(addr + 17 <= arena_len);
     let cref = make_rel_ref(KIND_VEC, addr + 1, child_addr)?;
-    arena.write_word_mutable(addr, pack_header(KIND_VEC, depth, 1u64));
+    arena.write_word_mutable(addr, pack_header(KIND_VEC, depth | VEC_PREALLOC_FLAG, 1u64));
     arena.write_word_mutable(addr + 1, cref.raw);
     Some(addr)
 }
@@ -400,7 +431,7 @@ fn vec_push_nonfull(
         },
     decreases expected_depth,
 {
-    let (depth, total_len, num_slots) = match vec_read_meta(arena, node_addr) {
+    let (depth, total_len, num_slots, prealloc) = match vec_read_meta_full(arena, node_addr) {
         Some(m) => m,
         None => return None,
     };
@@ -412,12 +443,24 @@ fn vec_push_nonfull(
     let old_words = 1 + num_slots;
 
     if depth == 0 {
+        if is_mut && prealloc {
+            if num_slots >= 16 { return None; }
+            let target_slot = node_addr + 1 + num_slots;
+            let arena_len = arena.len();
+            let rv_new = if val_tag(val) == ValTag::Ref44 {
+                if val_base >= arena_len { return None; }
+                rebase_val64(val, val_base, target_slot, arena_len, false)?
+            } else { val };
+            arena.write_word_mutable(node_addr, pack_header(KIND_VEC, VEC_PREALLOC_FLAG, total_len + 1));
+            arena.write_word_mutable(target_slot, rv_new.raw);
+            return Some(node_addr);
+        }
         let new_slots = num_slots + 1;
-        let new_words = 1 + new_slots;
-        if arena.len() > usize::MAX - new_words { return None; }
-        let new_addr = arena.alloc_words(new_words);
+        if new_slots > 16 { return None; }
+        if arena.len() > usize::MAX - 17 { return None; }
+        let new_addr = arena.alloc_words(17);
         let new_len = arena.len();
-        arena.write_word_mutable(new_addr, pack_header(KIND_VEC, 0u8, total_len + 1));
+        arena.write_word_mutable(new_addr, pack_header(KIND_VEC, VEC_PREALLOC_FLAG, total_len + 1));
         let mut i: usize = 0;
         while i < num_slots
             invariant
@@ -426,11 +469,10 @@ fn vec_push_nonfull(
                 arena.freeze_watermark <= new_addr,
                 new_len == arena.words@.len(),
                 new_len >= old(arena).words@.len(),
-                new_addr + new_words <= new_len,
+                new_addr + 17 <= new_len,
                 node_addr + old_words <= new_len,
                 old_words == 1 + num_slots,
-                new_words == 1 + new_slots,
-                new_slots == num_slots + 1,
+                num_slots < 16,
                 i <= num_slots,
                 forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
             decreases num_slots - i,
@@ -456,12 +498,17 @@ fn vec_push_nonfull(
     if need_new_child {
         if num_slots >= 16 { return None; }
         let new_child_addr = vec_alloc_spine(arena, depth - 1, val_base, val)?;
-        let new_slots = num_slots + 1;
-        let new_words = 1 + new_slots;
-        if arena.len() > usize::MAX - new_words { return None; }
-        let new_addr = arena.alloc_words(new_words);
+        if is_mut && prealloc {
+            let target_slot = node_addr + 1 + num_slots;
+            let cref = make_rel_ref(KIND_VEC, target_slot, new_child_addr)?;
+            arena.write_word_mutable(node_addr, pack_header(KIND_VEC, depth | VEC_PREALLOC_FLAG, total_len + 1));
+            arena.write_word_mutable(target_slot, cref.raw);
+            return Some(node_addr);
+        }
+        if arena.len() > usize::MAX - 17 { return None; }
+        let new_addr = arena.alloc_words(17);
         let new_len = arena.len();
-        arena.write_word_mutable(new_addr, pack_header(KIND_VEC, depth, total_len + 1));
+        arena.write_word_mutable(new_addr, pack_header(KIND_VEC, depth | VEC_PREALLOC_FLAG, total_len + 1));
         let mut i: usize = 0;
         while i < num_slots
             invariant
@@ -470,11 +517,10 @@ fn vec_push_nonfull(
                 arena.freeze_watermark <= new_addr,
                 new_len == arena.words@.len(),
                 new_len >= old(arena).words@.len(),
-                new_addr + new_words <= new_len,
+                new_addr + 17 <= new_len,
                 node_addr + old_words <= new_len,
                 old_words == 1 + num_slots,
-                new_words == 1 + new_slots,
-                new_slots == num_slots + 1,
+                num_slots < 16,
                 i <= num_slots,
                 forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
             decreases num_slots - i,
@@ -505,14 +551,15 @@ fn vec_push_nonfull(
     let new_child_addr = vec_push_nonfull(arena, old_child_addr, val_base, val, depth - 1, secure_scrub)?;
     if is_mut {
         let cref = make_rel_ref(KIND_VEC, last_slot, new_child_addr)?;
-        arena.write_word_mutable(node_addr, pack_header(KIND_VEC, depth, total_len + 1));
+        let out_flags = if prealloc { depth | VEC_PREALLOC_FLAG } else { depth };
+        arena.write_word_mutable(node_addr, pack_header(KIND_VEC, out_flags, total_len + 1));
         arena.write_word_mutable(last_slot, cref.raw);
         return Some(node_addr);
     }
-    if arena.len() > usize::MAX - old_words { return None; }
-    let new_addr = arena.alloc_words(old_words);
+    if arena.len() > usize::MAX - 17 { return None; }
+    let new_addr = arena.alloc_words(17);
     let new_len = arena.len();
-    arena.write_word_mutable(new_addr, pack_header(KIND_VEC, depth, total_len + 1));
+    arena.write_word_mutable(new_addr, pack_header(KIND_VEC, depth | VEC_PREALLOC_FLAG, total_len + 1));
     let mut i: usize = 0;
     while i < num_slots
         invariant
@@ -521,9 +568,10 @@ fn vec_push_nonfull(
             arena.freeze_watermark <= new_addr,
             new_len == arena.words@.len(),
             new_len >= old(arena).words@.len(),
-            new_addr + old_words <= new_len,
+            new_addr + 17 <= new_len,
             node_addr + old_words <= new_len,
             old_words == 1 + num_slots,
+            num_slots <= 16,
             i <= num_slots,
             forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
         decreases num_slots - i,
@@ -576,13 +624,13 @@ pub fn vec_push(
     }
     // Root is full: allocate a new spine of `depth` for the new element, and new root at `depth + 1`
     let right_child = vec_alloc_spine(arena, depth, val_base, val)?;
-    if arena.len() > usize::MAX - 3 { return None; }
-    let new_root = arena.alloc_words(3);
+    if arena.len() > usize::MAX - 17 { return None; }
+    let new_root = arena.alloc_words(17);
     let arena_len = arena.len();
-    assert(new_root + 3 <= arena_len);
+    assert(new_root + 17 <= arena_len);
     let left_ref = make_rel_ref(KIND_VEC, new_root + 1, root_addr)?;
     let right_ref = make_rel_ref(KIND_VEC, new_root + 2, right_child)?;
-    arena.write_word_mutable(new_root, pack_header(KIND_VEC, depth + 1, total_len + 1));
+    arena.write_word_mutable(new_root, pack_header(KIND_VEC, (depth + 1) | VEC_PREALLOC_FLAG, total_len + 1));
     arena.write_word_mutable(new_root + 1, left_ref.raw);
     arena.write_word_mutable(new_root + 2, right_ref.raw);
     Some(new_root)
@@ -610,22 +658,29 @@ pub fn vec_pop(
         },
     decreases expected_depth,
 {
-    let (depth, total_len, num_slots) = match vec_read_meta(arena, node_addr) {
+    let (depth, total_len, num_slots, prealloc) = match vec_read_meta_full(arena, node_addr) {
         Some(m) => m,
         None => return Err(()),
     };
     if depth != expected_depth { return Err(()); }
     let is_mut = arena.is_mutable_addr(node_addr);
-    let old_words = 1 + num_slots;
+    let old_alloc_words: usize = if prealloc { 17 } else { 1 + num_slots };
 
     if total_len <= 1 {
         if is_mut {
-            let _ = arena.try_free_words(node_addr, old_words, secure_scrub);
+            let _ = arena.try_free_words(node_addr, old_alloc_words, secure_scrub);
         }
         return Ok(None);
     }
 
     if depth == 0 {
+        if is_mut && prealloc {
+            if secure_scrub {
+                arena.write_word_mutable(node_addr + num_slots, 0u64);
+            }
+            arena.write_word_mutable(node_addr, pack_header(KIND_VEC, VEC_PREALLOC_FLAG, total_len - 1));
+            return Ok(Some(node_addr));
+        }
         let new_slots = num_slots - 1;
         let new_words = 1 + new_slots;
         if arena.len() > usize::MAX - new_words { return Err(()); }
@@ -641,8 +696,7 @@ pub fn vec_pop(
                 new_len == arena.words@.len(),
                 new_len >= old(arena).words@.len(),
                 new_addr + new_words <= new_len,
-                node_addr + old_words <= new_len,
-                old_words == 1 + num_slots,
+                node_addr + 1 + num_slots <= new_len,
                 new_words == 1 + new_slots,
                 new_slots == num_slots - 1,
                 i <= new_slots,
@@ -657,7 +711,7 @@ pub fn vec_pop(
             i = i + 1;
         }
         if is_mut {
-            let _ = arena.try_free_words(node_addr, old_words, secure_scrub);
+            let _ = arena.try_free_words(node_addr, old_alloc_words, secure_scrub);
         }
         return Ok(Some(new_addr));
     }
@@ -674,16 +728,18 @@ pub fn vec_pop(
         Some(a) => a, None => return Err(()),
     };
     let sub_res = vec_pop(arena, old_child_addr, depth - 1, secure_scrub)?;
+    let out_flags = if prealloc { depth | VEC_PREALLOC_FLAG } else { depth };
     match sub_res {
         Some(new_child_addr) => {
             if is_mut {
                 let cref = match make_rel_ref(KIND_VEC, last_slot, new_child_addr) {
                     Some(r) => r, None => return Err(()),
                 };
-                arena.write_word_mutable(node_addr, pack_header(KIND_VEC, depth, total_len - 1));
+                arena.write_word_mutable(node_addr, pack_header(KIND_VEC, out_flags, total_len - 1));
                 arena.write_word_mutable(last_slot, cref.raw);
                 return Ok(Some(node_addr));
             }
+            let old_words = 1 + num_slots;
             if arena.len() > usize::MAX - old_words { return Err(()); }
             let new_addr = arena.alloc_words(old_words);
             let new_len = arena.len();
@@ -723,9 +779,16 @@ pub fn vec_pop(
         None => {
             if num_slots <= 1 {
                 if is_mut {
-                    let _ = arena.try_free_words(node_addr, old_words, secure_scrub);
+                    let _ = arena.try_free_words(node_addr, old_alloc_words, secure_scrub);
                 }
                 return Ok(None);
+            }
+            if is_mut && prealloc {
+                if secure_scrub {
+                    arena.write_word_mutable(node_addr + num_slots, 0u64);
+                }
+                arena.write_word_mutable(node_addr, pack_header(KIND_VEC, depth | VEC_PREALLOC_FLAG, total_len - 1));
+                return Ok(Some(node_addr));
             }
             let new_slots = num_slots - 1;
             let new_words = 1 + new_slots;
@@ -742,8 +805,7 @@ pub fn vec_pop(
                     new_len == arena.words@.len(),
                     new_len >= old(arena).words@.len(),
                     new_addr + new_words <= new_len,
-                    node_addr + old_words <= new_len,
-                    old_words == 1 + num_slots,
+                    node_addr + 1 + num_slots <= new_len,
                     new_words == 1 + new_slots,
                     new_slots == num_slots - 1,
                     i <= new_slots,
@@ -758,11 +820,181 @@ pub fn vec_pop(
                 i = i + 1;
             }
             if is_mut {
-                let _ = arena.try_free_words(node_addr, old_words, secure_scrub);
+                let _ = arena.try_free_words(node_addr, old_alloc_words, secure_scrub);
             }
             Ok(Some(new_addr))
         }
     }
+}
+
+/// Bulk bottom-up 16-way vector builder from a non-empty slice of `(slot_base, Val64)`.
+/// Allocates 17-word pre-sized transient nodes on the rightmost partial node at each level
+/// (and 17 words on all full nodes), so subsequent `vec_push` / `vec_pop` calls are O(1) in-place.
+pub fn vec_from_slice(
+    arena: &mut Arena,
+    items: &[(usize, Val64)],
+) -> (res: Option<usize>)
+    requires
+        old(arena).wf(),
+        items@.len() >= 1 && items@.len() <= 1048576,
+        old(arena).words@.len() <= usize::MAX / 2,
+        forall |k: int| 0 <= k < items@.len() ==> (
+            (spec_val_tag(items@[k].1.raw) != ValTag::Ref44 ==> items@[k].0 == 0)
+            && (spec_val_tag(items@[k].1.raw) == ValTag::Ref44 ==> items@[k].0 < old(arena).words@.len())
+        ),
+    ensures
+        final(arena).wf(),
+        final(arena).freeze_watermark == old(arena).freeze_watermark,
+        final(arena).words@.len() >= old(arena).words@.len(),
+        forall |i: int| 0 <= i < old(arena).freeze_watermark ==> final(arena).words@[i] == old(arena).words@[i],
+        match res {
+            Some(addr) => addr < final(arena).words@.len(),
+            None => true,
+        },
+{
+    let n = items.len();
+    let mut cur_nodes: Vec<(usize, u64)> = Vec::with_capacity((n + 15) / 16);
+    let mut start: usize = 0;
+    while start < n
+        invariant
+            arena.wf(),
+            arena.freeze_watermark == old(arena).freeze_watermark,
+            arena.words@.len() >= old(arena).words@.len(),
+            n == items@.len() && n >= 1 && n <= 1048576,
+            start <= n,
+            start > 0 ==> cur_nodes@.len() >= 1,
+            forall |k: int| 0 <= k < items@.len() ==> (
+                (spec_val_tag(items@[k].1.raw) != ValTag::Ref44 ==> items@[k].0 == 0)
+                && (spec_val_tag(items@[k].1.raw) == ValTag::Ref44 ==> items@[k].0 < old(arena).words@.len())
+            ),
+            forall |k: int| 0 <= k < cur_nodes@.len() ==> cur_nodes@[k].0 < arena.words@.len(),
+            forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+        decreases n - start,
+    {
+        let rem = n - start;
+        let chunk: usize = if rem > 16 { 16 } else { rem };
+        if arena.len() > usize::MAX - 17 { return None; }
+        let addr = arena.alloc_words(17);
+        let arena_len = arena.len();
+        arena.write_word_mutable(addr, pack_header(KIND_VEC, VEC_PREALLOC_FLAG, chunk as u64));
+        let mut k: usize = 0;
+        while k < chunk
+            invariant
+                arena.wf(),
+                arena.freeze_watermark == old(arena).freeze_watermark,
+                arena.freeze_watermark <= addr,
+                arena_len == arena.words@.len(),
+                arena_len >= old(arena).words@.len(),
+                addr + 17 <= arena_len,
+                start + chunk <= n && n == items@.len(),
+                chunk <= 16,
+                k <= chunk,
+                forall |m: int| 0 <= m < items@.len() ==> (
+                    (spec_val_tag(items@[m].1.raw) != ValTag::Ref44 ==> items@[m].0 == 0)
+                    && (spec_val_tag(items@[m].1.raw) == ValTag::Ref44 ==> items@[m].0 < arena_len)
+                ),
+                forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+            decreases chunk - k,
+        {
+            let (eb, ev) = items[start + k];
+            let slot = addr + 1 + k;
+            let rv = if val_tag(ev) == ValTag::Ref44 { rebase_val64(ev, eb, slot, arena_len, false)? } else { ev };
+            arena.write_word_mutable(slot, rv.raw);
+            k = k + 1;
+        }
+        cur_nodes.push((addr, chunk as u64));
+        start = start + chunk;
+    }
+
+    let mut depth: u8 = 1u8;
+    while cur_nodes.len() > 1
+        invariant
+            arena.wf(),
+            arena.freeze_watermark == old(arena).freeze_watermark,
+            arena.words@.len() >= old(arena).words@.len(),
+            cur_nodes@.len() >= 1,
+            depth >= 1u8,
+            forall |k: int| 0 <= k < cur_nodes@.len() ==> cur_nodes@[k].0 < arena.words@.len(),
+            forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+        decreases cur_nodes@.len(),
+    {
+        if depth > VEC_MAX_DEPTH {
+            return None;
+        }
+        let cn = cur_nodes.len();
+        let mut next_nodes: Vec<(usize, u64)> = Vec::with_capacity(cn / 16 + 1);
+        let mut s: usize = 0;
+        while s < cn
+            invariant
+                arena.wf(),
+                arena.freeze_watermark == old(arena).freeze_watermark,
+                arena.words@.len() >= old(arena).words@.len(),
+                cn == cur_nodes@.len() && cn > 1,
+                s <= cn,
+                s == 0 ==> next_nodes@.len() == 0,
+                s > 0 ==> next_nodes@.len() >= 1,
+                s < cn ==> next_nodes@.len() * 16 == s,
+                s == cn ==> (next_nodes@.len() - 1) * 16 < cn,
+                forall |k: int| 0 <= k < cur_nodes@.len() ==> cur_nodes@[k].0 < arena.words@.len(),
+                forall |k: int| 0 <= k < next_nodes@.len() ==> next_nodes@[k].0 < arena.words@.len(),
+                forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+            decreases cn - s,
+        {
+            let rem = cn - s;
+            let chunk: usize = if rem > 16 { 16 } else { rem };
+            let mut total_cnt: u64 = 0u64;
+            let mut c: usize = 0;
+            while c < chunk
+                invariant
+                    arena.wf(),
+                    arena.freeze_watermark == old(arena).freeze_watermark,
+                    arena.words@.len() >= old(arena).words@.len(),
+                    forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+                    c <= chunk && s + chunk <= cn && cn == cur_nodes@.len(),
+                    total_cnt <= 0x0000_FFFF_FFFF_FFFFu64,
+                decreases chunk - c,
+            {
+                let cnt = cur_nodes[s + c].1;
+                if cnt > 0x0000_FFFF_FFFF_FFFFu64 || total_cnt > 0x0000_FFFF_FFFF_FFFFu64 - cnt {
+                    return None;
+                }
+                total_cnt = total_cnt + cnt;
+                c = c + 1;
+            }
+            if arena.len() > usize::MAX - 17 { return None; }
+            let addr = arena.alloc_words(17);
+            let arena_len = arena.len();
+            arena.write_word_mutable(addr, pack_header(KIND_VEC, depth | VEC_PREALLOC_FLAG, total_cnt));
+            let mut k: usize = 0;
+            while k < chunk
+                invariant
+                    arena.wf(),
+                    arena.freeze_watermark == old(arena).freeze_watermark,
+                    arena.freeze_watermark <= addr,
+                    arena_len == arena.words@.len(),
+                    arena_len >= old(arena).words@.len(),
+                    addr + 17 <= arena_len,
+                    s + chunk <= cn && cn == cur_nodes@.len(),
+                    chunk <= 16,
+                    k <= chunk,
+                    forall |m: int| 0 <= m < cur_nodes@.len() ==> cur_nodes@[m].0 < arena_len,
+                    forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+                decreases chunk - k,
+            {
+                let slot = addr + 1 + k;
+                let cref = make_rel_ref(KIND_VEC, slot, cur_nodes[s + k].0)?;
+                arena.write_word_mutable(slot, cref.raw);
+                k = k + 1;
+            }
+            next_nodes.push((addr, total_cnt));
+            s = s + chunk;
+        }
+        assert(next_nodes@.len() < cn) by (nonlinear_arith)
+            requires cn > 1, next_nodes@.len() >= 1, (next_nodes@.len() - 1) * 16 < cn;
+        cur_nodes = next_nodes;
+        depth = depth + 1u8;
+    }
+    Some(cur_nodes[0].0)
 }
 
 // ============================================================================

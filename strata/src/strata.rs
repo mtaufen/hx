@@ -30,6 +30,7 @@ pub struct StrataRef {
 pub struct StrataStore {
     pub arena: Arena,
     pub syms: SymbolTable,
+    pub shapes: ShapeCache,
     pub merkle_cache: MerkleCache,
 }
 
@@ -71,7 +72,7 @@ fn shape_is_strictly_sorted(arena: &Arena, shape_addr: usize, count: usize) -> (
 
 impl StrataStore {
     pub open spec fn wf(&self) -> bool {
-        self.arena.wf() && self.syms.wf()
+        self.arena.wf() && self.syms.wf() && self.shapes.wf() && self.merkle_cache.wf()
     }
 
     pub fn new() -> (s: Self)
@@ -80,6 +81,7 @@ impl StrataStore {
         StrataStore {
             arena: Arena::new(),
             syms: SymbolTable::new(),
+            shapes: ShapeCache::new(),
             merkle_cache: MerkleCache::new(),
         }
     }
@@ -296,6 +298,50 @@ impl StrataStore {
             },
             _ => None,
         }
+    }
+
+    pub fn vec_from_slice(&mut self, items: &[StrataRef]) -> (res: Option<StrataRef>)
+        requires old(self).wf(),
+        ensures final(self).wf(),
+    {
+        let n = items.len();
+        if n == 0 {
+            return Some(StrataStore::empty_vec());
+        }
+        if n > 1048576 || self.arena.len() > usize::MAX / 2 {
+            return None;
+        }
+        let alen = self.arena.len();
+        let mut pairs: Vec<(usize, Val64)> = Vec::with_capacity(n);
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.wf(),
+                alen == self.arena.words@.len(),
+                n == items@.len(),
+                i <= n,
+                pairs@.len() == i,
+                forall |k: int| 0 <= k < pairs@.len() ==> (
+                    (spec_val_tag(pairs@[k].1.raw) != ValTag::Ref44 ==> pairs@[k].0 == 0)
+                    && (spec_val_tag(pairs@[k].1.raw) == ValTag::Ref44 ==> pairs@[k].0 < alen)
+                ),
+            decreases n - i,
+        {
+            let el = items[i];
+            match val_tag(el.val) {
+                ValTag::Ref44 => {
+                    if el.slot_base >= alen { return None; }
+                    pairs.push((el.slot_base, el.val));
+                },
+                _ => {
+                    pairs.push((0usize, el.val));
+                },
+            }
+            i = i + 1;
+        }
+        let root_addr = vec_from_slice(&mut self.arena, pairs.as_slice())?;
+        let r = make_rel_ref(KIND_VEC, root_addr, root_addr)?;
+        Some(StrataRef { slot_base: root_addr, val: r })
     }
 
     pub fn vec_set(&mut self, vref: StrataRef, idx: u64, elem: StrataRef) -> (res: Option<StrataRef>)
@@ -554,7 +600,7 @@ impl StrataStore {
             j = j + 1;
         }
         if self.arena.len() > usize::MAX - 8 - 2 * n { return None; }
-        let shape_addr = alloc_shape(&mut self.arena, sids.as_slice());
+        let shape_addr = get_or_alloc_shape(&mut self.arena, &mut self.shapes, sids.as_slice());
         if self.arena.len() > usize::MAX - 2 - n { return None; }
         let rec_addr = self.arena.alloc_words(2 + n);
         let alen = self.arena.len();
@@ -858,9 +904,9 @@ impl StrataStore {
                 None => true,
             },
     {
-        let (a, s, slot, val) = vacuum_arena(&mut self.arena, &self.syms, root.slot_base, root.val, secure_scrub_old)?;
+        let (a, s, sh, slot, val) = vacuum_arena(&mut self.arena, &self.syms, root.slot_base, root.val, secure_scrub_old)?;
         Some((
-            StrataStore { arena: a, syms: s, merkle_cache: MerkleCache::new() },
+            StrataStore { arena: a, syms: s, shapes: sh, merkle_cache: MerkleCache::new() },
             StrataRef { slot_base: slot, val },
         ))
     }
@@ -874,7 +920,17 @@ impl StrataStore {
     pub fn import_wire(bytes: &[u8], budget: WireBudget) -> Result<(StrataStore, StrataRef, Digest32, WireStats), WireError> {
         let (arena, syms, slot, val, merkle, stats) = decode_wire_checked(bytes, budget)?;
         Ok((
-            StrataStore { arena, syms, merkle_cache: MerkleCache::new() },
+            StrataStore { arena, syms, shapes: ShapeCache::new(), merkle_cache: MerkleCache::new() },
+            StrataRef { slot_base: slot, val },
+            merkle,
+            stats,
+        ))
+    }
+
+    pub fn import_wire_mac_only(bytes: &[u8], budget: WireBudget) -> Result<(StrataStore, StrataRef, Digest32, WireStats), WireError> {
+        let (arena, syms, slot, val, merkle, stats) = decode_wire_mac_only(bytes, budget)?;
+        Ok((
+            StrataStore { arena, syms, shapes: ShapeCache::new(), merkle_cache: MerkleCache::new() },
             StrataRef { slot_base: slot, val },
             merkle,
             stats,

@@ -472,4 +472,371 @@ pub fn blake3_domain_hash_inline6(domain_tag: u8, tmp: &[u8; 6], len: usize) -> 
     cv_to_bytes(&cv)
 }
 
+/// Verified pure-Rust streaming BLAKE3 hasher (matches standard BLAKE3 bit-for-bit).
+pub struct PureBlake3Hasher {
+    cv_stack: Vec<[u32; 8]>,
+    chunk_cv: [u32; 8],
+    chunk_counter: u64,
+    chunk_bytes: usize,
+    block_buf: [u8; 64],
+    block_len: usize,
+    blocks_compressed: usize,
+}
+
+impl PureBlake3Hasher {
+    pub closed spec fn wf(&self) -> bool {
+        self.block_len <= 64 && self.chunk_bytes <= CHUNK_LEN
+    }
+
+    pub fn new() -> (h: Self)
+        ensures h.wf(),
+    {
+        PureBlake3Hasher {
+            cv_stack: Vec::new(),
+            chunk_cv: BLAKE3_IV,
+            chunk_counter: 0u64,
+            chunk_bytes: 0usize,
+            block_buf: [0u8; 64],
+            block_len: 0usize,
+            blocks_compressed: 0usize,
+        }
+    }
+
+    fn compress_current_block(&mut self, flags_extra: u32)
+        requires
+            old(self).block_len <= 64,
+            old(self).chunk_bytes <= CHUNK_LEN,
+        ensures
+            final(self).block_len == 0usize,
+            final(self).chunk_bytes == old(self).chunk_bytes,
+            final(self).cv_stack@ == old(self).cv_stack@,
+            final(self).chunk_counter == old(self).chunk_counter,
+            final(self).blocks_compressed >= old(self).blocks_compressed,
+    {
+        let mut padded = self.block_buf;
+        let mut z = self.block_len;
+        while z < 64
+            invariant z <= 64,
+            decreases 64 - z,
+        {
+            padded[z] = 0u8;
+            z = z + 1;
+        }
+        let words = words_from_padded_64(&padded);
+        let mut flags = flags_extra;
+        if self.blocks_compressed == 0 {
+            flags = flags | CHUNK_START;
+        }
+        let out = blake3_compress(&self.chunk_cv, &words, self.chunk_counter, self.block_len as u32, flags);
+        self.chunk_cv = first8(&out);
+        if self.blocks_compressed < usize::MAX {
+            self.blocks_compressed = self.blocks_compressed + 1;
+        }
+        self.block_len = 0;
+    }
+
+    fn push_completed_chunk(&mut self, cv: [u32; 8])
+        ensures
+            final(self).chunk_bytes == 0usize,
+            final(self).block_len == 0usize,
+            final(self).blocks_compressed == 0usize,
+    {
+        let mut total_chunks = if self.chunk_counter < u64::MAX { self.chunk_counter + 1u64 } else { 1u64 };
+        let mut new_cv = cv;
+        while (total_chunks & 1u64) == 0u64 && self.cv_stack.len() > 0
+            invariant total_chunks >= 1,
+            decreases self.cv_stack@.len(),
+        {
+            assert((total_chunks >> 1u64) >= 1u64) by (bit_vector)
+                requires total_chunks >= 1u64, (total_chunks & 1u64) == 0u64;
+            let left = self.cv_stack.pop().unwrap();
+            new_cv = parent_cv(&left, &new_cv, &BLAKE3_IV, false);
+            total_chunks = total_chunks >> 1u64;
+        }
+        self.cv_stack.push(new_cv);
+        if self.chunk_counter < u64::MAX {
+            self.chunk_counter = self.chunk_counter + 1u64;
+        }
+        self.chunk_cv = BLAKE3_IV;
+        self.chunk_bytes = 0usize;
+        self.block_len = 0usize;
+        self.blocks_compressed = 0usize;
+    }
+
+    pub fn update_u8(&mut self, b: u8)
+        requires old(self).wf(),
+        ensures final(self).wf(),
+    {
+        if self.chunk_bytes == CHUNK_LEN {
+            self.compress_current_block(CHUNK_END);
+            let done_cv = self.chunk_cv;
+            self.push_completed_chunk(done_cv);
+        } else if self.block_len == 64 {
+            self.compress_current_block(0u32);
+        }
+        self.block_buf[self.block_len] = b;
+        self.block_len = self.block_len + 1;
+        self.chunk_bytes = self.chunk_bytes + 1;
+    }
+
+    pub fn update(&mut self, data: &[u8])
+        requires old(self).wf(),
+        ensures final(self).wf(),
+    {
+        let mut i: usize = 0;
+        let n = data.len();
+        while i < n
+            invariant
+                n == data@.len(),
+                i <= n,
+                self.wf(),
+            decreases n - i,
+        {
+            self.update_u8(data[i]);
+            i = i + 1;
+        }
+    }
+
+    pub fn update_u16_le(&mut self, v: u16)
+        requires old(self).wf(),
+        ensures final(self).wf(),
+    {
+        #[cfg_attr(verus_keep_ghost, verifier::truncate)]
+        let b0 = (v & 0xFFu16) as u8;
+        #[cfg_attr(verus_keep_ghost, verifier::truncate)]
+        let b1 = ((v >> 8u16) & 0xFFu16) as u8;
+        self.update_u8(b0);
+        self.update_u8(b1);
+    }
+
+    pub fn update_u64_le(&mut self, v: u64)
+        requires old(self).wf(),
+        ensures final(self).wf(),
+    {
+        let mut k: usize = 0;
+        while k < 8
+            invariant
+                k <= 8,
+                self.wf(),
+            decreases 8 - k,
+        {
+            let shift = (k * 8) as u64;
+            #[cfg_attr(verus_keep_ghost, verifier::truncate)]
+            let b = ((v >> shift) & 0xFFu64) as u8;
+            self.update_u8(b);
+            k = k + 1;
+        }
+    }
+
+    pub fn finalize(&self) -> Digest32
+        requires self.wf(),
+    {
+        let mut padded = self.block_buf;
+        let mut z = self.block_len;
+        while z < 64
+            invariant z <= 64,
+            decreases 64 - z,
+        {
+            padded[z] = 0u8;
+            z = z + 1;
+        }
+        let words = words_from_padded_64(&padded);
+        let mut flags = CHUNK_END;
+        if self.blocks_compressed == 0 {
+            flags = flags | CHUNK_START;
+        }
+        let has_stack = self.cv_stack.len() > 0;
+        if !has_stack {
+            flags = flags | ROOT;
+        }
+        let out = blake3_compress(&self.chunk_cv, &words, self.chunk_counter, self.block_len as u32, flags);
+        let mut new_cv = first8(&out);
+        if !has_stack {
+            return cv_to_bytes(&new_cv);
+        }
+        let mut idx = self.cv_stack.len();
+        while idx > 1
+            invariant idx <= self.cv_stack@.len(),
+            decreases idx,
+        {
+            idx = idx - 1;
+            let left = self.cv_stack[idx];
+            new_cv = parent_cv(&left, &new_cv, &BLAKE3_IV, false);
+        }
+        let left0 = self.cv_stack[0];
+        new_cv = parent_cv(&left0, &new_cv, &BLAKE3_IV, true);
+        cv_to_bytes(&new_cv)
+    }
+}
+
+/// Public fast BLAKE3 hasher:
+/// - In normal runtime builds with `simd-blake3` enabled, delegates to hardware-accelerated `blake3::Hasher`.
+/// - During Verus verification (`verus_keep_ghost`) or `--no-default-features`, executes the verified `PureBlake3Hasher`.
+#[verifier::external_body]
+pub struct FastBlake3Hasher {
+    #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+    inner: PureBlake3Hasher,
+    #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+    inner: blake3::Hasher,
+}
+
+impl FastBlake3Hasher {
+    #[verifier::external_body]
+    pub fn new() -> Self {
+        #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+        {
+            return FastBlake3Hasher { inner: blake3::Hasher::new() };
+        }
+        #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+        {
+            FastBlake3Hasher { inner: PureBlake3Hasher::new() }
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn update(&mut self, data: &[u8]) {
+        #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+        {
+            self.inner.update(data);
+            return;
+        }
+        #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+        {
+            self.inner.update(data);
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn update_u8(&mut self, b: u8) {
+        #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+        {
+            self.inner.update(&[b]);
+            return;
+        }
+        #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+        {
+            self.inner.update_u8(b);
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn update_u16_le(&mut self, v: u16) {
+        #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+        {
+            self.inner.update(&v.to_le_bytes());
+            return;
+        }
+        #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+        {
+            self.inner.update_u16_le(v);
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn update_u64_le(&mut self, v: u64) {
+        #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+        {
+            self.inner.update(&v.to_le_bytes());
+            return;
+        }
+        #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+        {
+            self.inner.update_u64_le(v);
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn finalize(&self) -> Digest32 {
+        #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+        {
+            return *self.inner.finalize().as_bytes();
+        }
+        #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+        {
+            self.inner.finalize()
+        }
+    }
+}
+
+#[verifier::external_body]
+pub fn fast_blake3_hash(data: &[u8]) -> Digest32 {
+    #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+    {
+        return *blake3::hash(data).as_bytes();
+    }
+    #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+    {
+        blake3_hash(data)
+    }
+}
+
+#[verifier::external_body]
+pub fn fast_blake3_hash_prefix(data: &[u8], prefix_len: usize) -> Digest32
+    requires prefix_len <= data@.len(),
+{
+    #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+    {
+        return *blake3::hash(&data[..prefix_len]).as_bytes();
+    }
+    #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+    {
+        let mut h = PureBlake3Hasher::new();
+        let mut i: usize = 0;
+        while i < prefix_len {
+            h.update_u8(data[i]);
+            i = i + 1;
+        }
+        h.finalize()
+    }
+}
+
+#[verifier::external_body]
+pub fn fast_blake3_domain_hash(domain_tag: u8, payload: &[u8]) -> Digest32
+    requires payload@.len() < usize::MAX,
+{
+    #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+    {
+        let mut h = blake3::Hasher::new();
+        h.update(&[domain_tag]);
+        h.update(payload);
+        return *h.finalize().as_bytes();
+    }
+    #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+    {
+        blake3_domain_hash(domain_tag, payload)
+    }
+}
+
+#[verifier::external_body]
+pub fn fast_blake3_domain_hash_u64(domain_tag: u8, v: u64) -> Digest32 {
+    #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+    {
+        let mut buf = [0u8; 9];
+        buf[0] = domain_tag;
+        buf[1..9].copy_from_slice(&v.to_le_bytes());
+        return *blake3::hash(&buf).as_bytes();
+    }
+    #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+    {
+        blake3_domain_hash_u64(domain_tag, v)
+    }
+}
+
+#[verifier::external_body]
+pub fn fast_blake3_domain_hash_inline6(domain_tag: u8, tmp: &[u8; 6], len: usize) -> Digest32
+    requires len <= 6,
+{
+    #[cfg(all(feature = "simd-blake3", not(verus_keep_ghost)))]
+    {
+        let mut buf = [0u8; 7];
+        buf[0] = domain_tag;
+        buf[1..1 + len].copy_from_slice(&tmp[..len]);
+        return *blake3::hash(&buf[..1 + len]).as_bytes();
+    }
+    #[cfg(any(not(feature = "simd-blake3"), verus_keep_ghost))]
+    {
+        blake3_domain_hash_inline6(domain_tag, tmp, len)
+    }
+}
+
 } // verus!

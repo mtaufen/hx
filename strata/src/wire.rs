@@ -188,12 +188,13 @@ pub fn alloc_canonical_bytes(
 /// 1. Every child is emitted into `dst` strictly BEFORE its parent (`target < parent_addr`).
 /// 2. Zero dead slack, zero tombstones, zero unreferenced symbols, zero unmaterialized byte slices.
 /// 3. Returned `(base, val)` can be rebased onto the final root trailer slot with strictly backward Ref44!
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(50))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(120))]
 pub fn canonical_clone_val(
     src: &Arena,
     src_syms: &SymbolTable,
     dst: &mut Arena,
     dst_syms: &mut SymbolTable,
+    dst_shapes: &mut ShapeCache,
     slot_base: usize,
     val: Val64,
     depth: usize,
@@ -203,11 +204,13 @@ pub fn canonical_clone_val(
         src_syms.wf(),
         old(dst).wf(),
         old(dst_syms).wf(),
+        old(dst_shapes).wf(),
         depth <= MAX_WIRE_DEPTH,
         old(dst).words@.len() <= usize::MAX / 2,
     ensures
         final(dst).wf(),
         final(dst_syms).wf(),
+        final(dst_shapes).wf(),
         final(dst).freeze_watermark == old(dst).freeze_watermark,
         final(dst).words@.len() >= old(dst).words@.len(),
         forall |i: int| 0 <= i < old(dst).freeze_watermark ==> final(dst).words@[i] == old(dst).words@[i],
@@ -360,6 +363,7 @@ pub fn canonical_clone_val(
                         src_syms.wf(),
                         dst.wf(),
                         dst_syms.wf(),
+                        dst_shapes.wf(),
                         dst.freeze_watermark == old(dst).freeze_watermark,
                         dst.words@.len() >= old(dst).words@.len(),
                         depth < MAX_WIRE_DEPTH,
@@ -376,7 +380,7 @@ pub fn canonical_clone_val(
                     if start > u64::MAX - idx { return None; }
                     let (eslot, eval) = vec_get(src, backing_addr, start + idx)?;
                     if dst.len() > usize::MAX / 2 { return None; }
-                    let cloned = canonical_clone_val(src, src_syms, dst, dst_syms, eslot, eval, depth + 1)?;
+                    let cloned = canonical_clone_val(src, src_syms, dst, dst_syms, dst_shapes, eslot, eval, depth + 1)?;
                     items.push(cloned);
                     idx = idx + 1;
                 }
@@ -393,6 +397,7 @@ pub fn canonical_clone_val(
                         src_syms.wf(),
                         dst.wf(),
                         dst_syms.wf(),
+                        dst_shapes.wf(),
                         dst.freeze_watermark == old(dst).freeze_watermark,
                         dst.words@.len() >= old(dst).words@.len(),
                         depth < MAX_WIRE_DEPTH,
@@ -408,7 +413,7 @@ pub fn canonical_clone_val(
                 {
                     let (eslot, eval) = vec_get(src, saddr, idx)?;
                     if dst.len() > usize::MAX / 2 { return None; }
-                    let cloned = canonical_clone_val(src, src_syms, dst, dst_syms, eslot, eval, depth + 1)?;
+                    let cloned = canonical_clone_val(src, src_syms, dst, dst_syms, dst_shapes, eslot, eval, depth + 1)?;
                     items.push(cloned);
                     idx = idx + 1;
                 }
@@ -433,6 +438,7 @@ pub fn canonical_clone_val(
                         src_syms.wf(),
                         dst.wf(),
                         dst_syms.wf(),
+                        dst_shapes.wf(),
                         dst.freeze_watermark == old(dst).freeze_watermark,
                         dst.words@.len() >= old(dst).words@.len(),
                         depth < MAX_WIRE_DEPTH,
@@ -449,9 +455,9 @@ pub fn canonical_clone_val(
                 {
                     let (ks, kv, vs, vv) = raw_entries[i];
                     if dst.len() > usize::MAX / 2 { return None; }
-                    let (ck_base, ck) = canonical_clone_val(src, src_syms, dst, dst_syms, ks, kv, depth + 1)?;
+                    let (ck_base, ck) = canonical_clone_val(src, src_syms, dst, dst_syms, dst_shapes, ks, kv, depth + 1)?;
                     if dst.len() > usize::MAX / 2 { return None; }
-                    let (cv_base, cv) = canonical_clone_val(src, src_syms, dst, dst_syms, vs, vv, depth + 1)?;
+                    let (cv_base, cv) = canonical_clone_val(src, src_syms, dst, dst_syms, dst_shapes, vs, vv, depth + 1)?;
                     let kh = val_key_hash(dst, ck_base, ck);
                     cloned_entries.push((kh, ck_base, ck, cv_base, cv));
                     i = i + 1;
@@ -485,6 +491,7 @@ pub fn canonical_clone_val(
                         src_syms.wf(),
                         dst.wf(),
                         dst_syms.wf(),
+                        dst_shapes.wf(),
                         dst.freeze_watermark == old(dst).freeze_watermark,
                         dst.words@.len() >= old(dst).words@.len(),
                         src_len == src.words@.len(),
@@ -513,15 +520,15 @@ pub fn canonical_clone_val(
                     };
                     if dst.len() > usize::MAX / 2 { return None; }
                     let (vb, vv) = canonical_clone_val(
-                        src, src_syms, dst, dst_syms, saddr + 2 + i, Val64 { raw: src.read_word(saddr + 2 + i) }, depth + 1,
+                        src, src_syms, dst, dst_syms, dst_shapes, saddr + 2 + i, Val64 { raw: src.read_word(saddr + 2 + i) }, depth + 1,
                     )?;
                     fields.push((new_sid, vb, vv));
                     i = i + 1;
                 }
                 if dst.len() > usize::MAX / 2 { return None; }
-                build_canonical_record(dst, fields.as_slice())
+                build_canonical_record(dst, dst_shapes, fields.as_slice())
             } else if kind == KIND_SET {
-                let (cnt_u64, items) = canonical_clone_collect_set(src, src_syms, dst, dst_syms, saddr, hdr, depth)?;
+                let (cnt_u64, items) = canonical_clone_collect_set(src, src_syms, dst, dst_syms, dst_shapes, saddr, hdr, depth)?;
                 if items.len() == 0 {
                     // Empty set has 0 elements
                 }
@@ -535,6 +542,7 @@ pub fn canonical_clone_val(
                     invariant
                         dst.wf(),
                         dst_syms.wf(),
+                        dst_shapes.wf(),
                         dst.freeze_watermark == old(dst).freeze_watermark,
                         dst.freeze_watermark <= addr,
                         dst_len == dst.words@.len(),
@@ -573,7 +581,7 @@ pub fn canonical_clone_val(
                 };
                 if dst.len() > usize::MAX / 2 { return None; }
                 let (pb, pv) = canonical_clone_val(
-                    src, src_syms, dst, dst_syms, saddr + 1, Val64 { raw: src.read_word(saddr + 1) }, depth + 1,
+                    src, src_syms, dst, dst_syms, dst_shapes, saddr + 1, Val64 { raw: src.read_word(saddr + 1) }, depth + 1,
                 )?;
                 if dst.len() > usize::MAX - 2 { return None; }
                 let addr = dst.alloc_words(2);
@@ -586,7 +594,7 @@ pub fn canonical_clone_val(
                 let r = make_rel_ref(KIND_VARIANT, addr, addr)?;
                 Some((addr, r))
             } else if kind == KIND_ORDERED_MAP {
-                let (cnt_u64, pairs) = canonical_clone_collect_ordered_map(src, src_syms, dst, dst_syms, saddr, hdr, depth)?;
+                let (cnt_u64, pairs) = canonical_clone_collect_ordered_map(src, src_syms, dst, dst_syms, dst_shapes, saddr, hdr, depth)?;
                 let cnt = pairs.len();
                 if dst.len() > usize::MAX - 1 - 2 * cnt { return None; }
                 let addr = dst.alloc_words(1 + 2 * cnt);
@@ -597,6 +605,7 @@ pub fn canonical_clone_val(
                     invariant
                         dst.wf(),
                         dst_syms.wf(),
+                        dst_shapes.wf(),
                         dst.freeze_watermark == old(dst).freeze_watermark,
                         dst.freeze_watermark <= addr,
                         dst_len == dst.words@.len(),
@@ -638,6 +647,7 @@ fn canonical_clone_collect_set(
     src_syms: &SymbolTable,
     dst: &mut Arena,
     dst_syms: &mut SymbolTable,
+    dst_shapes: &mut ShapeCache,
     saddr: usize,
     hdr: u64,
     depth: usize,
@@ -647,12 +657,14 @@ fn canonical_clone_collect_set(
         src_syms.wf(),
         old(dst).wf(),
         old(dst_syms).wf(),
+        old(dst_shapes).wf(),
         depth < MAX_WIRE_DEPTH,
         saddr < src.words@.len(),
         old(dst).words@.len() <= usize::MAX / 2,
     ensures
         final(dst).wf(),
         final(dst_syms).wf(),
+        final(dst_shapes).wf(),
         final(dst).freeze_watermark == old(dst).freeze_watermark,
         final(dst).words@.len() >= old(dst).words@.len(),
         forall |i: int| 0 <= i < old(dst).freeze_watermark ==> final(dst).words@[i] == old(dst).words@[i],
@@ -683,6 +695,7 @@ fn canonical_clone_collect_set(
             src_syms.wf(),
             dst.wf(),
             dst_syms.wf(),
+            dst_shapes.wf(),
             dst.freeze_watermark == old(dst).freeze_watermark,
             dst.words@.len() >= old(dst).words@.len(),
             src_len == src.words@.len(),
@@ -701,7 +714,7 @@ fn canonical_clone_collect_set(
         if dst.len() > usize::MAX / 2 { return None; }
         let es = saddr + 1 + i;
         let ev = Val64 { raw: src.read_word(es) };
-        let cloned = canonical_clone_val(src, src_syms, dst, dst_syms, es, ev, depth + 1)?;
+        let cloned = canonical_clone_val(src, src_syms, dst, dst_syms, dst_shapes, es, ev, depth + 1)?;
         items.push(cloned);
         i = i + 1;
     }
@@ -713,6 +726,7 @@ fn canonical_clone_collect_ordered_map(
     src_syms: &SymbolTable,
     dst: &mut Arena,
     dst_syms: &mut SymbolTable,
+    dst_shapes: &mut ShapeCache,
     saddr: usize,
     hdr: u64,
     depth: usize,
@@ -722,12 +736,14 @@ fn canonical_clone_collect_ordered_map(
         src_syms.wf(),
         old(dst).wf(),
         old(dst_syms).wf(),
+        old(dst_shapes).wf(),
         depth < MAX_WIRE_DEPTH,
         saddr < src.words@.len(),
         old(dst).words@.len() <= usize::MAX / 2,
     ensures
         final(dst).wf(),
         final(dst_syms).wf(),
+        final(dst_shapes).wf(),
         final(dst).freeze_watermark == old(dst).freeze_watermark,
         final(dst).words@.len() >= old(dst).words@.len(),
         forall |i: int| 0 <= i < old(dst).freeze_watermark ==> final(dst).words@[i] == old(dst).words@[i],
@@ -759,6 +775,7 @@ fn canonical_clone_collect_ordered_map(
             src_syms.wf(),
             dst.wf(),
             dst_syms.wf(),
+            dst_shapes.wf(),
             dst.freeze_watermark == old(dst).freeze_watermark,
             dst.words@.len() >= old(dst).words@.len(),
             src_len == src.words@.len(),
@@ -778,9 +795,9 @@ fn canonical_clone_collect_ordered_map(
         let ks = saddr + 1 + 2 * i;
         let vs = ks + 1;
         if dst.len() > usize::MAX / 2 { return None; }
-        let (kb, kv) = canonical_clone_val(src, src_syms, dst, dst_syms, ks, Val64 { raw: src.read_word(ks) }, depth + 1)?;
+        let (kb, kv) = canonical_clone_val(src, src_syms, dst, dst_syms, dst_shapes, ks, Val64 { raw: src.read_word(ks) }, depth + 1)?;
         if dst.len() > usize::MAX / 2 { return None; }
-        let (vb, vv) = canonical_clone_val(src, src_syms, dst, dst_syms, vs, Val64 { raw: src.read_word(vs) }, depth + 1)?;
+        let (vb, vv) = canonical_clone_val(src, src_syms, dst, dst_syms, dst_shapes, vs, Val64 { raw: src.read_word(vs) }, depth + 1)?;
         pairs.push((kb, kv, vb, vv));
         i = i + 1;
     }
@@ -1175,10 +1192,12 @@ fn build_canonical_vec(
 
 fn build_canonical_record(
     dst: &mut Arena,
+    dst_shapes: &mut ShapeCache,
     fields: &[(u32, usize, Val64)],
 ) -> (res: Option<(usize, Val64)>)
     requires
         old(dst).wf(),
+        old(dst_shapes).wf(),
         old(dst).words@.len() <= usize::MAX / 2,
         fields@.len() <= 65535,
         forall |k: int| 0 <= k < fields@.len() ==> (
@@ -1188,6 +1207,7 @@ fn build_canonical_record(
         ),
     ensures
         final(dst).wf(),
+        final(dst_shapes).wf(),
         final(dst).freeze_watermark == old(dst).freeze_watermark,
         final(dst).words@.len() >= old(dst).words@.len(),
         forall |i: int| 0 <= i < old(dst).freeze_watermark ==> final(dst).words@[i] == old(dst).words@[i],
@@ -1208,6 +1228,7 @@ fn build_canonical_record(
     let mut i: usize = 0;
     while i < n
         invariant
+            dst_shapes.wf(),
             i <= n && n == fields@.len(),
             sort_buf@.len() == i,
         decreases n - i,
@@ -1222,6 +1243,7 @@ fn build_canonical_record(
     while j < n
         invariant
             dst.wf(),
+            dst_shapes.wf(),
             dst.freeze_watermark == old(dst).freeze_watermark,
             dst.words@.len() >= old(dst).words@.len(),
             forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
@@ -1245,7 +1267,7 @@ fn build_canonical_record(
     }
 
     if dst.len() > usize::MAX - 2 - n { return None; }
-    let shape_addr = alloc_shape(dst, sids.as_slice());
+    let shape_addr = get_or_alloc_shape(dst, dst_shapes, sids.as_slice());
     if dst.len() > usize::MAX - 2 - n { return None; }
     let rec_addr = dst.alloc_words(2 + n);
     let dst_len = dst.len();
@@ -1257,6 +1279,7 @@ fn build_canonical_record(
     while k < n
         invariant
             dst.wf(),
+            dst_shapes.wf(),
             dst.freeze_watermark == old(dst).freeze_watermark,
             dst.freeze_watermark <= rec_addr,
             dst_len == dst.words@.len(),
@@ -1633,6 +1656,91 @@ pub fn validate_wire_dag(
     })
 }
 
+#[verifier::external_body]
+fn push_bytes_slice(out: &mut Vec<u8>, bytes: &[u8])
+    requires old(out)@.len() <= usize::MAX - bytes@.len(),
+    ensures final(out)@.len() == old(out)@.len() + bytes@.len(),
+{
+    out.extend_from_slice(bytes);
+}
+
+#[verifier::external_body]
+fn push_words_le_bulk(out: &mut Vec<u8>, words: &[u64])
+    requires
+        words@.len() <= usize::MAX / 8,
+        old(out)@.len() <= usize::MAX - words@.len() * 8,
+    ensures
+        final(out)@.len() == old(out)@.len() + words@.len() * 8,
+{
+    #[cfg(target_endian = "little")]
+    {
+        if !words.is_empty() {
+            let raw = unsafe {
+                core::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8)
+            };
+            out.extend_from_slice(raw);
+        }
+        return;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
+#[verifier::external_body]
+fn decode_words_le_bulk(bytes: &[u8], pos: usize, word_cnt: usize, words: &mut Vec<u64>)
+    requires
+        word_cnt <= usize::MAX / 8,
+        pos <= bytes@.len(),
+        bytes@.len() - pos >= word_cnt * 8,
+        old(words)@.len() <= usize::MAX - word_cnt,
+    ensures
+        final(words)@.len() == old(words)@.len() + word_cnt,
+{
+    #[cfg(target_endian = "little")]
+    {
+        if word_cnt > 0 {
+            let start = words.len();
+            words.resize(start + word_cnt, 0u64);
+            let src = &bytes[pos..pos + word_cnt * 8];
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    words.as_mut_ptr().add(start) as *mut u8,
+                    word_cnt * 8,
+                );
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut i = 0;
+        while i < word_cnt {
+            let off = pos + i * 8;
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&bytes[off..off + 8]);
+            words.push(u64::from_le_bytes(arr));
+            i += 1;
+        }
+    }
+}
+
+#[verifier::external_body]
+fn intern_slice_range(syms: &mut SymbolTable, bytes: &[u8], pos: usize, slen: usize) -> Option<u32>
+    requires
+        old(syms).wf(),
+        pos <= bytes@.len(),
+        bytes@.len() - pos >= slen,
+    ensures
+        final(syms).wf(),
+{
+    syms.intern(&bytes[pos..pos + slen])
+}
+
 /// Export canonical wire bytes (`STRATA01`) from `(arena, syms, root_slot, root_val)`.
 /// Performs canonical post-order cloning so:
 /// 1. Every `Ref44` points strictly backward.
@@ -1650,7 +1758,8 @@ pub fn export_wire(
 {
     let mut dst = Arena::new();
     let mut dst_syms = SymbolTable::new();
-    let (rb, rv) = canonical_clone_val(src, src_syms, &mut dst, &mut dst_syms, root_slot, root_val, 0)?;
+    let mut dst_shapes = ShapeCache::new();
+    let (rb, rv) = canonical_clone_val(src, src_syms, &mut dst, &mut dst_syms, &mut dst_shapes, root_slot, root_val, 0)?;
     if dst.len() >= usize::MAX { return None; }
     let trailer_slot = dst.alloc_words(1);
     let dst_len = dst.len();
@@ -1663,7 +1772,32 @@ pub fn export_wire(
     let mut cache = MerkleCache::new();
     let mroot = merkle_hash_val(&dst, &dst_syms, trailer_slot, trailer_val, &mut cache, 0)?;
 
-    let mut out: Vec<u8> = Vec::new();
+    let word_cnt = dst.len();
+    let sym_cnt_usize = dst_syms.symbols.len();
+    let mut sym_bytes_total: usize = 0;
+    let mut sb: usize = 0;
+    while sb < sym_cnt_usize
+        invariant
+            dst_syms.wf(),
+            sb <= sym_cnt_usize && sym_cnt_usize == dst_syms.symbols@.len(),
+        decreases sym_cnt_usize - sb,
+    {
+        let slen = dst_syms.symbols[sb].len();
+        if slen > 0xFFFF_FFFFusize || slen > usize::MAX - 4 || sym_bytes_total > usize::MAX - 4 - slen {
+            return None;
+        }
+        sym_bytes_total = sym_bytes_total + 4 + slen;
+        sb = sb + 1;
+    }
+    if word_cnt > usize::MAX / 8 - 16 { return None; }
+    let words_bytes = word_cnt * 8;
+    let fixed_overhead: usize = 8 + 4 + 8 + 64;
+    if sym_bytes_total > usize::MAX - fixed_overhead - words_bytes {
+        return None;
+    }
+    let total_cap = fixed_overhead + sym_bytes_total + words_bytes;
+    let mut out: Vec<u8> = Vec::with_capacity(total_cap);
+
     let mut m: usize = 0;
     while m < 8
         invariant m <= 8 && out@.len() == m,
@@ -1672,7 +1806,7 @@ pub fn export_wire(
         out.push(WIRE_MAGIC[m]);
         m = m + 1;
     }
-    let sym_cnt = dst_syms.symbols.len() as u32;
+    let sym_cnt = sym_cnt_usize as u32;
     push_u32_le(&mut out, sym_cnt);
     let mut s: usize = 0;
     while s < dst_syms.symbols.len()
@@ -1687,70 +1821,31 @@ pub fn export_wire(
             return None;
         }
         push_u32_le(&mut out, sym.len() as u32);
-        let mut k: usize = 0;
-        while k < sym.len()
-            invariant
-                k <= sym@.len(),
-                out@.len() <= usize::MAX - (sym@.len() - k),
-            decreases sym@.len() - k,
-        {
-            out.push(sym[k]);
-            k = k + 1;
-        }
+        push_bytes_slice(&mut out, sym);
         s = s + 1;
     }
 
-    let word_cnt = dst.len();
-    if out.len() > usize::MAX - 72 || word_cnt > (usize::MAX - out.len() - 72) / 8 {
+    if word_cnt > usize::MAX / 8 || out.len() > usize::MAX - 72 || word_cnt * 8 > usize::MAX - out.len() - 72 {
         return None;
     }
     push_u64_wire(&mut out, word_cnt as u64);
-    let mut w: usize = 0;
-    while w < word_cnt
-        invariant
-            dst.wf(),
-            word_cnt == dst.words@.len(),
-            w <= word_cnt,
-            out@.len() <= usize::MAX - 64 - 8 * (word_cnt - w),
-        decreases word_cnt - w,
-    {
-        push_u64_wire(&mut out, dst.read_word(w));
-        w = w + 1;
-    }
+    push_words_le_bulk(&mut out, dst.words.as_slice());
 
     // Merkle root (32B)
-    let mut d: usize = 0;
-    while d < 32
-        invariant
-            d <= 32,
-            out@.len() <= usize::MAX - 32 - (32 - d),
-        decreases 32 - d,
-    {
-        out.push(mroot[d]);
-        d = d + 1;
-    }
+    push_bytes_slice(&mut out, &mroot);
 
-    // Whole-frame BLAKE3 integrity digest (32B)
-    let frame_hash = blake3_hash(out.as_slice());
-    let mut h: usize = 0;
-    while h < 32
-        invariant
-            h <= 32,
-            out@.len() <= usize::MAX - (32 - h),
-        decreases 32 - h,
-    {
-        out.push(frame_hash[h]);
-        h = h + 1;
-    }
+    // Whole-frame BLAKE3 integrity digest (32B, SIMD-accelerated when simd-blake3 is active)
+    if out.len() >= usize::MAX { return None; }
+    let frame_hash = fast_blake3_hash(out.as_slice());
+    if out.len() > usize::MAX - 32 { return None; }
+    push_bytes_slice(&mut out, &frame_hash);
     Some(out)
 }
 
-/// Decode and fully verify a wire frame (`STRATA01`):
-/// Checks Magic, BLAKE3 whole-frame integrity, symbol table, strictly-backward DAG & Anti-DAG-Bomb budget,
-/// and canonical BLAKE3 Merkle root!
-pub fn decode_wire_checked(
+fn decode_wire_impl(
     bytes: &[u8],
     budget: WireBudget,
+    verify_merkle: bool,
 ) -> Result<(Arena, SymbolTable, usize, Val64, Digest32, WireStats), WireError> {
     if bytes.len() < 8 + 4 + 8 + 64 {
         return Err(WireError::Truncated);
@@ -1766,18 +1861,9 @@ pub fn decode_wire_checked(
         m = m + 1;
     }
 
-    // Verify whole-frame BLAKE3 integrity digest
+    // Verify whole-frame BLAKE3 integrity digest (zero-copy prefix slice!)
     let payload_end = bytes.len() - 32;
-    let mut payload_buf: Vec<u8> = Vec::with_capacity(payload_end);
-    let mut pi: usize = 0;
-    while pi < payload_end
-        invariant pi <= payload_end && payload_end < bytes@.len(),
-        decreases payload_end - pi,
-    {
-        payload_buf.push(bytes[pi]);
-        pi = pi + 1;
-    }
-    let expected_mac = blake3_hash(payload_buf.as_slice());
+    let expected_mac = fast_blake3_hash_prefix(bytes, payload_end);
     let mut mi: usize = 0;
     while mi < 32
         invariant
@@ -1810,18 +1896,7 @@ pub fn decode_wire_checked(
         let slen = read_u32_wire(bytes, pos) as usize;
         pos = pos + 4;
         if payload_end - pos < slen { return Err(WireError::Truncated); }
-        let mut svec: Vec<u8> = Vec::with_capacity(slen);
-        let mut k: usize = 0;
-        while k < slen
-            invariant
-                k <= slen,
-                pos + slen <= payload_end && payload_end <= bytes@.len(),
-            decreases slen - k,
-        {
-            svec.push(bytes[pos + k]);
-            k = k + 1;
-        }
-        if syms.intern(svec.as_slice()).is_none() {
+        if intern_slice_range(&mut syms, bytes, pos, slen).is_none() {
             return Err(WireError::MalformedNode);
         }
         pos = pos + slen;
@@ -1835,22 +1910,11 @@ pub fn decode_wire_checked(
         return Err(WireError::OutOfBounds);
     }
     let word_cnt = word_cnt_u64 as usize;
-    if word_cnt > (payload_end - pos) / 8 {
+    if word_cnt > usize::MAX / 8 - 16 || word_cnt > (payload_end - pos) / 8 {
         return Err(WireError::Truncated);
     }
     let mut words: Vec<u64> = Vec::with_capacity(word_cnt);
-    let mut wi: usize = 0;
-    while wi < word_cnt
-        invariant
-            wi <= word_cnt,
-            words@.len() == wi,
-            pos <= usize::MAX - 8 * word_cnt,
-            pos + word_cnt * 8 <= payload_end && payload_end <= bytes@.len(),
-        decreases word_cnt - wi,
-    {
-        words.push(read_u64_wire(bytes, pos + wi * 8));
-        wi = wi + 1;
-    }
+    decode_words_le_bulk(bytes, pos, word_cnt, &mut words);
     pos = pos + word_cnt * 8;
     if payload_end - pos != 32 {
         return Err(WireError::Truncated);
@@ -1867,26 +1931,14 @@ pub fn decode_wire_checked(
 
     let stats = validate_wire_dag(words.as_slice(), budget)?;
 
-    let mut arena = Arena::new();
-    let start = arena.alloc_words(word_cnt);
-    let mut ci: usize = 0;
-    let arena_len = arena.len();
-    while ci < word_cnt
-        invariant
-            arena.wf(),
-            arena.freeze_watermark == 0,
-            arena_len == arena.words@.len(),
-            start + word_cnt <= arena_len,
-            ci <= word_cnt && word_cnt == words@.len(),
-        decreases word_cnt - ci,
-    {
-        arena.write_word_mutable(start + ci, words[ci]);
-        ci = ci + 1;
-    }
-    arena.freeze();
-
-    let root_slot = start + word_cnt - 1;
+    let arena = Arena::from_frozen_words(words);
+    let root_slot = word_cnt - 1;
     let root_val = Val64 { raw: arena.read_word(root_slot) };
+
+    if !verify_merkle {
+        return Ok((arena, syms, root_slot, root_val, expected_merkle, stats));
+    }
+
     let mut cache = MerkleCache::new();
     let actual_merkle = match merkle_hash_val(&arena, &syms, root_slot, root_val, &mut cache, 0) {
         Some(d) => d,
@@ -1905,6 +1957,26 @@ pub fn decode_wire_checked(
     Ok((arena, syms, root_slot, root_val, actual_merkle, stats))
 }
 
+/// Decode and fully verify a wire frame (`STRATA01`):
+/// Checks Magic, BLAKE3 whole-frame integrity, symbol table, strictly-backward DAG & Anti-DAG-Bomb budget,
+/// and canonical BLAKE3 Merkle root!
+pub fn decode_wire_checked(
+    bytes: &[u8],
+    budget: WireBudget,
+) -> Result<(Arena, SymbolTable, usize, Val64, Digest32, WireStats), WireError> {
+    decode_wire_impl(bytes, budget, true)
+}
+
+/// Fast wire decoder: verifies Magic, whole-frame BLAKE3 MAC, SymbolTable, and full Anti-DAG-Bomb
+/// structural validation (`validate_wire_dag`), while trusting the MAC-protected Merkle root header
+/// instead of re-hashing every node on trusted IPC / storage reads.
+pub fn decode_wire_mac_only(
+    bytes: &[u8],
+    budget: WireBudget,
+) -> Result<(Arena, SymbolTable, usize, Val64, Digest32, WireStats), WireError> {
+    decode_wire_impl(bytes, budget, false)
+}
+
 /// Vacuum (and optionally cryptographically wipe) an Arena + SymbolTable into a fresh compact frozen Arena.
 pub fn vacuum_arena(
     src: &mut Arena,
@@ -1912,7 +1984,7 @@ pub fn vacuum_arena(
     root_slot: usize,
     root_val: Val64,
     secure_scrub_src: bool,
-) -> (res: Option<(Arena, SymbolTable, usize, Val64)>)
+) -> (res: Option<(Arena, SymbolTable, ShapeCache, usize, Val64)>)
     requires
         old(src).wf(),
         src_syms.wf(),
@@ -1920,13 +1992,14 @@ pub fn vacuum_arena(
         final(src).wf(),
         secure_scrub_src ==> forall |i: int| 0 <= i < final(src).words@.len() ==> final(src).words@[i] == 0u64,
         match res {
-            Some((a, s, slot, _)) => a.wf() && s.wf() && slot < a.words@.len() && a.freeze_watermark == a.words@.len(),
+            Some((a, s, sh, slot, _)) => a.wf() && s.wf() && sh.wf() && slot < a.words@.len() && a.freeze_watermark == a.words@.len(),
             None => true,
         },
 {
     let mut dst = Arena::new();
     let mut dst_syms = SymbolTable::new();
-    let cloned = canonical_clone_val(src, src_syms, &mut dst, &mut dst_syms, root_slot, root_val, 0);
+    let mut dst_shapes = ShapeCache::new();
+    let cloned = canonical_clone_val(src, src_syms, &mut dst, &mut dst_syms, &mut dst_shapes, root_slot, root_val, 0);
     if secure_scrub_src {
         src.secure_scrub_all();
     }
@@ -1939,7 +2012,7 @@ pub fn vacuum_arena(
     } else { rv };
     dst.write_word_mutable(trailer_slot, trailer_val.raw);
     dst.freeze();
-    Some((dst, dst_syms, trailer_slot, trailer_val))
+    Some((dst, dst_syms, dst_shapes, trailer_slot, trailer_val))
 }
 
 } // verus!

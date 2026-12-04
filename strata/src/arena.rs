@@ -52,21 +52,49 @@ pub fn size_class(words: usize) -> (c: usize)
     else { 7 }
 }
 
-pub open spec fn spec_block_marked_free(blk: FreeBlock, free_map: Seq<bool>) -> bool {
-    forall |w: int| blk.start <= w < blk.start + blk.len ==> free_map[w]
+pub open spec fn spec_bit_set(free_map: Seq<u64>, w: int) -> bool {
+    (free_map[w / 64] & (1u64 << ((w % 64) as u64))) != 0u64
+}
+
+pub open spec fn spec_block_marked_free(blk: FreeBlock, free_map: Seq<u64>) -> bool {
+    forall |w: int| blk.start <= w < blk.start + blk.len ==> spec_bit_set(free_map, w)
+}
+
+proof fn lemma_set_bit_effect(old_w: u64, set_b: u64, q_b: u64)
+    requires set_b < 64u64, q_b < 64u64,
+    ensures
+        q_b == set_b ==> (((old_w | (1u64 << set_b)) & (1u64 << q_b)) != 0u64),
+        q_b != set_b ==> ((((old_w | (1u64 << set_b)) & (1u64 << q_b)) != 0u64) == ((old_w & (1u64 << q_b)) != 0u64)),
+{
+    assert(q_b == set_b ==> (((old_w | (1u64 << set_b)) & (1u64 << q_b)) != 0u64)) by (bit_vector)
+        requires set_b < 64u64, q_b < 64u64;
+    assert(q_b != set_b ==> ((((old_w | (1u64 << set_b)) & (1u64 << q_b)) != 0u64) == ((old_w & (1u64 << q_b)) != 0u64))) by (bit_vector)
+        requires set_b < 64u64, q_b < 64u64;
+}
+
+proof fn lemma_clear_bit_effect(old_w: u64, clr_b: u64, q_b: u64)
+    requires clr_b < 64u64, q_b < 64u64,
+    ensures
+        q_b == clr_b ==> (((old_w & !(1u64 << clr_b)) & (1u64 << q_b)) == 0u64),
+        q_b != clr_b ==> ((((old_w & !(1u64 << clr_b)) & (1u64 << q_b)) != 0u64) == ((old_w & (1u64 << q_b)) != 0u64)),
+{
+    assert(q_b == clr_b ==> (((old_w & !(1u64 << clr_b)) & (1u64 << q_b)) == 0u64)) by (bit_vector)
+        requires clr_b < 64u64, q_b < 64u64;
+    assert(q_b != clr_b ==> ((((old_w & !(1u64 << clr_b)) & (1u64 << q_b)) != 0u64) == ((old_w & (1u64 << q_b)) != 0u64))) by (bit_vector)
+        requires clr_b < 64u64, q_b < 64u64;
 }
 
 pub struct Arena {
     pub words: Vec<u64>,
     pub freeze_watermark: usize,
     pub free_lists: Vec<Vec<FreeBlock>>,
-    pub free_map: Vec<bool>,
+    pub free_map: Vec<u64>,
 }
 
 impl Arena {
     pub open spec fn wf(&self) -> bool {
         self.freeze_watermark <= self.words@.len()
-        && self.free_map@.len() == self.words@.len()
+        && self.free_map@.len() * 64 >= self.words@.len()
         && self.free_lists@.len() == NUM_FREE_CLASSES
         && (forall |b: int, i: int|
             0 <= b < self.free_lists@.len() && 0 <= i < self.free_lists@[b]@.len()
@@ -102,6 +130,52 @@ impl Arena {
             freeze_watermark: 0,
             free_lists,
             free_map: Vec::new(),
+        }
+    }
+
+    /// Construct a frozen Arena directly from pre-decoded `words` without copying.
+    pub fn from_frozen_words(words: Vec<u64>) -> (a: Self)
+        requires
+            words@.len() <= usize::MAX - 64,
+        ensures
+            a.wf(),
+            a.words@ == words@,
+            a.freeze_watermark == words@.len(),
+    {
+        let mut free_lists: Vec<Vec<FreeBlock>> = Vec::with_capacity(NUM_FREE_CLASSES);
+        let mut k: usize = 0;
+        while k < NUM_FREE_CLASSES
+            invariant
+                k <= NUM_FREE_CLASSES,
+                free_lists@.len() == k,
+                forall |b: int| 0 <= b < free_lists@.len() ==> free_lists@[b]@.len() == 0,
+            decreases NUM_FREE_CLASSES - k,
+        {
+            free_lists.push(Vec::new());
+            k = k + 1;
+        }
+        let wlen = words.len();
+        let map_words = if wlen == 0 { 0 } else { (wlen - 1) / 64 + 1 };
+        let mut free_map: Vec<u64> = Vec::with_capacity(map_words);
+        let mut m: usize = 0;
+        while m < map_words
+            invariant
+                m <= map_words,
+                free_map@.len() == m,
+            decreases map_words - m,
+        {
+            free_map.push(0u64);
+            m = m + 1;
+        }
+        assert(free_map@.len() * 64 >= wlen) by (nonlinear_arith)
+            requires
+                map_words == if wlen == 0 { 0 } else { (wlen - 1) / 64 + 1 },
+                free_map@.len() == map_words;
+        Arena {
+            words,
+            freeze_watermark: wlen,
+            free_lists,
+            free_map,
         }
     }
 
@@ -273,7 +347,7 @@ impl Arena {
                         invariant
                             self.freeze_watermark == old(self).freeze_watermark,
                             self.words@.len() == old(self).words@.len(),
-                            self.free_map@.len() == self.words@.len(),
+                            self.free_map@.len() * 64 >= self.words@.len(),
                             self.freeze_watermark <= start,
                             start + n <= self.words@.len(),
                             self.words@.len() <= usize::MAX,
@@ -292,8 +366,32 @@ impl Arena {
                             spec_disjoint_from_all(FreeBlock { start, len: n }, self.free_lists@),
                         decreases n - z,
                     {
-                        self.words.set(start + z, 0u64);
-                        self.free_map.set(start + z, false);
+                        let idx_w = start + z;
+                        self.words.set(idx_w, 0u64);
+                        let bm_idx = idx_w / 64;
+                        let bit_pos = (idx_w % 64) as u64;
+                        let old_bm = self.free_map[bm_idx];
+                        let ghost old_fm = self.free_map@;
+                        self.free_map.set(bm_idx, old_bm & !(1u64 << bit_pos));
+                        assert forall |b: int, i: int|
+                            0 <= b < self.free_lists@.len() && 0 <= i < self.free_lists@[b]@.len()
+                            implies spec_block_marked_free(self.free_lists@[b]@[i], self.free_map@)
+                        by {
+                            let blk2 = self.free_lists@[b]@[i];
+                            assert(spec_disjoint(FreeBlock { start, len: n }, blk2));
+                            assert forall |w: int| blk2.start <= w < blk2.start + blk2.len
+                                implies spec_bit_set(self.free_map@, w)
+                            by {
+                                assert(spec_bit_set(old_fm, w));
+                                if w / 64 == bm_idx as int {
+                                    assert(w != idx_w as int);
+                                    assert((w % 64) != (bit_pos as int));
+                                    lemma_clear_bit_effect(old_bm, bit_pos, (w % 64) as u64);
+                                } else {
+                                    assert(self.free_map@[w / 64] == old_fm[w / 64]);
+                                }
+                            };
+                        };
                         z = z + 1;
                     }
                     return start;
@@ -304,6 +402,33 @@ impl Arena {
 
         // No suitable free block; append at tail
         let start = self.words.len();
+        let target_len = start + n;
+        let needed_bm = if target_len == 0 { 0usize } else { (target_len - 1) / 64 + 1 };
+        assert(needed_bm * 64 >= target_len);
+        while self.free_map.len() < needed_bm
+            invariant
+                self.wf(),
+                self.freeze_watermark == old(self).freeze_watermark,
+                self.words@ == old(self).words@,
+                forall |i: int| 0 <= i < old(self).words@.len() ==> self.words@[i] == old(self).words@[i],
+            decreases needed_bm - self.free_map@.len(),
+        {
+            let ghost old_fm = self.free_map@;
+            self.free_map.push(0u64);
+            assert forall |b: int, i: int|
+                0 <= b < self.free_lists@.len() && 0 <= i < self.free_lists@[b]@.len()
+                implies spec_block_marked_free(self.free_lists@[b]@[i], self.free_map@)
+            by {
+                let blk2 = self.free_lists@[b]@[i];
+                assert forall |w: int| blk2.start <= w < blk2.start + blk2.len
+                    implies spec_bit_set(self.free_map@, w)
+                by {
+                    assert(spec_bit_set(old_fm, w));
+                    assert(w / 64 < old_fm.len());
+                    assert(self.free_map@[w / 64] == old_fm[w / 64]);
+                };
+            };
+        }
         let mut z: usize = 0;
         while z < n
             invariant
@@ -311,7 +436,7 @@ impl Arena {
                 self.freeze_watermark == old(self).freeze_watermark,
                 start == old(self).words@.len(),
                 self.words@.len() == start + z,
-                self.free_map@.len() == self.words@.len(),
+                self.free_map@.len() * 64 >= start + n,
                 z <= n,
                 start + n <= usize::MAX,
                 forall |i: int| 0 <= i < old(self).freeze_watermark ==> self.words@[i] == old(self).words@[i],
@@ -321,7 +446,6 @@ impl Arena {
             decreases n - z,
         {
             self.words.push(0u64);
-            self.free_map.push(false);
             z = z + 1;
         }
         start
@@ -383,10 +507,50 @@ impl Arena {
                 forall |i: int| 0 <= i < start ==> self.words@[i] == old(self).words@[i],
                 forall |i: int| start + len <= i < self.words@.len() ==> self.words@[i] == old(self).words@[i],
                 secure ==> forall |i: int| start <= i < start + len ==> self.words@[i] == 0u64,
-                forall |k: int| start <= k < start + m ==> self.free_map@[k],
+                forall |k: int| start <= k < start + m ==> spec_bit_set(self.free_map@, k),
             decreases len - m,
         {
-            self.free_map.set(start + m, true);
+            let idx_w = start + m;
+            let bm_idx = idx_w / 64;
+            let bit_pos = (idx_w % 64) as u64;
+            let old_bm = self.free_map[bm_idx];
+            let ghost old_fm = self.free_map@;
+            self.free_map.set(bm_idx, old_bm | (1u64 << bit_pos));
+            assert forall |k: int| start <= k < start + m + 1
+                implies spec_bit_set(self.free_map@, k)
+            by {
+                if k == idx_w as int {
+                    assert(k / 64 == bm_idx as int);
+                    assert(k % 64 == bit_pos as int);
+                    lemma_set_bit_effect(old_bm, bit_pos, bit_pos);
+                } else {
+                    assert(spec_bit_set(old_fm, k));
+                    if k / 64 == bm_idx as int {
+                        assert((k % 64) != (bit_pos as int));
+                        lemma_set_bit_effect(old_bm, bit_pos, (k % 64) as u64);
+                    } else {
+                        assert(self.free_map@[k / 64] == old_fm[k / 64]);
+                    }
+                }
+            };
+            assert forall |b: int, i: int|
+                0 <= b < self.free_lists@.len() && 0 <= i < self.free_lists@[b]@.len()
+                implies spec_block_marked_free(self.free_lists@[b]@[i], self.free_map@)
+            by {
+                let blk2 = self.free_lists@[b]@[i];
+                assert forall |w: int| blk2.start <= w < blk2.start + blk2.len
+                    implies spec_bit_set(self.free_map@, w)
+                by {
+                    assert(spec_bit_set(old_fm, w));
+                    if w / 64 == bm_idx as int {
+                        assert(w != idx_w as int);
+                        assert((w % 64) != (bit_pos as int));
+                        lemma_set_bit_effect(old_bm, bit_pos, (w % 64) as u64);
+                    } else {
+                        assert(self.free_map@[w / 64] == old_fm[w / 64]);
+                    }
+                };
+            };
             m = m + 1;
         }
         let c = size_class(len);
@@ -427,10 +591,13 @@ impl Arena {
                 k <= len,
                 total == self.words@.len(),
                 start + len <= total,
-                forall |w: int| start <= w < start + k ==> !self.free_map@[w],
+                forall |w: int| start <= w < start + k ==> !spec_bit_set(self.free_map@, w),
             decreases len - k,
         {
-            if self.free_map[start + k] {
+            let idx_w = start + k;
+            let bm_idx = idx_w / 64;
+            let bit_pos = (idx_w % 64) as u64;
+            if (self.free_map[bm_idx] & (1u64 << bit_pos)) != 0u64 {
                 return false;
             }
             k = k + 1;
@@ -446,8 +613,8 @@ impl Arena {
                     let w = if cand.start >= blk.start { cand.start } else { blk.start };
                     assert(cand.start <= w && w < cand.start + cand.len);
                     assert(blk.start <= w && w < blk.start + blk.len);
-                    assert(self.free_map@[w as int]);
-                    assert(!self.free_map@[w as int]);
+                    assert(spec_bit_set(self.free_map@, w as int));
+                    assert(!spec_bit_set(self.free_map@, w as int));
                 }
             };
         };
@@ -471,14 +638,27 @@ impl Arena {
             invariant
                 i <= total,
                 total == self.words@.len(),
-                total == self.free_map@.len(),
+                self.free_map@.len() * 64 >= total,
                 total == old(self).words@.len(),
                 forall |k: int| 0 <= k < i ==> self.words@[k] == 0u64,
             decreases total - i,
         {
             self.words.set(i, 0u64);
-            self.free_map.set(i, false);
             i = i + 1;
+        }
+        let fm_len = self.free_map.len();
+        let mut j: usize = 0;
+        while j < fm_len
+            invariant
+                j <= fm_len,
+                fm_len == self.free_map@.len(),
+                self.words@.len() == old(self).words@.len(),
+                self.free_map@.len() * 64 >= self.words@.len(),
+                forall |k: int| 0 <= k < self.words@.len() ==> self.words@[k] == 0u64,
+            decreases fm_len - j,
+        {
+            self.free_map.set(j, 0u64);
+            j = j + 1;
         }
         self.freeze_watermark = 0;
         let mut b: usize = 0;

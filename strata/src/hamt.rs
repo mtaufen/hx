@@ -1024,6 +1024,7 @@ pub fn hamt_set(
 /// Returns `Ok(Some(new_node_addr))` if non-empty after deletion,
 /// `Ok(None)` if the map became empty (`EmptyMap`), or `Err(())` on invalid node.
 /// Reclaims & optionally secure-scrubs mutable nodes!
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
 pub fn hamt_delete(
     arena: &mut Arena,
     node_addr: usize,
@@ -1251,6 +1252,151 @@ pub fn hamt_delete(
         let sub_res = hamt_delete(arena, old_child_addr, key_base, key, key_hash, next_shift, secure_scrub)?;
         match sub_res {
             Some(new_child_addr) => {
+                // Canonical singleton collapse: if child has only 1 leaf and 0 branches,
+                // pull that entry up into our own `lmask` slot (so HAMT shape is 100% canonical).
+                let cmeta = match hamt_read_node_meta(arena, new_child_addr) {
+                    Some(m) => m,
+                    None => return Err(()),
+                };
+                let (c_shift, _, _, c_lcnt, c_bcnt) = cmeta;
+                if c_lcnt == 1 && c_bcnt == 0 {
+                    if new_child_addr > arena.len() - 4 { return Err(()); }
+                    let ck_slot = new_child_addr + 2;
+                    let cv_slot = new_child_addr + 3;
+                    let ck = Val64 { raw: arena.read_word(ck_slot) };
+                    let cv = Val64 { raw: arena.read_word(cv_slot) };
+                    let child_is_mut = arena.is_mutable_addr(new_child_addr);
+                    if lcnt == 0 && bcnt == 1 {
+                        if arena.len() > usize::MAX - 4 { return Err(()); }
+                        let new_addr = arena.alloc_words(4);
+                        let new_len = arena.len();
+                        let rk = match rebase_val64(ck, ck_slot, new_addr + 2, new_len, false) {
+                            Some(r) => r, None => return Err(()),
+                        };
+                        let rv = match rebase_val64(cv, cv_slot, new_addr + 3, new_len, false) {
+                            Some(r) => r, None => return Err(()),
+                        };
+                        arena.write_word_mutable(new_addr, pack_header(KIND_MAP, shift, 1u64));
+                        arena.write_word_mutable(new_addr + 1, bit as u64);
+                        arena.write_word_mutable(new_addr + 2, rk.raw);
+                        arena.write_word_mutable(new_addr + 3, rv.raw);
+                        if child_is_mut {
+                            let _ = arena.try_free_words(new_child_addr, 4, secure_scrub);
+                        }
+                        if is_mut {
+                            let _ = arena.try_free_words(node_addr, old_total_words, secure_scrub);
+                        }
+                        return Ok(Some(new_addr));
+                    }
+                    let new_lmask = lmask | bit;
+                    let new_bmask = bmask ^ bit;
+                    let new_lcnt = popcount16_verified(new_lmask);
+                    let new_bcnt = popcount16_verified(new_bmask);
+                    if new_lcnt != lcnt + 1 || new_bcnt != bcnt - 1 {
+                        return Err(());
+                    }
+                    let new_total = 2 + 2 * new_lcnt + new_bcnt;
+                    if arena.len() > usize::MAX - new_total { return Err(()); }
+                    let new_addr = arena.alloc_words(new_total);
+                    let new_len = arena.len();
+                    assert(((new_lmask >> (nib as u16)) & 1u16) != 0u16) by (bit_vector)
+                        requires nib < 16u8, new_lmask == (lmask | (1u16 << (nib as u16)));
+                    let ins_lidx = mask_index_verified(new_lmask, nib);
+                    arena.write_word_mutable(new_addr, pack_header(KIND_MAP, shift, (new_lcnt + new_bcnt) as u64));
+                    arena.write_word_mutable(new_addr + 1, (new_lmask as u64) | ((new_bmask as u64) << 16u64));
+                    let mut j: usize = 0;
+                    let mut src_j: usize = 0;
+                    while j < new_lcnt
+                        invariant
+                            arena.wf(),
+                            arena.freeze_watermark == old(arena).freeze_watermark,
+                            arena.freeze_watermark <= new_addr,
+                            new_len == arena.words@.len(),
+                            new_len >= old(arena).words@.len(),
+                            new_addr + new_total <= new_len,
+                            node_addr + old_total_words <= new_len,
+                            new_child_addr + 4 <= new_len,
+                            ck_slot == new_child_addr + 2,
+                            cv_slot == new_child_addr + 3,
+                            old_total_words == 2 + 2 * lcnt + bcnt,
+                            new_total == 2 + 2 * new_lcnt + new_bcnt,
+                            new_lcnt == lcnt + 1,
+                            ins_lidx < new_lcnt,
+                            j <= new_lcnt,
+                            src_j <= lcnt,
+                            j <= ins_lidx ==> src_j == j,
+                            j > ins_lidx ==> src_j == j - 1,
+                            forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+                        decreases new_lcnt - j,
+                    {
+                        let dst_k = new_addr + 2 + 2 * j;
+                        let dst_v = dst_k + 1;
+                        if j == ins_lidx {
+                            let rk = match rebase_val64(ck, ck_slot, dst_k, new_len, false) {
+                                Some(r) => r, None => return Err(()),
+                            };
+                            let rv = match rebase_val64(cv, cv_slot, dst_v, new_len, false) {
+                                Some(r) => r, None => return Err(()),
+                            };
+                            arena.write_word_mutable(dst_k, rk.raw);
+                            arena.write_word_mutable(dst_v, rv.raw);
+                        } else {
+                            let ok = Val64 { raw: arena.read_word(node_addr + 2 + 2 * src_j) };
+                            let ov = Val64 { raw: arena.read_word(node_addr + 2 + 2 * src_j + 1) };
+                            let rk = match rebase_val64(ok, node_addr + 2 + 2 * src_j, dst_k, new_len, false) {
+                                Some(r) => r, None => return Err(()),
+                            };
+                            let rv = match rebase_val64(ov, node_addr + 2 + 2 * src_j + 1, dst_v, new_len, false) {
+                                Some(r) => r, None => return Err(()),
+                            };
+                            arena.write_word_mutable(dst_k, rk.raw);
+                            arena.write_word_mutable(dst_v, rv.raw);
+                            src_j = src_j + 1;
+                        }
+                        j = j + 1;
+                    }
+                    let mut b: usize = 0;
+                    let mut bdst: usize = 0;
+                    while b < bcnt
+                        invariant
+                            arena.wf(),
+                            arena.freeze_watermark == old(arena).freeze_watermark,
+                            arena.freeze_watermark <= new_addr,
+                            new_len == arena.words@.len(),
+                            new_len >= old(arena).words@.len(),
+                            new_addr + new_total <= new_len,
+                            node_addr + old_total_words <= new_len,
+                            old_total_words == 2 + 2 * lcnt + bcnt,
+                            new_total == 2 + 2 * new_lcnt + new_bcnt,
+                            new_bcnt == bcnt - 1,
+                            bidx < bcnt,
+                            b <= bcnt,
+                            bdst <= new_bcnt,
+                            b <= bidx ==> bdst == b,
+                            b > bidx ==> bdst == b - 1,
+                            forall |z: int| 0 <= z < old(arena).freeze_watermark ==> arena.words@[z] == old(arena).words@[z],
+                        decreases bcnt - b,
+                    {
+                        if b != bidx {
+                            let oc = Val64 { raw: arena.read_word(node_addr + 2 + 2 * lcnt + b) };
+                            let target_slot = new_addr + 2 + 2 * new_lcnt + bdst;
+                            let rc = match rebase_val64(oc, node_addr + 2 + 2 * lcnt + b, target_slot, new_len, false) {
+                                Some(r) => r, None => return Err(()),
+                            };
+                            arena.write_word_mutable(target_slot, rc.raw);
+                            bdst = bdst + 1;
+                        }
+                        b = b + 1;
+                    }
+                    if child_is_mut {
+                        let _ = arena.try_free_words(new_child_addr, 4, secure_scrub);
+                    }
+                    if is_mut {
+                        let _ = arena.try_free_words(node_addr, old_total_words, secure_scrub);
+                    }
+                    let _ = c_shift;
+                    return Ok(Some(new_addr));
+                }
                 if new_child_addr == old_child_addr {
                     return Ok(Some(node_addr));
                 }

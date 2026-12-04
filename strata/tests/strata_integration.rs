@@ -374,8 +374,8 @@ fn test_vec_transient_cow_pop_merkle_cache_and_freelist_reuse() {
     s.freeze();
     let snap = v;
     let h_snap = s.merkle_hash(snap).unwrap();
-    assert!(s.merkle_cache.entries.len() > 0);
-    let cache_len_before = s.merkle_cache.entries.len();
+    assert!(s.merkle_cache.len() > 0);
+    let cache_len_before = s.merkle_cache.len();
 
     let v888 = s.int(888).unwrap();
     let v2 = s.vec_set(snap, 17, v888).unwrap();
@@ -384,7 +384,7 @@ fn test_vec_transient_cow_pop_merkle_cache_and_freelist_reuse() {
     assert_eq!(s.read_i64(s.vec_get(snap, 17).unwrap()), Some(999));
     assert_eq!(s.read_i64(s.vec_get(v2, 17).unwrap()), Some(888));
     // Frozen unchanged subtrees hit cache; only root/changed path added!
-    assert!(s.merkle_cache.entries.len() == cache_len_before);
+    assert!(s.merkle_cache.len() == cache_len_before);
 
     // Pop in mutable tail with secure scrub
     let v3 = s.vec_pop(v2, true).unwrap();
@@ -406,3 +406,68 @@ fn test_vec_transient_cow_pop_merkle_cache_and_freelist_reuse() {
     assert_eq!(a.len(), len_before);
 }
 
+
+#[test]
+fn test_map_delete_singleton_collapse_canonical_merkle_and_mac_only_wire() {
+    let mut s1 = StrataStore::new();
+    let mut m1 = StrataStore::empty_map();
+    let mut keys1 = Vec::new();
+    for i in 0..64i64 {
+        let k = s1.str_bytes(format!("k_{i:02}").as_bytes()).unwrap();
+        let v = s1.int(i * 100).unwrap();
+        keys1.push(k);
+        m1 = s1.map_set(m1, k, v, false).unwrap();
+    }
+    let mut m1_mod = m1;
+    for i in 0..32usize {
+        m1_mod = s1.map_delete(m1_mod, keys1[i], true).unwrap();
+    }
+    for i in (0..32usize).rev() {
+        let k = s1.str_bytes(format!("k_{i:02}").as_bytes()).unwrap();
+        let v = s1.int((i as i64) * 100).unwrap();
+        m1_mod = s1.map_set(m1_mod, k, v, false).unwrap();
+    }
+    let h1 = s1.merkle_hash(m1_mod).unwrap();
+
+    let mut s2 = StrataStore::new();
+    let mut m2 = StrataStore::empty_map();
+    for i in (0..64i64).rev() {
+        let k = s2.str_bytes(format!("k_{i:02}").as_bytes()).unwrap();
+        let v = s2.int(i * 100).unwrap();
+        m2 = s2.map_set(m2, k, v, false).unwrap();
+    }
+    let h2 = s2.merkle_hash(m2).unwrap();
+    assert_eq!(h1, h2);
+
+    let mut s3 = StrataStore::new();
+    let mut m3 = StrataStore::empty_map();
+    for i in (0..64i64).step_by(2) {
+        let k = s3.str_bytes(format!("k_{i:02}").as_bytes()).unwrap();
+        let v = s3.int(i * 100).unwrap();
+        m3 = s3.map_set(m3, k, v, false).unwrap();
+    }
+    let mut m1_even = m1_mod;
+    for i in (1..64usize).step_by(2) {
+        m1_even = s1.map_delete(m1_even, keys1[i], false).unwrap();
+    }
+    assert_eq!(s1.merkle_hash(m1_even).unwrap(), s3.merkle_hash(m3).unwrap());
+
+    let wire = s1.export_wire(m1_even).unwrap();
+    let budget = WireBudget { max_expanded_nodes: 100_000, max_depth: 64, max_arena_words: 100_000 };
+    let (mut dec1, r1, d1, st1) = StrataStore::import_wire(&wire, budget).unwrap();
+    let (mut dec2, r2, d2, st2) = StrataStore::import_wire_mac_only(&wire, budget).unwrap();
+    assert_eq!(d1, d2);
+    assert_eq!(st1.node_count, st2.node_count);
+    assert_eq!(st1.expanded_nodes, st2.expanded_nodes);
+    let qk1 = dec1.str_bytes(b"k_42").unwrap();
+    let qk2 = dec2.str_bytes(b"k_42").unwrap();
+    assert_eq!(dec1.read_i64(dec1.map_get(r1, qk1).unwrap()), Some(4200));
+    assert_eq!(dec2.read_i64(dec2.map_get(r2, qk2).unwrap()), Some(4200));
+
+    let mut bad = wire.clone();
+    bad[12] ^= 0x55;
+    assert!(matches!(
+        StrataStore::import_wire_mac_only(&bad, budget),
+        Err(WireError::IntegrityMismatch)
+    ));
+}

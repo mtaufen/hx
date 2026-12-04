@@ -5,7 +5,7 @@ use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use strata::hash::blake3_hash;
+use strata::hash::fast_blake3_hash as blake3_hash;
 use strata::strata::{StrataRef, StrataStore};
 use strata::wire::{validate_wire_dag, WireBudget, WireError};
 
@@ -518,6 +518,16 @@ fn bench_medium_document() {
         },
         "MAC + DAG + full Merkle".to_string(),
     ));
+    report(&bench(
+        "STRATA import_wire_mac_only (bundle)",
+        50,
+        180,
+        || {
+            let v = StrataStore::import_wire_mac_only(black_box(&strata_bytes), budget).unwrap();
+            black_box(v.2);
+        },
+        "MAC + DAG check (trusted Merkle hdr)".to_string(),
+    ));
 
     // Lookup in 100-entry map inside document
     let json_dom: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
@@ -613,6 +623,18 @@ fn bench_large_numeric_array() {
         },
         "16-way trie in-place push".to_string(),
     ));
+    report(&bench(
+        "STRATA vec_from_slice 5,000-elem vec",
+        50,
+        180,
+        || {
+            let mut st = StrataStore::new();
+            let elems: Vec<StrataRef> = (0..n).map(|i| st.int(i * 13 + 7).unwrap()).collect();
+            let vr = st.vec_from_slice(&elems).unwrap();
+            black_box(vr);
+        },
+        "bottom-up 16-way bulk builder".to_string(),
+    ));
 
     report(&bench(
         "JSON   serialize 5,000 ints",
@@ -674,7 +696,17 @@ fn bench_large_numeric_array() {
             let v = StrataStore::import_wire(black_box(&strata_bytes), budget).unwrap();
             black_box(v.2);
         },
-        "".to_string(),
+        "MAC + DAG + full Merkle".to_string(),
+    ));
+    report(&bench(
+        "STRATA import_wire_mac_only 5k vec",
+        50,
+        180,
+        || {
+            let v = StrataStore::import_wire_mac_only(black_box(&strata_bytes), budget).unwrap();
+            black_box(v.2);
+        },
+        "MAC + DAG check (trusted Merkle hdr)".to_string(),
     ));
 
     let json_dom: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
@@ -1007,7 +1039,7 @@ fn bench_slice_and_merkle_and_security() {
     ms.freeze();
     // Prime MerkleCache
     let _ = ms.merkle_hash(m).unwrap();
-    let cached_entries = ms.merkle_cache.entries.len();
+    let cached_entries = ms.merkle_cache.len();
 
     // JSON canonicalize + BLAKE3 baseline (re-serialize 256-entry map + hash)
     let mut jmap = serde_json::Map::new();
@@ -1040,7 +1072,7 @@ fn bench_slice_and_merkle_and_security() {
         50,
         150,
         || {
-            cold_s.merkle_cache.entries.clear();
+            cold_s.merkle_cache.clear();
             let d = cold_s.merkle_hash(black_box(cold_m)).unwrap();
             black_box(d);
         },
