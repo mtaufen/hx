@@ -188,7 +188,7 @@ pub fn alloc_canonical_bytes(
 /// 1. Every child is emitted into `dst` strictly BEFORE its parent (`target < parent_addr`).
 /// 2. Zero dead slack, zero tombstones, zero unreferenced symbols, zero unmaterialized byte slices.
 /// 3. Returned `(base, val)` can be rebased onto the final root trailer slot with strictly backward Ref44!
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(25))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(50))]
 pub fn canonical_clone_val(
     src: &Arena,
     src_syms: &SymbolTable,
@@ -422,7 +422,10 @@ pub fn canonical_clone_val(
                 if raw_entries.len() == 0 {
                     return Some((0usize, val_empty_map()));
                 }
-                let mut root_map_addr: Option<usize> = None;
+                if raw_entries.len() > 1048576usize {
+                    return None;
+                }
+                let mut cloned_entries: Vec<(u32, usize, Val64, usize, Val64)> = Vec::with_capacity(raw_entries.len());
                 let mut i: usize = 0;
                 while i < raw_entries.len()
                     invariant
@@ -434,10 +437,13 @@ pub fn canonical_clone_val(
                         dst.words@.len() >= old(dst).words@.len(),
                         depth < MAX_WIRE_DEPTH,
                         i <= raw_entries@.len(),
-                        match root_map_addr {
-                            Some(a) => a < dst.words@.len(),
-                            None => true,
-                        },
+                        cloned_entries@.len() == i,
+                        forall |k: int| 0 <= k < cloned_entries@.len() ==> (
+                            (spec_val_tag(cloned_entries@[k].2.raw) != ValTag::Ref44 ==> cloned_entries@[k].1 == 0)
+                            && (spec_val_tag(cloned_entries@[k].2.raw) == ValTag::Ref44 ==> cloned_entries@[k].1 < dst.words@.len())
+                            && (spec_val_tag(cloned_entries@[k].4.raw) != ValTag::Ref44 ==> cloned_entries@[k].3 == 0)
+                            && (spec_val_tag(cloned_entries@[k].4.raw) == ValTag::Ref44 ==> cloned_entries@[k].3 < dst.words@.len())
+                        ),
                         forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
                     decreases raw_entries@.len() - i,
                 {
@@ -447,26 +453,13 @@ pub fn canonical_clone_val(
                     if dst.len() > usize::MAX / 2 { return None; }
                     let (cv_base, cv) = canonical_clone_val(src, src_syms, dst, dst_syms, vs, vv, depth + 1)?;
                     let kh = val_key_hash(dst, ck_base, ck);
-                    if dst.len() > usize::MAX - 1024 { return None; }
-                    match root_map_addr {
-                        None => {
-                            let m = hamt_alloc_single(dst, 0u8, kh, ck_base, ck, cv_base, cv)?;
-                            root_map_addr = Some(m);
-                        },
-                        Some(m_addr) => {
-                            let m2 = hamt_set(dst, m_addr, ck_base, ck, kh, cv_base, cv, 0u8, false)?;
-                            root_map_addr = Some(m2);
-                        },
-                    }
+                    cloned_entries.push((kh, ck_base, ck, cv_base, cv));
                     i = i + 1;
                 }
-                match root_map_addr {
-                    Some(addr) => {
-                        let r = make_rel_ref(KIND_MAP, addr, addr)?;
-                        Some((addr, r))
-                    },
-                    None => Some((0usize, val_empty_map())),
-                }
+                if dst.len() > usize::MAX / 2 - 1024 { return None; }
+                let root_addr = build_canonical_hamt(dst, cloned_entries.as_slice(), 0u8)?;
+                let r = make_rel_ref(KIND_MAP, root_addr, root_addr)?;
+                Some((root_addr, r))
             } else if kind == KIND_RECORD {
                 let fcnt_u64 = header_len(hdr);
                 if fcnt_u64 > 65535u64 { return None; }
@@ -794,6 +787,218 @@ fn canonical_clone_collect_ordered_map(
     Some((cnt_u64, pairs))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(25))]
+fn build_canonical_hamt(
+    dst: &mut Arena,
+    entries: &[(u32, usize, Val64, usize, Val64)],
+    shift: u8,
+) -> (res: Option<usize>)
+    requires
+        old(dst).wf(),
+        old(dst).words@.len() <= usize::MAX / 2,
+        shift <= 32,
+        entries@.len() >= 1,
+        entries@.len() <= 1048576,
+        forall |k: int| 0 <= k < entries@.len() ==> (
+            (spec_val_tag(entries@[k].2.raw) != ValTag::Ref44 ==> entries@[k].1 == 0)
+            && (spec_val_tag(entries@[k].2.raw) == ValTag::Ref44 ==> entries@[k].1 < old(dst).words@.len())
+            && (spec_val_tag(entries@[k].4.raw) != ValTag::Ref44 ==> entries@[k].3 == 0)
+            && (spec_val_tag(entries@[k].4.raw) == ValTag::Ref44 ==> entries@[k].3 < old(dst).words@.len())
+        ),
+    ensures
+        final(dst).wf(),
+        final(dst).freeze_watermark == old(dst).freeze_watermark,
+        final(dst).words@.len() >= old(dst).words@.len(),
+        forall |i: int| 0 <= i < old(dst).freeze_watermark ==> final(dst).words@[i] == old(dst).words@[i],
+        match res {
+            Some(addr) => addr < final(dst).words@.len(),
+            None => true,
+        },
+    decreases 32 - shift,
+{
+    let n = entries.len();
+    if shift == 32u8 {
+        if n > 16 || dst.len() > usize::MAX - 2 - 2 * n {
+            return None;
+        }
+        let words_needed = 2 + 2 * n;
+        let addr = dst.alloc_words(words_needed);
+        let dst_len = dst.len();
+        dst.write_word_mutable(addr, pack_header(KIND_MAP, 32u8, n as u64));
+        dst.write_word_mutable(addr + 1, 0u64);
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                dst.wf(),
+                dst.freeze_watermark == old(dst).freeze_watermark,
+                dst.freeze_watermark <= addr,
+                dst_len == dst.words@.len(),
+                dst_len >= old(dst).words@.len(),
+                addr + 2 + 2 * n <= dst_len,
+                n == entries@.len(),
+                i <= n,
+                forall |k: int| 0 <= k < entries@.len() ==> (
+                    (spec_val_tag(entries@[k].2.raw) != ValTag::Ref44 ==> entries@[k].1 == 0)
+                    && (spec_val_tag(entries@[k].2.raw) == ValTag::Ref44 ==> entries@[k].1 < dst_len)
+                    && (spec_val_tag(entries@[k].4.raw) != ValTag::Ref44 ==> entries@[k].3 == 0)
+                    && (spec_val_tag(entries@[k].4.raw) == ValTag::Ref44 ==> entries@[k].3 < dst_len)
+                ),
+                forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+            decreases n - i,
+        {
+            let (_, kb, kv, vb, vv) = entries[i];
+            let kslot = addr + 2 + 2 * i;
+            let vslot = kslot + 1;
+            let rk = if val_tag(kv) == ValTag::Ref44 { rebase_val64(kv, kb, kslot, dst_len, false)? } else { kv };
+            let rv = if val_tag(vv) == ValTag::Ref44 { rebase_val64(vv, vb, vslot, dst_len, false)? } else { vv };
+            dst.write_word_mutable(kslot, rk.raw);
+            dst.write_word_mutable(vslot, rv.raw);
+            i = i + 1;
+        }
+        return Some(addr);
+    }
+
+    let mut lmask: u16 = 0u16;
+    let mut bmask: u16 = 0u16;
+    let mut leaves: Vec<(usize, Val64, usize, Val64)> = Vec::new();
+    let mut branches: Vec<usize> = Vec::new();
+    let mut b: u8 = 0u8;
+    while b < 16u8
+        invariant
+            dst.wf(),
+            dst.freeze_watermark == old(dst).freeze_watermark,
+            dst.words@.len() >= old(dst).words@.len(),
+            shift < 32u8,
+            b <= 16u8,
+            n == entries@.len() && n <= 1048576,
+            leaves@.len() <= b as usize,
+            branches@.len() <= b as usize,
+            forall |k: int| 0 <= k < entries@.len() ==> (
+                (spec_val_tag(entries@[k].2.raw) != ValTag::Ref44 ==> entries@[k].1 == 0)
+                && (spec_val_tag(entries@[k].2.raw) == ValTag::Ref44 ==> entries@[k].1 < old(dst).words@.len())
+                && (spec_val_tag(entries@[k].4.raw) != ValTag::Ref44 ==> entries@[k].3 == 0)
+                && (spec_val_tag(entries@[k].4.raw) == ValTag::Ref44 ==> entries@[k].3 < old(dst).words@.len())
+            ),
+            forall |k: int| 0 <= k < leaves@.len() ==> (
+                (spec_val_tag(leaves@[k].1.raw) != ValTag::Ref44 ==> leaves@[k].0 == 0)
+                && (spec_val_tag(leaves@[k].1.raw) == ValTag::Ref44 ==> leaves@[k].0 < dst.words@.len())
+                && (spec_val_tag(leaves@[k].3.raw) != ValTag::Ref44 ==> leaves@[k].2 == 0)
+                && (spec_val_tag(leaves@[k].3.raw) == ValTag::Ref44 ==> leaves@[k].2 < dst.words@.len())
+            ),
+            forall |k: int| 0 <= k < branches@.len() ==> branches@[k] < dst.words@.len(),
+            forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+        decreases 16u8 - b,
+    {
+        let mut bucket: Vec<(u32, usize, Val64, usize, Val64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                n == entries@.len() && n <= 1048576,
+                i <= n,
+                b < 16u8,
+                shift < 32u8,
+                bucket@.len() <= i,
+                forall |k: int| 0 <= k < bucket@.len() ==> (
+                    (spec_val_tag(bucket@[k].2.raw) != ValTag::Ref44 ==> bucket@[k].1 == 0)
+                    && (spec_val_tag(bucket@[k].2.raw) == ValTag::Ref44 ==> bucket@[k].1 < old(dst).words@.len())
+                    && (spec_val_tag(bucket@[k].4.raw) != ValTag::Ref44 ==> bucket@[k].3 == 0)
+                    && (spec_val_tag(bucket@[k].4.raw) == ValTag::Ref44 ==> bucket@[k].3 < old(dst).words@.len())
+                ),
+                forall |k: int| 0 <= k < entries@.len() ==> (
+                    (spec_val_tag(entries@[k].2.raw) != ValTag::Ref44 ==> entries@[k].1 == 0)
+                    && (spec_val_tag(entries@[k].2.raw) == ValTag::Ref44 ==> entries@[k].1 < old(dst).words@.len())
+                    && (spec_val_tag(entries@[k].4.raw) != ValTag::Ref44 ==> entries@[k].3 == 0)
+                    && (spec_val_tag(entries@[k].4.raw) == ValTag::Ref44 ==> entries@[k].3 < old(dst).words@.len())
+                ),
+            decreases n - i,
+        {
+            let e = entries[i];
+            if hamt_nibble(e.0, shift) == b {
+                bucket.push(e);
+            }
+            i = i + 1;
+        }
+        let bit: u16 = 1u16 << (b as u16);
+        if bucket.len() == 1 {
+            lmask = lmask | bit;
+            let (_, kb, kv, vb, vv) = bucket[0];
+            leaves.push((kb, kv, vb, vv));
+        } else if bucket.len() >= 2 {
+            if dst.len() > usize::MAX / 2 - 1024 {
+                return None;
+            }
+            let next_shift: u8 = if shift < 28u8 { shift + 4u8 } else { 32u8 };
+            let child_addr = build_canonical_hamt(dst, bucket.as_slice(), next_shift)?;
+            bmask = bmask | bit;
+            branches.push(child_addr);
+        }
+        b = b + 1u8;
+    }
+
+    let lcnt = leaves.len();
+    let bcnt = branches.len();
+    let words_needed = 2 + 2 * lcnt + bcnt;
+    if dst.len() > usize::MAX - words_needed {
+        return None;
+    }
+    let addr = dst.alloc_words(words_needed);
+    let dst_len = dst.len();
+    dst.write_word_mutable(addr, pack_header(KIND_MAP, shift, n as u64));
+    let masks: u64 = (lmask as u64) | ((bmask as u64) << 16u64);
+    dst.write_word_mutable(addr + 1, masks);
+    let mut li: usize = 0;
+    while li < lcnt
+        invariant
+            dst.wf(),
+            dst.freeze_watermark == old(dst).freeze_watermark,
+            dst.freeze_watermark <= addr,
+            dst_len == dst.words@.len(),
+            dst_len >= old(dst).words@.len(),
+            addr + 2 + 2 * lcnt + bcnt <= dst_len,
+            lcnt == leaves@.len(),
+            li <= lcnt,
+            forall |k: int| 0 <= k < leaves@.len() ==> (
+                (spec_val_tag(leaves@[k].1.raw) != ValTag::Ref44 ==> leaves@[k].0 == 0)
+                && (spec_val_tag(leaves@[k].1.raw) == ValTag::Ref44 ==> leaves@[k].0 < dst_len)
+                && (spec_val_tag(leaves@[k].3.raw) != ValTag::Ref44 ==> leaves@[k].2 == 0)
+                && (spec_val_tag(leaves@[k].3.raw) == ValTag::Ref44 ==> leaves@[k].2 < dst_len)
+            ),
+            forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+        decreases lcnt - li,
+    {
+        let (kb, kv, vb, vv) = leaves[li];
+        let kslot = addr + 2 + 2 * li;
+        let vslot = kslot + 1;
+        let rk = if val_tag(kv) == ValTag::Ref44 { rebase_val64(kv, kb, kslot, dst_len, false)? } else { kv };
+        let rv = if val_tag(vv) == ValTag::Ref44 { rebase_val64(vv, vb, vslot, dst_len, false)? } else { vv };
+        dst.write_word_mutable(kslot, rk.raw);
+        dst.write_word_mutable(vslot, rv.raw);
+        li = li + 1;
+    }
+    let mut bi: usize = 0;
+    while bi < bcnt
+        invariant
+            dst.wf(),
+            dst.freeze_watermark == old(dst).freeze_watermark,
+            dst.freeze_watermark <= addr,
+            dst_len == dst.words@.len(),
+            dst_len >= old(dst).words@.len(),
+            addr + 2 + 2 * lcnt + bcnt <= dst_len,
+            bcnt == branches@.len(),
+            bi <= bcnt,
+            forall |k: int| 0 <= k < branches@.len() ==> branches@[k] < dst_len,
+            forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+        decreases bcnt - bi,
+    {
+        let bslot = addr + 2 + 2 * lcnt + bi;
+        let cref = make_rel_ref(KIND_MAP, bslot, branches[bi])?;
+        dst.write_word_mutable(bslot, cref.raw);
+        bi = bi + 1;
+    }
+    Some(addr)
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(25))]
 fn build_canonical_vec(
     dst: &mut Arena,
     items: &[(usize, Val64)],
@@ -820,33 +1025,150 @@ fn build_canonical_vec(
             None => true,
         },
 {
-    if items.len() == 0 {
+    let n = items.len();
+    if n == 0 {
         return Some((0usize, val_empty_vec()));
     }
-    let (b0, v0) = items[0];
-    let mut root_addr = vec_alloc_single(dst, b0, v0)?;
-    let mut i: usize = 1;
-    while i < items.len()
+    let mut cur_nodes: Vec<(usize, u64)> = Vec::new();
+    let mut start: usize = 0;
+    while start < n
         invariant
             dst.wf(),
             dst.freeze_watermark == old(dst).freeze_watermark,
             dst.words@.len() >= old(dst).words@.len(),
-            root_addr < dst.words@.len(),
-            1 <= i && i <= items@.len(),
-            items@.len() <= 1048576,
+            n == items@.len() && n >= 1 && n <= 1048576,
+            start <= n,
+            start > 0 ==> cur_nodes@.len() >= 1,
             forall |k: int| 0 <= k < items@.len() ==> (
-                spec_val_tag(items@[k].1.raw) != ValTag::Ref44 ==> items@[k].0 == 0
-            ) && (
-                spec_val_tag(items@[k].1.raw) == ValTag::Ref44 ==> items@[k].0 < dst.words@.len()
+                (spec_val_tag(items@[k].1.raw) != ValTag::Ref44 ==> items@[k].0 == 0)
+                && (spec_val_tag(items@[k].1.raw) == ValTag::Ref44 ==> items@[k].0 < old(dst).words@.len())
             ),
+            forall |k: int| 0 <= k < cur_nodes@.len() ==> cur_nodes@[k].0 < dst.words@.len(),
             forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
-        decreases items@.len() - i,
+        decreases n - start,
     {
-        if dst.len() > usize::MAX - 512 { return None; }
-        let (bi, vi) = items[i];
-        root_addr = vec_push(dst, root_addr, bi, vi, false)?;
-        i = i + 1;
+        let rem = n - start;
+        let chunk: usize = if rem > 16 { 16 } else { rem };
+        if dst.len() > usize::MAX - 1 - chunk { return None; }
+        let addr = dst.alloc_words(1 + chunk);
+        let dst_len = dst.len();
+        dst.write_word_mutable(addr, pack_header(KIND_VEC, 0u8, chunk as u64));
+        let mut k: usize = 0;
+        while k < chunk
+            invariant
+                dst.wf(),
+                dst.freeze_watermark == old(dst).freeze_watermark,
+                dst.freeze_watermark <= addr,
+                dst_len == dst.words@.len(),
+                dst_len >= old(dst).words@.len(),
+                addr + 1 + chunk <= dst_len,
+                start + chunk <= n && n == items@.len(),
+                k <= chunk,
+                forall |m: int| 0 <= m < items@.len() ==> (
+                    (spec_val_tag(items@[m].1.raw) != ValTag::Ref44 ==> items@[m].0 == 0)
+                    && (spec_val_tag(items@[m].1.raw) == ValTag::Ref44 ==> items@[m].0 < dst_len)
+                ),
+                forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+            decreases chunk - k,
+        {
+            let (eb, ev) = items[start + k];
+            let slot = addr + 1 + k;
+            let rv = if val_tag(ev) == ValTag::Ref44 { rebase_val64(ev, eb, slot, dst_len, false)? } else { ev };
+            dst.write_word_mutable(slot, rv.raw);
+            k = k + 1;
+        }
+        cur_nodes.push((addr, chunk as u64));
+        start = start + chunk;
     }
+
+    let mut depth: u8 = 1u8;
+    while cur_nodes.len() > 1
+        invariant
+            dst.wf(),
+            dst.freeze_watermark == old(dst).freeze_watermark,
+            dst.words@.len() >= old(dst).words@.len(),
+            cur_nodes@.len() >= 1,
+            depth >= 1u8,
+            forall |k: int| 0 <= k < cur_nodes@.len() ==> cur_nodes@[k].0 < dst.words@.len(),
+            forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+        decreases cur_nodes@.len(),
+    {
+        if depth > VEC_MAX_DEPTH {
+            return None;
+        }
+        let cn = cur_nodes.len();
+        let mut next_nodes: Vec<(usize, u64)> = Vec::new();
+        let mut s: usize = 0;
+        while s < cn
+            invariant
+                dst.wf(),
+                dst.freeze_watermark == old(dst).freeze_watermark,
+                dst.words@.len() >= old(dst).words@.len(),
+                cn == cur_nodes@.len() && cn > 1,
+                s <= cn,
+                s == 0 ==> next_nodes@.len() == 0,
+                s > 0 ==> next_nodes@.len() >= 1,
+                s < cn ==> next_nodes@.len() * 16 == s,
+                s == cn ==> (next_nodes@.len() - 1) * 16 < cn,
+                forall |k: int| 0 <= k < cur_nodes@.len() ==> cur_nodes@[k].0 < dst.words@.len(),
+                forall |k: int| 0 <= k < next_nodes@.len() ==> next_nodes@[k].0 < dst.words@.len(),
+                forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+            decreases cn - s,
+        {
+            let rem = cn - s;
+            let chunk: usize = if rem > 16 { 16 } else { rem };
+            let mut total_cnt: u64 = 0u64;
+            let mut c: usize = 0;
+            while c < chunk
+                invariant
+                    dst.wf(),
+                    dst.freeze_watermark == old(dst).freeze_watermark,
+                    dst.words@.len() >= old(dst).words@.len(),
+                    forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+                    c <= chunk && s + chunk <= cn && cn == cur_nodes@.len(),
+                    total_cnt <= 0x0000_FFFF_FFFF_FFFFu64,
+                decreases chunk - c,
+            {
+                let cnt = cur_nodes[s + c].1;
+                if cnt > 0x0000_FFFF_FFFF_FFFFu64 || total_cnt > 0x0000_FFFF_FFFF_FFFFu64 - cnt {
+                    return None;
+                }
+                total_cnt = total_cnt + cnt;
+                c = c + 1;
+            }
+            if dst.len() > usize::MAX - 1 - chunk { return None; }
+            let addr = dst.alloc_words(1 + chunk);
+            let dst_len = dst.len();
+            dst.write_word_mutable(addr, pack_header(KIND_VEC, depth, total_cnt));
+            let mut k: usize = 0;
+            while k < chunk
+                invariant
+                    dst.wf(),
+                    dst.freeze_watermark == old(dst).freeze_watermark,
+                    dst.freeze_watermark <= addr,
+                    dst_len == dst.words@.len(),
+                    dst_len >= old(dst).words@.len(),
+                    addr + 1 + chunk <= dst_len,
+                    s + chunk <= cn && cn == cur_nodes@.len(),
+                    k <= chunk,
+                    forall |m: int| 0 <= m < cur_nodes@.len() ==> cur_nodes@[m].0 < dst_len,
+                    forall |z: int| 0 <= z < old(dst).freeze_watermark ==> dst.words@[z] == old(dst).words@[z],
+                decreases chunk - k,
+            {
+                let slot = addr + 1 + k;
+                let cref = make_rel_ref(KIND_VEC, slot, cur_nodes[s + k].0)?;
+                dst.write_word_mutable(slot, cref.raw);
+                k = k + 1;
+            }
+            next_nodes.push((addr, total_cnt));
+            s = s + chunk;
+        }
+        assert(next_nodes@.len() < cn) by (nonlinear_arith)
+            requires cn > 1, next_nodes@.len() >= 1, (next_nodes@.len() - 1) * 16 < cn;
+        cur_nodes = next_nodes;
+        depth = depth + 1u8;
+    }
+    let root_addr = cur_nodes[0].0;
     let r = make_rel_ref(KIND_VEC, root_addr, root_addr)?;
     Some((root_addr, r))
 }

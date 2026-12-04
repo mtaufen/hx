@@ -48,6 +48,7 @@ pub const MAX_MERKLE_DEPTH: usize = 64;
 /// Incremental cache of Merkle digests keyed by frozen `node_addr` (< `freeze_watermark`).
 /// Any immutable node below `freeze_watermark` never changes, so its cached Digest32
 /// remains valid forever across CoW snapshots!
+#[derive(Clone)]
 pub struct MerkleCache {
     pub entries: Vec<(usize, Digest32)>,
 }
@@ -58,32 +59,59 @@ impl MerkleCache {
     }
 
     pub fn get(&self, addr: usize) -> Option<Digest32> {
-        let mut i: usize = 0;
-        while i < self.entries.len()
-            invariant i <= self.entries@.len(),
-            decreases self.entries@.len() - i,
+        let mut lo: usize = 0;
+        let mut hi: usize = self.entries.len();
+        while lo < hi
+            invariant lo <= hi && hi <= self.entries@.len(),
+            decreases hi - lo,
         {
-            if self.entries[i].0 == addr {
-                return Some(self.entries[i].1);
+            let mid = lo + (hi - lo) / 2;
+            let k = self.entries[mid].0;
+            if k == addr {
+                return Some(self.entries[mid].1);
+            } else if k < addr {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
-            i = i + 1;
         }
         None
     }
 
     pub fn insert(&mut self, addr: usize, digest: Digest32) {
-        let mut i: usize = 0;
-        while i < self.entries.len()
-            invariant i <= self.entries@.len(),
-            decreases self.entries@.len() - i,
+        let n = self.entries.len();
+        if n == 0 || self.entries[n - 1].0 < addr {
+            self.entries.push((addr, digest));
+            return;
+        }
+        let mut lo: usize = 0;
+        let mut hi: usize = n;
+        while lo < hi
+            invariant lo <= hi && hi <= n && n == self.entries@.len(),
+            decreases hi - lo,
         {
-            if self.entries[i].0 == addr {
-                self.entries.set(i, (addr, digest));
+            let mid = lo + (hi - lo) / 2;
+            let k = self.entries[mid].0;
+            if k == addr {
+                self.entries.set(mid, (addr, digest));
                 return;
+            } else if k < addr {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
-            i = i + 1;
         }
         self.entries.push((addr, digest));
+        let mut j = n;
+        while j > lo
+            invariant j <= n && n + 1 == self.entries@.len() && lo <= n,
+            decreases j,
+        {
+            let prev = self.entries[j - 1];
+            self.entries.set(j, prev);
+            j = j - 1;
+        }
+        self.entries.set(lo, (addr, digest));
     }
 }
 
@@ -226,61 +254,25 @@ pub fn merkle_hash_val(
             let b: u8 = if val_decode_bool(val) { 1u8 } else { 0u8 };
             Some(blake3_domain_hash(DOM_BOOL, &[b]))
         },
-        ValTag::F64 => {
-            let mut buf: Vec<u8> = Vec::with_capacity(8);
-            push_u64_le(&mut buf, val.raw);
-            Some(blake3_domain_hash(DOM_F64, buf.as_slice()))
-        },
+        ValTag::F64 => Some(blake3_domain_hash_u64(DOM_F64, val.raw)),
         ValTag::I48 => {
             let v = decode_i48(val);
-            let mut buf: Vec<u8> = Vec::with_capacity(8);
             #[cfg_attr(verus_keep_ghost, verifier::truncate)]
             let vu = v as u64;
-            push_u64_le(&mut buf, vu);
-            Some(blake3_domain_hash(DOM_INT, buf.as_slice()))
+            Some(blake3_domain_hash_u64(DOM_INT, vu))
         },
         ValTag::InlineStr => {
             let mut tmp = [0u8; 6];
             let len = decode_inline_bytes(val, &mut tmp);
-            let mut buf: Vec<u8> = Vec::with_capacity(len);
-            let mut i: usize = 0;
-            while i < len
-                invariant
-                    i <= len && len <= 6,
-                    buf@.len() == i,
-                decreases len - i,
-            {
-                buf.push(tmp[i]);
-                i = i + 1;
-            }
-            Some(blake3_domain_hash(DOM_STR, buf.as_slice()))
+            Some(blake3_domain_hash_inline6(DOM_STR, &tmp, len))
         },
         ValTag::InlineBin => {
             let mut tmp = [0u8; 6];
             let len = decode_inline_bytes(val, &mut tmp);
-            let mut buf: Vec<u8> = Vec::with_capacity(len);
-            let mut i: usize = 0;
-            while i < len
-                invariant
-                    i <= len && len <= 6,
-                    buf@.len() == i,
-                decreases len - i,
-            {
-                buf.push(tmp[i]);
-                i = i + 1;
-            }
-            Some(blake3_domain_hash(DOM_BIN, buf.as_slice()))
+            Some(blake3_domain_hash_inline6(DOM_BIN, &tmp, len))
         },
-        ValTag::EmptyVec => {
-            let mut buf: Vec<u8> = Vec::with_capacity(8);
-            push_u64_le(&mut buf, 0u64);
-            Some(blake3_domain_hash(DOM_VEC, buf.as_slice()))
-        },
-        ValTag::EmptyMap => {
-            let mut buf: Vec<u8> = Vec::with_capacity(8);
-            push_u64_le(&mut buf, 0u64);
-            Some(blake3_domain_hash(DOM_MAP, buf.as_slice()))
-        },
+        ValTag::EmptyVec => Some(blake3_domain_hash_u64(DOM_VEC, 0u64)),
+        ValTag::EmptyMap => Some(blake3_domain_hash_u64(DOM_MAP, 0u64)),
         ValTag::Tombstone | ValTag::Invalid => None,
         ValTag::Ref44 => {
             let arena_len = arena.len();
@@ -331,15 +323,11 @@ fn merkle_hash_node(
     if kind == KIND_I64 {
         if arena_len - addr < 2 { return None; }
         let v = arena.read_word(addr + 1);
-        let mut buf: Vec<u8> = Vec::with_capacity(8);
-        push_u64_le(&mut buf, v);
-        Some(blake3_domain_hash(DOM_INT, buf.as_slice()))
+        Some(blake3_domain_hash_u64(DOM_INT, v))
     } else if kind == KIND_U64 {
         if arena_len - addr < 2 { return None; }
         let v = arena.read_word(addr + 1);
-        let mut buf: Vec<u8> = Vec::with_capacity(8);
-        push_u64_le(&mut buf, v);
-        Some(blake3_domain_hash(DOM_U64, buf.as_slice()))
+        Some(blake3_domain_hash_u64(DOM_U64, v))
     } else if kind == KIND_DEC128 {
         if arena_len - addr < 3 { return None; }
         let mut buf: Vec<u8> = Vec::with_capacity(17);

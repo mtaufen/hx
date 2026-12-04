@@ -219,18 +219,7 @@ fn blake3_compress(
     state
 }
 
-fn words_from_block_padded(block: &[u8]) -> [u32; 16]
-    requires block@.len() <= 64,
-{
-    let mut padded: [u8; 64] = [0u8; 64];
-    let mut i: usize = 0;
-    while i < block.len()
-        invariant i <= block@.len() && block@.len() <= 64,
-        decreases block@.len() - i,
-    {
-        padded[i] = block[i];
-        i = i + 1;
-    }
+fn words_from_padded_64(padded: &[u8; 64]) -> [u32; 16] {
     let mut words: [u32; 16] = [0u32; 16];
     let mut w: usize = 0;
     while w < 16
@@ -246,6 +235,21 @@ fn words_from_block_padded(block: &[u8]) -> [u32; 16]
         w = w + 1;
     }
     words
+}
+
+fn words_from_block_padded(block: &[u8]) -> [u32; 16]
+    requires block@.len() <= 64,
+{
+    let mut padded: [u8; 64] = [0u8; 64];
+    let mut i: usize = 0;
+    while i < block.len()
+        invariant i <= block@.len() && block@.len() <= 64,
+        decreases block@.len() - i,
+    {
+        padded[i] = block[i];
+        i = i + 1;
+    }
+    words_from_padded_64(&padded)
 }
 
 fn first8(s: &[u32; 16]) -> [u32; 8] {
@@ -306,22 +310,20 @@ fn compress_chunk(data: &[u8], start: usize, end: usize, chunk_counter: u64, is_
         let is_first = pos == 0;
         let is_last = pos + blen == total;
 
-        let mut blk_buf: Vec<u8> = Vec::with_capacity(blen);
+        let mut padded: [u8; 64] = [0u8; 64];
         let mut k: usize = 0;
         while k < blen
             invariant
-                k <= blen,
-                blk_buf@.len() == k,
+                k <= blen && blen <= 64,
                 pos + blen <= total,
                 total == end - start,
                 start <= end && end <= data@.len(),
             decreases blen - k,
         {
-            let idx = start + pos + k;
-            blk_buf.push(data[idx]);
+            padded[k] = data[start + pos + k];
             k = k + 1;
         }
-        let words = words_from_block_padded(blk_buf.as_slice());
+        let words = words_from_padded_64(&padded);
         let mut flags: u32 = 0u32;
         if is_first { flags = flags | CHUNK_START; }
         if is_last { flags = flags | CHUNK_END; }
@@ -399,6 +401,23 @@ pub fn blake3_hash(data: &[u8]) -> Digest32 {
 pub fn blake3_domain_hash(domain_tag: u8, payload: &[u8]) -> Digest32
     requires payload@.len() < usize::MAX,
 {
+    if payload.len() <= 63 {
+        let mut padded: [u8; 64] = [0u8; 64];
+        padded[0] = domain_tag;
+        let mut i: usize = 0;
+        while i < payload.len()
+            invariant i <= payload@.len() && payload@.len() <= 63,
+            decreases payload@.len() - i,
+        {
+            padded[1 + i] = payload[i];
+            i = i + 1;
+        }
+        let words = words_from_padded_64(&padded);
+        let blen = (1 + payload.len()) as u32;
+        let out = blake3_compress(&BLAKE3_IV, &words, 0u64, blen, CHUNK_START | CHUNK_END | ROOT);
+        let cv = first8(&out);
+        return cv_to_bytes(&cv);
+    }
     let mut buf: Vec<u8> = Vec::with_capacity(payload.len() + 1);
     buf.push(domain_tag);
     let mut i: usize = 0;
@@ -410,6 +429,47 @@ pub fn blake3_domain_hash(domain_tag: u8, payload: &[u8]) -> Digest32
         i = i + 1;
     }
     blake3_hash(buf.as_slice())
+}
+
+/// Zero-allocation BLAKE3 domain hash for a single 8-byte LE u64 payload.
+pub fn blake3_domain_hash_u64(domain_tag: u8, v: u64) -> Digest32 {
+    let mut padded: [u8; 64] = [0u8; 64];
+    padded[0] = domain_tag;
+    let mut k: usize = 0;
+    while k < 8
+        invariant k <= 8,
+        decreases 8 - k,
+    {
+        let shift = (k * 8) as u64;
+        #[cfg_attr(verus_keep_ghost, verifier::truncate)]
+        let b = ((v >> shift) & 0xFFu64) as u8;
+        padded[1 + k] = b;
+        k = k + 1;
+    }
+    let words = words_from_padded_64(&padded);
+    let out = blake3_compress(&BLAKE3_IV, &words, 0u64, 9u32, CHUNK_START | CHUNK_END | ROOT);
+    let cv = first8(&out);
+    cv_to_bytes(&cv)
+}
+
+/// Zero-allocation BLAKE3 domain hash for an inline <= 6 byte payload.
+pub fn blake3_domain_hash_inline6(domain_tag: u8, tmp: &[u8; 6], len: usize) -> Digest32
+    requires len <= 6,
+{
+    let mut padded: [u8; 64] = [0u8; 64];
+    padded[0] = domain_tag;
+    let mut i: usize = 0;
+    while i < len
+        invariant i <= len && len <= 6,
+        decreases len - i,
+    {
+        padded[1 + i] = tmp[i];
+        i = i + 1;
+    }
+    let words = words_from_padded_64(&padded);
+    let out = blake3_compress(&BLAKE3_IV, &words, 0u64, (1 + len) as u32, CHUNK_START | CHUNK_END | ROOT);
+    let cv = first8(&out);
+    cv_to_bytes(&cv)
 }
 
 } // verus!

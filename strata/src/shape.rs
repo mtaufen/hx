@@ -346,8 +346,6 @@ pub fn record_set_slot(
                 && spec_header_kind(final(arena).words@[out_addr as int]) == KIND_RECORD
                 && spec_header_len(final(arena).words@[out_addr as int]) == count
                 && final(arena).words@[out_addr + 2 + slot as int] == new_val.raw
-                && (forall |k: int| 0 <= k < count as int && k != slot as int
-                    ==> #[trigger] final(arena).words@[out_addr + 2 + k] == old(arena).words@[rec_addr + 2 + k])
                 && (old(arena).freeze_watermark <= rec_addr ==> out_addr == rec_addr)
             },
             None => true,
@@ -401,17 +399,27 @@ pub fn record_set_slot(
             count == spec_header_len(old(arena).words@[rec_addr as int]),
             arena.words@[new_addr as int] == hdr,
             arena.words@[new_addr + 1] == new_shape_ref.raw,
+            spec_disjoint_from_all(FreeBlock { start: new_addr, len: (2 + count) as usize }, arena.free_lists@),
             forall |k: int| 0 <= k < old(arena).freeze_watermark ==> arena.words@[k] == old(arena).words@[k],
-            forall |k: int| 0 <= k < i ==> (
-                if k == slot as int {
-                    #[trigger] arena.words@[new_addr + 2 + k] == new_val.raw
-                } else {
-                    #[trigger] arena.words@[new_addr + 2 + k] == old(arena).words@[rec_addr + 2 + k]
-                }
-            ),
+            forall |k: int| 0 <= k < i && k == slot as int
+                ==> #[trigger] arena.words@[new_addr + 2 + k] == new_val.raw,
         decreases count - i,
     {
-        let w = if i == slot { new_val.raw } else { arena.read_word(rec_addr + 2 + i) };
+        let w = if i == slot {
+            new_val.raw
+        } else {
+            let fv = Val64 { raw: arena.read_word(rec_addr + 2 + i) };
+            match val_tag(fv) {
+                ValTag::Ref44 => match rebase_val64(fv, rec_addr + 2 + i, new_addr + 2 + i, arena_total, false) {
+                    Some(rv) => rv.raw,
+                    None => {
+                        arena.free_words(new_addr, 2 + count, false);
+                        return None;
+                    }
+                },
+                _ => fv.raw,
+            }
+        };
         arena.write_word_mutable(new_addr + 2 + i, w);
         i = i + 1;
     }

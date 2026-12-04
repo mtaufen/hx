@@ -52,19 +52,26 @@ pub fn size_class(words: usize) -> (c: usize)
     else { 7 }
 }
 
+pub open spec fn spec_block_marked_free(blk: FreeBlock, free_map: Seq<bool>) -> bool {
+    forall |w: int| blk.start <= w < blk.start + blk.len ==> free_map[w]
+}
+
 pub struct Arena {
     pub words: Vec<u64>,
     pub freeze_watermark: usize,
     pub free_lists: Vec<Vec<FreeBlock>>,
+    pub free_map: Vec<bool>,
 }
 
 impl Arena {
     pub open spec fn wf(&self) -> bool {
         self.freeze_watermark <= self.words@.len()
+        && self.free_map@.len() == self.words@.len()
         && self.free_lists@.len() == NUM_FREE_CLASSES
         && (forall |b: int, i: int|
             0 <= b < self.free_lists@.len() && 0 <= i < self.free_lists@[b]@.len()
-            ==> spec_in_mutable(self.free_lists@[b]@[i], self.freeze_watermark, self.words@.len()))
+            ==> spec_in_mutable(self.free_lists@[b]@[i], self.freeze_watermark, self.words@.len())
+                && spec_block_marked_free(self.free_lists@[b]@[i], self.free_map@))
         && (forall |b1: int, i1: int, b2: int, i2: int|
             0 <= b1 < self.free_lists@.len() && 0 <= i1 < self.free_lists@[b1]@.len()
             && 0 <= b2 < self.free_lists@.len() && 0 <= i2 < self.free_lists@[b2]@.len()
@@ -94,6 +101,7 @@ impl Arena {
             words: Vec::new(),
             freeze_watermark: 0,
             free_lists,
+            free_map: Vec::new(),
         }
     }
 
@@ -185,23 +193,29 @@ impl Arena {
                 self.wf(),
                 self.freeze_watermark == old(self).freeze_watermark,
                 self.words@ == old(self).words@,
+                self.free_map@ == old(self).free_map@,
                 start_class <= c <= NUM_FREE_CLASSES,
                 n >= 1,
             decreases NUM_FREE_CLASSES - c,
         {
             let bucket_len = self.free_lists[c].len();
-            let mut idx: usize = 0;
-            while idx < bucket_len
+            let mut idx: usize = bucket_len;
+            let mut steps: usize = 0usize;
+            while idx > 0 && steps < 16usize
                 invariant
                     self.wf(),
                     self.freeze_watermark == old(self).freeze_watermark,
                     self.words@ == old(self).words@,
+                    self.free_map@ == old(self).free_map@,
                     c < NUM_FREE_CLASSES,
                     bucket_len == self.free_lists@[c as int]@.len(),
                     idx <= bucket_len,
+                    steps <= 16usize,
                     n >= 1,
-                decreases bucket_len - idx,
+                decreases idx,
             {
+                idx = idx - 1;
+                steps = steps + 1;
                 let blk = self.free_lists[c][idx];
                 if blk.len >= n {
                     let words_len = self.words.len();
@@ -253,27 +267,37 @@ impl Arena {
                     }
                     std::mem::swap(&mut self.free_lists, &mut lists);
 
-                    // Zero-initialize allocated words
+                    // Zero-initialize allocated words and clear free_map bits
                     let mut z: usize = 0;
                     while z < n
                         invariant
-                            self.wf(),
                             self.freeze_watermark == old(self).freeze_watermark,
                             self.words@.len() == old(self).words@.len(),
+                            self.free_map@.len() == self.words@.len(),
                             self.freeze_watermark <= start,
                             start + n <= self.words@.len(),
                             self.words@.len() <= usize::MAX,
                             z <= n,
+                            self.free_lists@.len() == NUM_FREE_CLASSES,
+                            forall |b: int, i: int|
+                                0 <= b < self.free_lists@.len() && 0 <= i < self.free_lists@[b]@.len()
+                                ==> spec_in_mutable(self.free_lists@[b]@[i], self.freeze_watermark, self.words@.len())
+                                    && spec_block_marked_free(self.free_lists@[b]@[i], self.free_map@),
+                            forall |b1: int, i1: int, b2: int, i2: int|
+                                0 <= b1 < self.free_lists@.len() && 0 <= i1 < self.free_lists@[b1]@.len()
+                                && 0 <= b2 < self.free_lists@.len() && 0 <= i2 < self.free_lists@[b2]@.len()
+                                && (b1 != b2 || i1 != i2)
+                                ==> spec_disjoint(self.free_lists@[b1]@[i1], self.free_lists@[b2]@[i2]),
                             forall |i: int| 0 <= i < old(self).freeze_watermark ==> self.words@[i] == old(self).words@[i],
                             spec_disjoint_from_all(FreeBlock { start, len: n }, self.free_lists@),
                         decreases n - z,
                     {
                         self.words.set(start + z, 0u64);
+                        self.free_map.set(start + z, false);
                         z = z + 1;
                     }
                     return start;
                 }
-                idx = idx + 1;
             }
             c = c + 1;
         }
@@ -287,6 +311,7 @@ impl Arena {
                 self.freeze_watermark == old(self).freeze_watermark,
                 start == old(self).words@.len(),
                 self.words@.len() == start + z,
+                self.free_map@.len() == self.words@.len(),
                 z <= n,
                 start + n <= usize::MAX,
                 forall |i: int| 0 <= i < old(self).freeze_watermark ==> self.words@[i] == old(self).words@[i],
@@ -296,6 +321,7 @@ impl Arena {
             decreases n - z,
         {
             self.words.push(0u64);
+            self.free_map.push(false);
             z = z + 1;
         }
         start
@@ -341,6 +367,28 @@ impl Arena {
                 z = z + 1;
             }
         }
+        let total_words = self.words.len();
+        let mut m: usize = 0;
+        while m < len
+            invariant
+                self.wf(),
+                self.freeze_watermark == old(self).freeze_watermark,
+                self.words@.len() == old(self).words@.len(),
+                total_words == self.words@.len(),
+                self.freeze_watermark <= start,
+                start + len <= total_words,
+                m <= len,
+                self.free_lists@ == old(self).free_lists@,
+                spec_disjoint_from_all(FreeBlock { start, len }, self.free_lists@),
+                forall |i: int| 0 <= i < start ==> self.words@[i] == old(self).words@[i],
+                forall |i: int| start + len <= i < self.words@.len() ==> self.words@[i] == old(self).words@[i],
+                secure ==> forall |i: int| start <= i < start + len ==> self.words@[i] == 0u64,
+                forall |k: int| start <= k < start + m ==> self.free_map@[k],
+            decreases len - m,
+        {
+            self.free_map.set(start + m, true);
+            m = m + 1;
+        }
         let c = size_class(len);
         let mut bucket = Vec::new();
         std::mem::swap(&mut bucket, &mut self.free_lists[c]);
@@ -349,7 +397,7 @@ impl Arena {
     }
 
     /// Checked reclamation of a mutable block back to the segregated free-lists.
-    /// Verifies at runtime that `[start, start + len)` is within the mutable region
+    /// Verifies in O(len) via `free_map` that `[start, start + len)` is within the mutable region
     /// and does not overlap any existing free block (preventing double-free corruption).
     pub fn try_free_words(&mut self, start: usize, len: usize, secure: bool) -> (freed: bool)
         requires
@@ -372,38 +420,37 @@ impl Arena {
         if start < self.freeze_watermark || len == 0 || start > total || len > total - start {
             return false;
         }
-        let cand = FreeBlock { start, len };
-        let mut b: usize = 0;
-        while b < NUM_FREE_CLASSES
+        let mut k: usize = 0;
+        while k < len
             invariant
                 self.wf(),
-                b <= NUM_FREE_CLASSES,
-                cand == (FreeBlock { start, len }),
-                forall |bb: int| 0 <= bb < b ==> spec_disjoint_from_bucket(cand, self.free_lists@[bb]@),
-            decreases NUM_FREE_CLASSES - b,
+                k <= len,
+                total == self.words@.len(),
+                start + len <= total,
+                forall |w: int| start <= w < start + k ==> !self.free_map@[w],
+            decreases len - k,
         {
-            let blen = self.free_lists[b].len();
-            let mut i: usize = 0;
-            while i < blen
-                invariant
-                    self.wf(),
-                    b < NUM_FREE_CLASSES,
-                    blen == self.free_lists@[b as int]@.len(),
-                    i <= blen,
-                    cand == (FreeBlock { start, len }),
-                    forall |ii: int| 0 <= ii < i ==> spec_disjoint(cand, self.free_lists@[b as int]@[ii]),
-                decreases blen - i,
-            {
-                let blk = self.free_lists[b][i];
-                let disj = (cand.start <= blk.start && cand.len <= blk.start - cand.start)
-                    || (blk.start <= cand.start && blk.len <= cand.start - blk.start);
-                if !disj {
-                    return false;
-                }
-                i = i + 1;
+            if self.free_map[start + k] {
+                return false;
             }
-            b = b + 1;
+            k = k + 1;
         }
+        let cand = FreeBlock { start, len };
+        assert(spec_disjoint_from_all(cand, self.free_lists@)) by {
+            assert forall |b: int, i: int|
+                0 <= b < self.free_lists@.len() && 0 <= i < self.free_lists@[b]@.len()
+                implies spec_disjoint(cand, self.free_lists@[b]@[i])
+            by {
+                let blk = self.free_lists@[b]@[i];
+                if !(cand.start + cand.len <= blk.start || blk.start + blk.len <= cand.start) {
+                    let w = if cand.start >= blk.start { cand.start } else { blk.start };
+                    assert(cand.start <= w && w < cand.start + cand.len);
+                    assert(blk.start <= w && w < blk.start + blk.len);
+                    assert(self.free_map@[w as int]);
+                    assert(!self.free_map@[w as int]);
+                }
+            };
+        };
         self.free_words(start, len, secure);
         true
     }
@@ -424,11 +471,13 @@ impl Arena {
             invariant
                 i <= total,
                 total == self.words@.len(),
+                total == self.free_map@.len(),
                 total == old(self).words@.len(),
                 forall |k: int| 0 <= k < i ==> self.words@[k] == 0u64,
             decreases total - i,
         {
             self.words.set(i, 0u64);
+            self.free_map.set(i, false);
             i = i + 1;
         }
         self.freeze_watermark = 0;

@@ -141,6 +141,21 @@ fn test_record_shape_inplace_vs_cow_and_order_independence() {
     let score2 = StrataStore::f64(99.5);
     let r2_other = s2.record_new(&[(b"score", score2), (b"age", age32_b), (b"name", name2)]).unwrap();
     assert_eq!(s.merkle_hash(r2).unwrap(), s2.merkle_hash(r2_other).unwrap());
+
+    // Verify frozen CoW record_set properly rebases Ref44 fields (>6-byte str + vec)
+    let svc_long = s.str_bytes(b"payment-gateway-us-east-1").unwrap();
+    let t0 = s.str_bytes(b"production").unwrap();
+    let tags = s.vec_push(StrataStore::empty_vec(), t0).unwrap();
+    let c1 = s.int(1).unwrap();
+    let r_ref44 = s.record_new(&[(b"service", svc_long), (b"tags", tags), (b"code", c1)]).unwrap();
+    s.freeze();
+    let c2 = s.int(2).unwrap();
+    let r_ref44_upd = s.record_set(r_ref44, b"code", c2).unwrap();
+    assert_eq!(s.read_bytes(s.record_get(r_ref44_upd, b"service").unwrap()).unwrap(), b"payment-gateway-us-east-1");
+    assert_eq!(s.read_bytes(s.vec_get(s.record_get(r_ref44_upd, b"tags").unwrap(), 0).unwrap()).unwrap(), b"production");
+    assert_eq!(s.read_i64(s.record_get(r_ref44_upd, b"code").unwrap()), Some(2));
+    assert_eq!(s.read_i64(s.record_get(r_ref44, b"code").unwrap()), Some(1));
+    assert!(s.merkle_hash(r_ref44_upd).is_some());
 }
 
 #[test]
