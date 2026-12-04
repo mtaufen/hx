@@ -1,2 +1,4 @@
 /target
 /bench/target
+Cargo.lock
+bench/Cargo.lock

@@ -1,0 +1,577 @@
+use slate::block::PAGE_SIZE;
+use slate::query_ast::{
+    Bind, FindExpr, OrderDir, PredOp, Query, QueryVal, RuleDef, RuleSet, Term, Var, WhereClause,
+};
+use slate::schema::{AttrSchema, Cardinality, UniqueMode, ValueType};
+use slate::storage::{FaultySimStorage, FileStorage, Storage};
+use slate::{EntityArg, PullSpec, QueryScratch, SlateDb, SlateError, TxBuilder, TxVal};
+use strata::strata::{StrataRef, StrataStore};
+use strata::wire::{WireBudget, WireIntegrityMode};
+
+fn read_str(store: &StrataStore, r: StrataRef) -> String {
+    let b = store.read_bytes(r).expect("bytes");
+    String::from_utf8(b).expect("utf8")
+}
+
+#[test]
+fn test_tx_schema_unique_cardinality_lookup_and_retract() {
+    let mut db = SlateDb::open_in_memory().unwrap();
+    db.define_attr(
+        ":user/email",
+        AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+    );
+    db.define_attr(
+        ":user/code",
+        AttrSchema::new(ValueType::Str).unique(UniqueMode::Value),
+    );
+    db.define_attr(":user/name", AttrSchema::new(ValueType::Str));
+    db.define_attr(":user/age", AttrSchema::new(ValueType::Int));
+    db.define_attr(
+        ":user/tag",
+        AttrSchema::new(ValueType::Str).cardinality(Cardinality::Many),
+    );
+    db.define_attr(
+        ":user/friend",
+        AttrSchema::new(ValueType::Ref).cardinality(Cardinality::Many),
+    );
+
+    let r1 = db
+        .transact(
+            TxBuilder::new()
+                .assert(EntityArg::Temp(-1), ":user/email", "alice@ex.com")
+                .assert(EntityArg::Temp(-1), ":user/code", "C1")
+                .assert(EntityArg::Temp(-1), ":user/name", "Alice")
+                .assert(EntityArg::Temp(-1), ":user/age", 30)
+                .assert(EntityArg::Temp(-1), ":user/tag", "rust")
+                .assert(EntityArg::Temp(-1), ":user/tag", "db")
+                .assert(EntityArg::Temp(-2), ":user/email", "bob@ex.com")
+                .assert(EntityArg::Temp(-2), ":user/code", "C2")
+                .assert(EntityArg::Temp(-2), ":user/name", "Bob")
+                .assert(EntityArg::Temp(-2), ":user/age", 25)
+                .assert(
+                    EntityArg::Temp(-1),
+                    ":user/friend",
+                    TxVal::Ref(EntityArg::Temp(-2)),
+                ),
+        )
+        .unwrap();
+
+    let alice = r1.tempids[&-1];
+    let bob = r1.tempids[&-2];
+    assert_ne!(alice, bob);
+
+    // Upsert via :db/unique :identity + :db/cardinality :one auto-retract
+    let r2 = db
+        .transact(
+            TxBuilder::new()
+                .assert(EntityArg::Temp(-10), ":user/email", "alice@ex.com")
+                .assert(EntityArg::Temp(-10), ":user/age", 31),
+        )
+        .unwrap();
+    assert_eq!(r2.tempids[&-10], alice);
+    assert_eq!(r2.datoms_retracted, 1);
+
+    // Verify :db/unique :value rejects duplicates on different entities
+    let err = db
+        .transact(
+            TxBuilder::new()
+                .assert(EntityArg::lookup(":user/email", "bob@ex.com"), ":user/code", "C1"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, SlateError::UniqueConflict { .. }));
+
+    // Query Alice's updated age & tags
+    let q_age = Query::find_scalar(FindExpr::Var(Var(0)))
+        .where_pat(Term::val(alice), ":user/age", Term::var(0));
+    let (s, root) = db.query(&q_age, &[]).unwrap();
+    assert_eq!(s.read_i64(root), Some(31));
+
+    let q_tags = Query::find_coll(FindExpr::Var(Var(0)))
+        .where_pat(Term::val(alice), ":user/tag", Term::var(0));
+    let (ts, troot) = db.query(&q_tags, &[]).unwrap();
+    let n = ts.vec_len(troot).unwrap();
+    let mut tags: Vec<String> = (0..n)
+        .map(|i| read_str(&ts, ts.vec_get(troot, i).unwrap()))
+        .collect();
+    tags.sort();
+    assert_eq!(tags, vec!["db", "rust"]);
+
+    // Retract Bob entity -> cleans up Alice's incoming :user/friend ref via VAE
+    db.transact(TxBuilder::new().retract_entity(EntityArg::Id(bob)))
+        .unwrap();
+    let q_friends = Query::find_coll(FindExpr::Var(Var(0)))
+        .where_pat(Term::val(alice), ":user/friend", Term::var(0));
+    let (fs, froot) = db.query(&q_friends, &[]).unwrap();
+    assert_eq!(fs.vec_len(froot), Some(0));
+}
+
+#[test]
+fn test_transact_strata_and_pull_roundtrip_and_wire() {
+    let mut db = SlateDb::open_in_memory().unwrap();
+    db.define_attr(
+        ":org/slug",
+        AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+    );
+    db.define_attr(":org/name", AttrSchema::new(ValueType::Str));
+    db.define_attr(":emp/name", AttrSchema::new(ValueType::Str));
+    db.define_attr(":emp/org", AttrSchema::new(ValueType::Ref));
+    db.define_attr(
+        ":emp/id",
+        AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+    );
+
+    let mut ext = StrataStore::new();
+    let s_slug = ext.str_bytes(b"acme").unwrap();
+    let s_oname = ext.str_bytes(b"Acme Corp").unwrap();
+    let org_rec = ext
+        .record_new(&[(b":org/slug", s_slug), (b":org/name", s_oname)])
+        .unwrap();
+    let s_id1 = ext.str_bytes(b"e1").unwrap();
+    let s_n1 = ext.str_bytes(b"Alice").unwrap();
+    let e1 = ext
+        .record_new(&[
+            (b":emp/id", s_id1),
+            (b":emp/name", s_n1),
+            (b":emp/org", org_rec),
+        ])
+        .unwrap();
+    let s_id2 = ext.str_bytes(b"e2").unwrap();
+    let s_n2 = ext.str_bytes(b"Bob").unwrap();
+    let e2 = ext
+        .record_new(&[
+            (b":emp/id", s_id2),
+            (b":emp/name", s_n2),
+            (b":emp/org", org_rec),
+        ])
+        .unwrap();
+    let batch = ext.vec_from_slice(&[e1, e2]).unwrap();
+    ext.freeze();
+
+    let (eids, rep) = db.transact_strata(&ext, batch).unwrap();
+    assert_eq!(eids.len(), 2);
+    assert!(rep.datoms_asserted >= 6);
+
+    // Find org eid and pull with ReverseRef!
+    let q_org = Query::find_scalar(FindExpr::Var(Var(0)))
+        .where_pat(Term::var(0), ":org/slug", Term::val("acme"));
+    let (os, oroot) = db.query(&q_org, &[]).unwrap();
+    let org_eid = os.read_i64(oroot).unwrap() as u64;
+
+    let spec = PullSpec::new()
+        .with_id()
+        .field(":org/name")
+        .reverse_ref(
+            ":emp/org",
+            ":org/employees",
+            PullSpec::new().field(":emp/name").field_default(":emp/title", "Engineer"),
+        );
+    let (mut pstore, proot) = db.pull(org_eid, &spec).unwrap();
+    assert_eq!(
+        read_str(&pstore, pstore.record_get(proot, b":org/name").unwrap()),
+        "Acme Corp"
+    );
+    let emps = pstore.record_get(proot, b":org/employees").unwrap();
+    assert_eq!(pstore.vec_len(emps), Some(2));
+    let emp0 = pstore.vec_get(emps, 0).unwrap();
+    assert_eq!(
+        read_str(&pstore, pstore.record_get(emp0, b":emp/title").unwrap()),
+        "Engineer"
+    );
+
+    // Export pull result to STRATA01 wire format and verify Merkle integrity!
+    let merkle1 = pstore.merkle_hash(proot).unwrap();
+    let wire = pstore
+        .export_wire_with_mode(proot, WireIntegrityMode::FullMerkleAndMac)
+        .unwrap();
+    let (dec, dec_root, dec_merkle, _) = StrataStore::import_wire(
+        &wire,
+        WireBudget {
+            max_expanded_nodes: 10_000,
+            max_depth: 64,
+            max_arena_words: 100_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(merkle1, dec_merkle);
+    assert_eq!(
+        read_str(&dec, dec.record_get(dec_root, b":org/name").unwrap()),
+        "Acme Corp"
+    );
+}
+
+#[test]
+fn test_datalog_joins_pushdown_negation_aggregates_and_rules() {
+    let mut db = SlateDb::open_in_memory().unwrap();
+    db.define_attr(":person/name", AttrSchema::new(ValueType::Str));
+    db.define_attr(":person/dept", AttrSchema::new(ValueType::Str));
+    db.define_attr(":person/salary", AttrSchema::new(ValueType::Int));
+    db.define_attr(":person/banned", AttrSchema::new(ValueType::Bool));
+    db.define_attr(":edge/to", AttrSchema::new(ValueType::Ref).cardinality(Cardinality::Many));
+
+    let rep = db
+        .transact(
+            TxBuilder::new()
+                .assert(EntityArg::Temp(-1), ":person/name", "Alice")
+                .assert(EntityArg::Temp(-1), ":person/dept", "eng")
+                .assert(EntityArg::Temp(-1), ":person/salary", 120)
+                .assert(EntityArg::Temp(-2), ":person/name", "Alan")
+                .assert(EntityArg::Temp(-2), ":person/dept", "eng")
+                .assert(EntityArg::Temp(-2), ":person/salary", 100)
+                .assert(EntityArg::Temp(-3), ":person/name", "Bob")
+                .assert(EntityArg::Temp(-3), ":person/dept", "sales")
+                .assert(EntityArg::Temp(-3), ":person/salary", 90)
+                .assert(EntityArg::Temp(-3), ":person/banned", true)
+                .assert(EntityArg::Temp(-4), ":person/name", "Carol")
+                .assert(EntityArg::Temp(-4), ":person/dept", "sales")
+                .assert(EntityArg::Temp(-4), ":person/salary", 110)
+                // Graph edges: -1 -> -2 -> -4 -> -3
+                .assert(EntityArg::Temp(-1), ":edge/to", TxVal::Ref(EntityArg::Temp(-2)))
+                .assert(EntityArg::Temp(-2), ":edge/to", TxVal::Ref(EntityArg::Temp(-4)))
+                .assert(EntityArg::Temp(-4), ":edge/to", TxVal::Ref(EntityArg::Temp(-3))),
+        )
+        .unwrap();
+
+    let n1 = rep.tempids[&-1];
+    let n3 = rep.tempids[&-3];
+
+    // 1. Prefix push-down + Not + OrderBy
+    let q1 = Query::find_rel(vec![FindExpr::Var(Var(1)), FindExpr::Var(Var(2))])
+        .where_pat(Term::var(0), ":person/name", Term::var(1))
+        .where_pat(Term::var(0), ":person/salary", Term::var(2))
+        .where_pred(PredOp::StrStartsWith, Term::var(1), Term::val("Al"))
+        .where_pred(PredOp::Ge, Term::var(2), Term::val(100))
+        .where_not(vec![WhereClause::Pattern {
+            e: Term::var(0),
+            a: ":person/banned".into(),
+            v: Term::val(true),
+        }])
+        .order_by(Var(2), OrderDir::Asc);
+    let (s1, r1) = db.query(&q1, &[]).unwrap();
+    assert_eq!(s1.vec_len(r1), Some(2));
+    let row0 = s1.vec_get(r1, 0).unwrap();
+    assert_eq!(read_str(&s1, s1.vec_get(row0, 0).unwrap()), "Alan");
+    assert_eq!(s1.read_i64(s1.vec_get(row0, 1).unwrap()), Some(100));
+
+    // 2. Grouped aggregation (avg salary & headcount by dept)
+    let q_agg = Query::find_rel(vec![
+        FindExpr::Var(Var(1)),
+        FindExpr::Count(Var(0)),
+        FindExpr::Sum(Var(2)),
+    ])
+    .where_pat(Term::var(0), ":person/dept", Term::var(1))
+    .where_pat(Term::var(0), ":person/salary", Term::var(2))
+    .order_by(Var(1), OrderDir::Asc);
+    let (sa, ra) = db.query(&q_agg, &[]).unwrap();
+    assert_eq!(sa.vec_len(ra), Some(2));
+    let eng_row = sa.vec_get(ra, 0).unwrap();
+    assert_eq!(read_str(&sa, sa.vec_get(eng_row, 0).unwrap()), "eng");
+    assert_eq!(sa.read_i64(sa.vec_get(eng_row, 1).unwrap()), Some(2));
+    assert_eq!(sa.read_i64(sa.vec_get(eng_row, 2).unwrap()), Some(220));
+
+    // 3. Stratified recursive reachability + negation (reachable and NOT banned)
+    let rules = RuleSet::new()
+        .add(RuleDef {
+            name: "reach".into(),
+            head_vars: vec![Var(0), Var(1)],
+            body: vec![WhereClause::Pattern {
+                e: Term::var(0),
+                a: ":edge/to".into(),
+                v: Term::var(1),
+            }],
+        })
+        .add(RuleDef {
+            name: "reach".into(),
+            head_vars: vec![Var(0), Var(2)],
+            body: vec![
+                WhereClause::RuleCall {
+                    name: "reach".into(),
+                    args: vec![Term::var(0), Term::var(1)],
+                },
+                WhereClause::Pattern {
+                    e: Term::var(1),
+                    a: ":edge/to".into(),
+                    v: Term::var(2),
+                },
+            ],
+        })
+        .add(RuleDef {
+            name: "safe_reach".into(),
+            head_vars: vec![Var(0), Var(1)],
+            body: vec![
+                WhereClause::RuleCall {
+                    name: "reach".into(),
+                    args: vec![Term::var(0), Term::var(1)],
+                },
+                WhereClause::Not(vec![WhereClause::Pattern {
+                    e: Term::var(1),
+                    a: ":person/banned".into(),
+                    v: Term::val(true),
+                }]),
+            ],
+        });
+
+    let q_reach = Query::find_coll(FindExpr::Var(Var(1)))
+        .with_rules(rules)
+        .where_rule("safe_reach", vec![Term::var(0), Term::var(1)]);
+    let prep = db.prepare(&q_reach);
+    let mut scratch = QueryScratch::new();
+    let (sr, rr) = prep
+        .execute(&db, &[Bind::Scalar(Var(0), QueryVal::UInt(n1))], &mut scratch)
+        .unwrap();
+    let count = sr.vec_len(rr).unwrap();
+    let reached: Vec<u64> = (0..count)
+        .map(|i| sr.read_i64(sr.vec_get(rr, i).unwrap()).unwrap() as u64)
+        .collect();
+    assert_eq!(count, 2); // n2 and n4, excluding banned n3!
+    assert!(!reached.contains(&n3));
+
+    // 4. Reject unstratifiable cycle through negation
+    let bad_rules = RuleSet::new().add(RuleDef {
+        name: "paradox".into(),
+        head_vars: vec![Var(0)],
+        body: vec![
+            WhereClause::Pattern {
+                e: Term::var(0),
+                a: ":person/name".into(),
+                v: Term::Wildcard,
+            },
+            WhereClause::Not(vec![WhereClause::RuleCall {
+                name: "paradox".into(),
+                args: vec![Term::var(0)],
+            }]),
+        ],
+    });
+    let q_bad = Query::find_coll(FindExpr::Var(Var(0)))
+        .with_rules(bad_rules)
+        .where_rule("paradox", vec![Term::var(0)]);
+    let err = match db.query(&q_bad, &[]) {
+        Err(e) => e,
+        Ok(_) => panic!("expected UnstratifiableRules error"),
+    };
+    assert!(matches!(err, SlateError::UnstratifiableRules(_)));
+}
+
+#[test]
+fn test_mvcc_snapshot_and_secure_scrub_and_persistence() {
+    let tmp_path = std::env::temp_dir().join(format!("slate_test_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let secret_str = "TOP_SECRET_API_KEY_9988776655";
+    {
+        let storage = FileStorage::open(&tmp_path).unwrap();
+        let mut db = SlateDb::open(storage).unwrap();
+        db.define_attr(":item/name", AttrSchema::new(ValueType::Str));
+        db.define_attr(":item/secret", AttrSchema::new(ValueType::Str));
+
+        let rep = db
+            .transact(
+                TxBuilder::new()
+                    .assert(EntityArg::Temp(-1), ":item/name", "public")
+                    .assert(EntityArg::Temp(-2), ":item/name", "ephemeral")
+                    .assert(EntityArg::Temp(-2), ":item/secret", secret_str),
+            )
+            .unwrap();
+        let sec_eid = rep.tempids[&-2];
+
+        // Take MVCC snapshot BEFORE normal update, verify snapshot isolation across transactions
+        let snap = db.snapshot();
+        let pub_eid = rep.tempids[&-1];
+        let q_pub = Query::find_scalar(FindExpr::Var(Var(0)))
+            .where_pat(Term::val(pub_eid), ":item/name", Term::var(0));
+        db.transact(TxBuilder::new().assert(EntityArg::Id(pub_eid), ":item/name", "public_v2"))
+            .unwrap();
+        let (ss, sr) = snap.query(&db.storage, &q_pub, &[]).unwrap();
+        assert_eq!(read_str(&ss, sr), "public");
+        let (ls, lr_pub) = db.query(&q_pub, &[]).unwrap();
+        assert_eq!(read_str(&ls, lr_pub), "public_v2");
+
+        // Now verify secure retract + scrub destroys secret from disk completely
+        let q_sec = Query::find_scalar(FindExpr::Var(Var(0)))
+            .where_pat(Term::val(sec_eid), ":item/secret", Term::var(0));
+        let del_rep = db
+            .transact(TxBuilder::new().retract_secure(EntityArg::Id(sec_eid)))
+            .unwrap();
+        assert!(del_rep.scrubbed);
+
+        // Live DB no longer sees secret AND storage checksums pass
+        let (_, lr) = db.query(&q_sec, &[]).unwrap();
+        assert!(lr.val == strata::val64::val_nil());
+        db.verify_all_checksums().unwrap();
+    }
+
+    // Check raw file bytes on disk: secret_str must be completely wiped!
+    let raw_bytes = std::fs::read(&tmp_path).unwrap();
+    assert!(
+        !raw_bytes.windows(secret_str.len()).any(|w| w == secret_str.as_bytes()),
+        "secret bytes persisted in raw disk image after secure_scrub!"
+    );
+
+    // Reopen persisted file DB and verify surviving entity & checksums
+    {
+        let storage = FileStorage::open(&tmp_path).unwrap();
+        let db = SlateDb::open(storage).unwrap();
+        db.verify_all_checksums().unwrap();
+        let q = Query::find_coll(FindExpr::Var(Var(0)))
+            .where_pat(Term::Wildcard, ":item/name", Term::var(0));
+        let (s, r) = db.query(&q, &[]).unwrap();
+        assert_eq!(s.vec_len(r), Some(1));
+        assert_eq!(read_str(&s, s.vec_get(r, 0).unwrap()), "public_v2");
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn test_faulty_sim_storage_crash_and_corruption_recovery() {
+    // 1. Commit initial state, then simulate a crash mid-commit (drop unflushed writes)
+    let mut sim = FaultySimStorage::new(12345);
+    {
+        let mut db = SlateDb::open(sim).unwrap();
+        db.define_attr(":k/v", AttrSchema::new(ValueType::Int));
+        db.transact(
+            TxBuilder::new().assert(EntityArg::Temp(-1), ":k/v", 100),
+        )
+        .unwrap();
+        sim = db.storage;
+    }
+
+    // Corrupt superblock slot 0 (even) -> slot 1 (odd, seq=1) must recover cleanly!
+    let mut bad = [0xAAu8; PAGE_SIZE];
+    sim.write_page(0, &bad).unwrap();
+    sim.sync().unwrap();
+
+    let mut db2 = SlateDb::open(sim).unwrap();
+    assert_eq!(db2.commit_seq(), 1);
+    let q = Query::find_scalar(FindExpr::Var(Var(0)))
+        .where_pat(Term::Wildcard, ":k/v", Term::var(0));
+    let (s, r) = db2.query(&q, &[]).unwrap();
+    assert_eq!(s.read_i64(r), Some(100));
+
+    // Commit a second transaction, then test crash rollback of unflushed writes
+    db2.transact(TxBuilder::new().assert(EntityArg::Temp(-2), ":k/v", 200))
+        .unwrap();
+    let seq_before = db2.commit_seq();
+    assert_eq!(seq_before, 2);
+
+    // Stage an un-synced write and simulate power loss
+    bad[0] ^= 0xFF;
+    db2.storage.write_page(db2.superblock.next_page, &bad).unwrap();
+    db2.storage.crash_and_recover();
+
+    let db3 = SlateDb::open(db2.storage).unwrap();
+    assert_eq!(db3.commit_seq(), 2);
+    db3.verify_all_checksums().unwrap();
+
+    // Corrupt a live data/manifest page and ensure checksum mismatch is caught
+    let mut sim3 = db3.storage;
+    let mpage = db3.superblock.manifest_page;
+    let mut page_buf = [0u8; PAGE_SIZE];
+    sim3.read_page(mpage, &mut page_buf).unwrap();
+    page_buf[17] ^= 0x5A;
+    sim3.write_page(mpage, &page_buf).unwrap();
+    sim3.sync().unwrap();
+    let reopen_err = SlateDb::open(sim3).err().unwrap();
+    assert!(matches!(
+        reopen_err,
+        SlateError::Storage(slate::StorageError::ChecksumMismatch)
+    ));
+}
+
+#[test]
+fn test_long_string_collation_or_join_binds_pull_wildcard_and_bit_rot() {
+    let mut db = SlateDb::open_in_memory().unwrap();
+    db.define_attr(":doc/title", AttrSchema::new(ValueType::Str));
+    db.define_attr(":doc/score", AttrSchema::new(ValueType::Int));
+    db.define_attr(":doc/tag", AttrSchema::many(ValueType::Str));
+
+    let pfx = "very_long_shared_prefix_"; // > 14 bytes -> identical CollationKey16!
+    let rep = db
+        .transact(
+            TxBuilder::new()
+                .assert(EntityArg::Temp(-1), ":doc/title", format!("{}beta", pfx))
+                .assert(EntityArg::Temp(-1), ":doc/score", 10)
+                .assert(EntityArg::Temp(-1), ":doc/tag", "a")
+                .assert(EntityArg::Temp(-2), ":doc/title", format!("{}alpha", pfx))
+                .assert(EntityArg::Temp(-2), ":doc/score", 20)
+                .assert(EntityArg::Temp(-2), ":doc/tag", "b")
+                .assert(EntityArg::Temp(-3), ":doc/title", format!("{}gamma", pfx))
+                .assert(EntityArg::Temp(-3), ":doc/score", 20)
+                .assert(EntityArg::Temp(-3), ":doc/tag", "c"),
+        )
+        .unwrap();
+
+    // OrderBy on >14-byte strings with identical CollationKey16 must fall back to exact Arena order!
+    let q_ord = Query::find_coll(FindExpr::Var(Var(1)))
+        .where_pat(Term::var(0), ":doc/title", Term::var(1))
+        .order_by(Var(1), OrderDir::Asc)
+        .offset(1)
+        .limit(1);
+    let (s_ord, r_ord) = db.query(&q_ord, &[]).unwrap();
+    assert_eq!(s_ord.vec_len(r_ord), Some(1));
+    assert_eq!(
+        read_str(&s_ord, s_ord.vec_get(r_ord, 0).unwrap()),
+        format!("{}beta", pfx)
+    );
+
+    // Or + Bind::Coll + CountDistinct + Min + Max + Avg
+    let q_or = Query::find_rel(vec![
+        FindExpr::CountDistinct(Var(2)),
+        FindExpr::Min(Var(2)),
+        FindExpr::Max(Var(2)),
+        FindExpr::Avg(Var(2)),
+    ])
+    .where_pat(Term::var(0), ":doc/tag", Term::var(1))
+    .where_or(vec![
+        vec![WhereClause::Pred {
+            op: PredOp::Eq,
+            lhs: Term::var(1),
+            rhs: Term::val("a"),
+        }],
+        vec![WhereClause::Pred {
+            op: PredOp::Eq,
+            lhs: Term::var(1),
+            rhs: Term::val("c"),
+        }],
+    ])
+    .where_pat(Term::var(0), ":doc/score", Term::var(2));
+    let (so, ro) = db.query(&q_or, &[]).unwrap();
+    let row = so.vec_get(ro, 0).unwrap();
+    assert_eq!(so.read_i64(so.vec_get(row, 0).unwrap()), Some(2));
+    assert_eq!(so.read_i64(so.vec_get(row, 1).unwrap()), Some(10));
+    assert_eq!(so.read_i64(so.vec_get(row, 2).unwrap()), Some(20));
+
+    // Bind::Rel
+    let q_bind = Query::find_coll(FindExpr::Var(Var(0)))
+        .where_pat(Term::var(0), ":doc/tag", Term::var(1));
+    let (sb, rb) = db
+        .query(
+            &q_bind,
+            &[Bind::Coll(
+                Var(1),
+                vec![QueryVal::Str("a".into()), QueryVal::Str("c".into())],
+            )],
+        )
+        .unwrap();
+    assert_eq!(sb.vec_len(rb), Some(2));
+
+    // PullMany with Wildcard sharing single Shape
+    let eids = vec![rep.tempids[&-1], rep.tempids[&-2], rep.tempids[&-3]];
+    let (pw, rw) = db.pull_many(&eids, &PullSpec::new().wildcard()).unwrap();
+    assert_eq!(pw.vec_len(rw), Some(3));
+    let doc0 = pw.vec_get(rw, 0).unwrap();
+    assert_eq!(pw.record_get(doc0, b":doc/score").and_then(|r| pw.read_i64(r)), Some(10));
+
+    // Bit-rot injection on EAV data block caught by verify_all_checksums()
+    let mut sim_db = SlateDb::open(FaultySimStorage::new(99)).unwrap();
+    sim_db.define_attr(":x/v", AttrSchema::new(ValueType::Int));
+    sim_db
+        .transact(TxBuilder::new().assert(EntityArg::Temp(-1), ":x/v", 42))
+        .unwrap();
+    let eav_page = sim_db.manifest.eav.l0[0][0].page_id;
+    assert!(sim_db.storage.inject_bit_rot(eav_page, 128));
+    sim_db.cache.borrow_mut().eav.clear();
+    assert!(matches!(
+        sim_db.verify_all_checksums(),
+        Err(SlateError::Storage(slate::StorageError::ChecksumMismatch))
+    ));
+}
