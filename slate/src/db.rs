@@ -15,8 +15,8 @@ use crate::collation::{CollationKey16, cmp_val64_exact, val64_to_key16};
 use crate::lsm::{ArenaChunkMeta, BlockCache, Manifest, PageAlloc, coalesce_extents};
 use crate::schema::{AttrSchema, SchemaRegistry};
 use crate::storage::{
-    FIRST_DATA_PAGE, MemStorage, Storage, StorageError, Superblock, WAL_PAGES, WAL_START_PAGE,
-    encode_superblock, select_best_superblock,
+    MemStorage, Storage, StorageError, Superblock, WAL_START_PAGE, encode_superblock,
+    select_best_superblock, wal_half_bounds,
 };
 use crate::wal::{replay_wal, verify_wal_frames};
 
@@ -61,6 +61,7 @@ pub struct SlateDb<S: Storage> {
     pub wal_sym_watermark: usize,
     pub pending_wal_schemas: Vec<(u32, AttrSchema)>,
     pub ckpt_arena_watermark: usize,
+    pub wal_scratch: Vec<u8>,
 }
 
 impl SlateDb<MemStorage> {
@@ -69,7 +70,7 @@ impl SlateDb<MemStorage> {
     }
 }
 
-fn page_span(byte_len: usize) -> u64 {
+pub(crate) fn page_span(byte_len: usize) -> u64 {
     ((byte_len + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64
 }
 
@@ -77,12 +78,15 @@ impl<S: Storage> SlateDb<S> {
     pub fn open(mut storage: S) -> Result<Self, SlateError> {
         let pcount = storage.page_count();
         if pcount < 2 {
-            let mut sb = Superblock::genesis();
+            let wal_pages = storage.preferred_wal_pages();
+            storage.preallocate_wal(wal_pages)?;
+            let mut sb = Superblock::genesis_with_wal_pages(wal_pages);
+            let min_data = sb.first_data_page();
             let manifest = Manifest::default();
             let mut store = StrataStore::new();
             store.freeze();
             let schema = SchemaRegistry::new();
-            let mut alloc = PageAlloc::new(FIRST_DATA_PAGE, Vec::new());
+            let mut alloc = PageAlloc::new(min_data, min_data, Vec::new());
 
             let ss_bytes = encode_sym_schema(&store, &schema);
             let ss_page = alloc.alloc_pages(page_span(ss_bytes.len()));
@@ -118,6 +122,7 @@ impl<S: Storage> SlateDb<S> {
                 wal_sym_watermark: 0,
                 pending_wal_schemas: Vec::new(),
                 ckpt_arena_watermark: 0,
+                wal_scratch: Vec::with_capacity(8192),
             });
         }
 
@@ -158,8 +163,11 @@ impl<S: Storage> SlateDb<S> {
         }
         let ckpt_arena_watermark = store.arena.words.len();
 
+        let (wal_start, wal_cap) = wal_half_bounds(sb.wal_pages, sb.wal_epoch);
         let replay = replay_wal(
             &storage,
+            wal_start,
+            wal_cap,
             sb.wal_epoch,
             sb.next_eid,
             &mut store,
@@ -187,6 +195,7 @@ impl<S: Storage> SlateDb<S> {
             wal_sym_watermark,
             pending_wal_schemas: Vec::new(),
             ckpt_arena_watermark,
+            wal_scratch: Vec::with_capacity(8192),
         })
     }
 
@@ -315,10 +324,12 @@ impl<S: Storage> SlateDb<S> {
     /// Superblock, and issue durable `sync()`.
     pub fn flush_and_commit(&mut self) -> Result<(), SlateError> {
         self.store.freeze();
+        let min_data = self.superblock.first_data_page();
         let mut cache = self.cache.borrow_mut();
         // Allocate ONLY from `free_extents` (freed in <= N-2), preserving N-1 pages on crash.
         let mut alloc = PageAlloc::new(
             self.superblock.next_page,
+            min_data,
             std::mem::take(&mut self.manifest.free_extents),
         );
         let old_quarantine = std::mem::take(&mut self.manifest.quarantine_extents);
@@ -356,18 +367,18 @@ impl<S: Storage> SlateDb<S> {
         for p in dead_eav.into_iter().chain(dead_ave).chain(dead_vae) {
             new_quarantine.push((p, 1));
         }
-        if self.superblock.manifest_page >= FIRST_DATA_PAGE && self.superblock.manifest_len > 0 {
+        if self.superblock.manifest_page >= min_data && self.superblock.manifest_len > 0 {
             new_quarantine.push((self.superblock.manifest_page, page_span(self.superblock.manifest_len as usize)));
         }
-        if self.superblock.arena_page >= FIRST_DATA_PAGE && self.superblock.arena_len > 0 {
+        if self.superblock.arena_page >= min_data && self.superblock.arena_len > 0 {
             new_quarantine.push((self.superblock.arena_page, page_span(self.superblock.arena_len as usize)));
         }
-        coalesce_extents(&mut new_quarantine);
+        coalesce_extents(&mut new_quarantine, min_data);
 
         // Estimate Manifest page span before allocating `m_page`, then finalize `free_extents`.
         self.manifest.free_extents = alloc.free_extents.clone();
         self.manifest.free_extents.extend_from_slice(&old_quarantine);
-        coalesce_extents(&mut self.manifest.free_extents);
+        coalesce_extents(&mut self.manifest.free_extents, min_data);
         self.manifest.quarantine_extents = new_quarantine;
         let est_bytes = self.manifest.encode_bytes();
         let est_pages = page_span(est_bytes.len() + 64);
@@ -375,10 +386,10 @@ impl<S: Storage> SlateDb<S> {
 
         self.manifest.free_extents = alloc.free_extents;
         self.manifest.free_extents.extend_from_slice(&old_quarantine);
-        coalesce_extents(&mut self.manifest.free_extents);
+        coalesce_extents(&mut self.manifest.free_extents, min_data);
         let m_bytes = self.manifest.encode_bytes();
         if page_span(m_bytes.len()) > est_pages {
-            m_page = alloc.next_page.max(FIRST_DATA_PAGE);
+            m_page = alloc.next_page.max(min_data);
             alloc.next_page = m_page + page_span(m_bytes.len());
         }
         self.storage.write_pages_contiguous(m_page, &m_bytes)?;
@@ -415,8 +426,10 @@ impl<S: Storage> SlateDb<S> {
     /// Full compaction + cryptographic secure scrub of retracted datoms, dead LSM blocks,
     /// unreachable arena words, superseded manifest/arena pages, and WAL pages.
     pub fn compact_scrub(&mut self) -> Result<(), SlateError> {
+        let min_data = self.superblock.first_data_page();
         let mut alloc = PageAlloc::new(
             self.superblock.next_page,
+            min_data,
             std::mem::take(&mut self.manifest.free_extents),
         );
         let old_quarantine = std::mem::take(&mut self.manifest.quarantine_extents);
@@ -488,10 +501,11 @@ impl<S: Storage> SlateDb<S> {
         for c in std::mem::take(&mut self.manifest.arena_chunks) {
             pages_to_wipe.push((c.page_id, page_span(c.byte_len as usize)));
         }
-        if self.superblock.manifest_page >= FIRST_DATA_PAGE && self.superblock.manifest_len > 0 {
+        let min_data = self.superblock.first_data_page();
+        if self.superblock.manifest_page >= min_data && self.superblock.manifest_len > 0 {
             pages_to_wipe.push((self.superblock.manifest_page, page_span(self.superblock.manifest_len as usize)));
         }
-        if self.superblock.arena_page >= FIRST_DATA_PAGE && self.superblock.arena_len > 0 {
+        if self.superblock.arena_page >= min_data && self.superblock.arena_len > 0 {
             pages_to_wipe.push((self.superblock.arena_page, page_span(self.superblock.arena_len as usize)));
         }
 
@@ -514,7 +528,7 @@ impl<S: Storage> SlateDb<S> {
 
         // Also wipe any unused free_extents and include all wiped pages back into free_extents.
         pages_to_wipe.extend_from_slice(&alloc.free_extents);
-        coalesce_extents(&mut pages_to_wipe);
+        coalesce_extents(&mut pages_to_wipe, min_data);
 
         self.manifest.free_extents.clear();
         self.manifest.quarantine_extents = pages_to_wipe.clone();
@@ -545,7 +559,7 @@ impl<S: Storage> SlateDb<S> {
         for (sp, cnt) in pages_to_wipe {
             self.storage.secure_wipe_pages(sp, cnt)?;
         }
-        let wal_wipe = self.storage.page_count().saturating_sub(WAL_START_PAGE).min(WAL_PAGES);
+        let wal_wipe = self.storage.page_count().saturating_sub(WAL_START_PAGE).min(self.superblock.wal_pages);
         if wal_wipe > 0 {
             self.storage.secure_wipe_pages(WAL_START_PAGE, wal_wipe)?;
         }
@@ -576,7 +590,8 @@ impl<S: Storage> SlateDb<S> {
                 return Err(SlateError::Storage(StorageError::ChecksumMismatch));
             }
         }
-        verify_wal_frames(&self.storage, self.superblock.wal_epoch, self.wal_seq)?;
+        let (wal_start, wal_cap) = wal_half_bounds(self.superblock.wal_pages, self.superblock.wal_epoch);
+        verify_wal_frames(&self.storage, wal_start, wal_cap, self.superblock.wal_epoch, self.wal_seq)?;
         let mut cache = self.cache.borrow_mut();
         for run in &self.manifest.eav.l0 {
             for m in run { cache.get_eav(&self.storage, m.page_id)?; }
@@ -609,20 +624,29 @@ impl<S: Storage> SlateDb<S> {
     }
 }
 
+pub fn compute_root_merkle_parts(
+    manifest_bytes: &[u8],
+    sc_bytes: &[u8],
+    next_eid: u64,
+    arena_words_len: usize,
+) -> [u8; 32] {
+    let m_hash = blake3_hash(manifest_bytes);
+    let mut buf = Vec::with_capacity(32 + sc_bytes.len() + 16);
+    buf.extend_from_slice(&m_hash);
+    buf.extend_from_slice(&next_eid.to_le_bytes());
+    buf.extend_from_slice(&(arena_words_len as u64).to_le_bytes());
+    buf.extend_from_slice(sc_bytes);
+    blake3_hash(&buf)
+}
+
 pub fn compute_root_merkle(
     manifest_bytes: &[u8],
     store: &StrataStore,
     schema: &SchemaRegistry,
     next_eid: u64,
 ) -> [u8; 32] {
-    let m_hash = blake3_hash(manifest_bytes);
     let sc_bytes = schema.encode_bytes(&store.syms);
-    let mut buf = Vec::with_capacity(32 + sc_bytes.len() + 16);
-    buf.extend_from_slice(&m_hash);
-    buf.extend_from_slice(&next_eid.to_le_bytes());
-    buf.extend_from_slice(&(store.arena.words.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&sc_bytes);
-    blake3_hash(&buf)
+    compute_root_merkle_parts(manifest_bytes, &sc_bytes, next_eid, store.arena.words.len())
 }
 
 /// Helper to read a `KIND_RECORD`'s field `(attr_name, slot_base, val64)` pairs directly

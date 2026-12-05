@@ -6,8 +6,8 @@ use crate::collation::val64_to_key16;
 use crate::lsm::Manifest;
 use crate::schema::{AttrSchema, Cardinality, SchemaRegistry, UniqueMode, ValueType};
 use crate::storage::{
-    Storage, StorageError, WAL_HEADER_SIZE, WAL_PAGES, WAL_START_PAGE, WalHeader,
-    parse_wal_header_fields, write_wal_header_fields,
+    Storage, StorageError, WAL_HEADER_SIZE, WalHeader, parse_wal_header_fields,
+    write_wal_header_fields,
 };
 
 pub struct WalDeltaRef<'a> {
@@ -38,13 +38,7 @@ fn decode_value_type(b: u8) -> Option<ValueType> {
     }
 }
 
-pub fn encode_wal_payload(delta: &WalDeltaRef<'_>) -> Vec<u8> {
-    let cap = 20
-        + delta.new_syms.iter().map(|s| 4 + s.len()).sum::<usize>()
-        + delta.new_schemas.len() * 8
-        + delta.new_words.len() * 8
-        + delta.eav_entries.len() * 21;
-    let mut out = Vec::with_capacity(cap);
+pub fn encode_wal_payload_into(delta: &WalDeltaRef<'_>, out: &mut Vec<u8>) {
     out.extend_from_slice(&(delta.new_syms.len() as u32).to_le_bytes());
     for s in delta.new_syms {
         out.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -70,6 +64,16 @@ pub fn encode_wal_payload(delta: &WalDeltaRef<'_>) -> Vec<u8> {
         out.extend_from_slice(&ent.v.to_le_bytes());
         out.push(ent.op);
     }
+}
+
+pub fn encode_wal_payload(delta: &WalDeltaRef<'_>) -> Vec<u8> {
+    let cap = 20
+        + delta.new_syms.iter().map(|s| 4 + s.len()).sum::<usize>()
+        + delta.new_schemas.len() * 8
+        + delta.new_words.len() * 8
+        + delta.eav_entries.len() * 21;
+    let mut out = Vec::with_capacity(cap);
+    encode_wal_payload_into(delta, &mut out);
     out
 }
 
@@ -78,8 +82,52 @@ pub fn pages_needed_for_payload(payload_len: usize) -> u32 {
     ((total + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u32
 }
 
+/// Zero-allocation WAL frame writer using a caller-owned reusable `scratch` buffer.
+/// Returns `Ok(Some((n_pages, frame_hash)))` on success, or `Ok(None)` if the
+/// encoded frame exceeds `wal_rem_pages` (caller should checkpoint instead).
+pub fn write_wal_delta_with_scratch(
+    storage: &mut dyn Storage,
+    scratch: &mut Vec<u8>,
+    wal_start_page: u64,
+    wal_cursor: u64,
+    wal_rem_pages: u64,
+    wal_epoch: u64,
+    wal_seq: u64,
+    prev_hash: [u8; 32],
+    next_eid: u64,
+    delta: &WalDeltaRef<'_>,
+) -> Result<Option<(u32, [u8; 32])>, StorageError> {
+    scratch.clear();
+    scratch.resize(WAL_HEADER_SIZE, 0);
+    encode_wal_payload_into(delta, scratch);
+    let total_len = scratch.len();
+    let payload_len = total_len - WAL_HEADER_SIZE;
+    let n_pages = pages_needed_for_payload(payload_len);
+    if (n_pages as u64) > wal_rem_pages {
+        return Ok(None);
+    }
+    let padded_len = (n_pages as usize) * PAGE_SIZE;
+    scratch.resize(padded_len, 0);
+    let hdr = WalHeader {
+        wal_epoch,
+        wal_seq,
+        n_pages,
+        payload_len: payload_len as u32,
+        prev_hash,
+        next_eid,
+    };
+    write_wal_header_fields(&mut scratch[..PAGE_SIZE], &hdr);
+    let frame_hash = blake3_hash(&scratch[..total_len]);
+    scratch[32..64].copy_from_slice(&frame_hash);
+
+    storage.write_pages_contiguous(wal_start_page + wal_cursor, scratch)?;
+    storage.sync()?;
+    Ok(Some((n_pages, frame_hash)))
+}
+
 pub fn write_wal_frame(
     storage: &mut dyn Storage,
+    wal_start_page: u64,
     wal_cursor: u64,
     wal_epoch: u64,
     wal_seq: u64,
@@ -104,7 +152,7 @@ pub fn write_wal_frame(
     let frame_hash = blake3_hash(&buf[..total_len]);
     buf[32..64].copy_from_slice(&frame_hash);
 
-    storage.write_pages_contiguous(WAL_START_PAGE + wal_cursor, &buf)?;
+    storage.write_pages_contiguous(wal_start_page + wal_cursor, &buf)?;
     storage.sync()?;
     Ok((n_pages, frame_hash))
 }
@@ -233,10 +281,12 @@ pub struct WalReplayState {
     pub replayed_txs: u64,
 }
 
-/// Replay all contiguous valid WAL frames belonging to `wal_epoch` starting at page `WAL_START_PAGE`.
+/// Replay all contiguous valid WAL frames belonging to `wal_epoch` starting at page `wal_start_page`.
 /// Stops cleanly at the first empty, mismatched-epoch, torn, or corrupted tail frame.
 pub fn replay_wal(
     storage: &dyn Storage,
+    wal_start_page: u64,
+    wal_cap_pages: u64,
     wal_epoch: u64,
     initial_next_eid: u64,
     store: &mut StrataStore,
@@ -250,12 +300,12 @@ pub fn replay_wal(
     let mut replayed_txs = 0u64;
 
     let mut page0 = [0u8; PAGE_SIZE];
-    while cursor < WAL_PAGES {
-        if storage.read_page(WAL_START_PAGE + cursor, &mut page0).is_err() {
+    while cursor < wal_cap_pages {
+        if storage.read_page(wal_start_page + cursor, &mut page0).is_err() {
             break;
         }
-        let rem = WAL_PAGES - cursor;
-        let hdr = match parse_wal_header_fields(&page0, wal_epoch, expected_seq, rem) {
+        let rem = wal_cap_pages - cursor;
+        let hdr = match parse_wal_header_fields(&page0, wal_epoch, expected_seq, rem, wal_cap_pages) {
             Some(h) => h,
             None => break,
         };
@@ -270,7 +320,7 @@ pub fn replay_wal(
         let mut read_ok = true;
         for p in 1..n_pages {
             let mut cont = [0u8; PAGE_SIZE];
-            if storage.read_page(WAL_START_PAGE + cursor + (p as u64), &mut cont).is_err() {
+            if storage.read_page(wal_start_page + cursor + (p as u64), &mut cont).is_err() {
                 read_ok = false;
                 break;
             }
@@ -310,6 +360,8 @@ pub fn replay_wal(
 /// active WAL frames in the current `wal_epoch`.
 pub fn verify_wal_frames(
     storage: &dyn Storage,
+    wal_start_page: u64,
+    wal_cap_pages: u64,
     wal_epoch: u64,
     expected_txs: u64,
 ) -> Result<(), StorageError> {
@@ -320,9 +372,9 @@ pub fn verify_wal_frames(
     let mut prev_hash = [0u8; 32];
     let mut page0 = [0u8; PAGE_SIZE];
     for seq in 1..=expected_txs {
-        storage.read_page(WAL_START_PAGE + cursor, &mut page0)?;
-        let rem = WAL_PAGES.saturating_sub(cursor);
-        let hdr = parse_wal_header_fields(&page0, wal_epoch, seq, rem)
+        storage.read_page(wal_start_page + cursor, &mut page0)?;
+        let rem = wal_cap_pages.saturating_sub(cursor);
+        let hdr = parse_wal_header_fields(&page0, wal_epoch, seq, rem, wal_cap_pages)
             .ok_or(StorageError::ChecksumMismatch)?;
         if hdr.prev_hash != prev_hash {
             return Err(StorageError::ChecksumMismatch);
@@ -333,7 +385,7 @@ pub fn verify_wal_frames(
         buf[..PAGE_SIZE].copy_from_slice(&page0);
         for p in 1..n_pages {
             let mut cont = [0u8; PAGE_SIZE];
-            storage.read_page(WAL_START_PAGE + cursor + (p as u64), &mut cont)?;
+            storage.read_page(wal_start_page + cursor + (p as u64), &mut cont)?;
             buf[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].copy_from_slice(&cont);
         }
         let mut stored_hash = [0u8; 32];

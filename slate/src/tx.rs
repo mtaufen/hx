@@ -14,8 +14,8 @@ use crate::db::{
     extract_strata_record_fields,
 };
 use crate::schema::{Cardinality, UniqueMode};
-use crate::storage::{Storage, WAL_PAGES};
-use crate::wal::{WalDeltaRef, encode_wal_payload, pages_needed_for_payload, write_wal_frame};
+use crate::storage::{Storage, WAL_HEADER_SIZE, wal_half_bounds};
+use crate::wal::{WalDeltaRef, write_wal_delta_with_scratch};
 
 #[derive(Clone, Debug)]
 pub enum EntityArg {
@@ -234,13 +234,12 @@ impl<S: Storage> SlateDb<S> {
         })
     }
 
-    fn commit_wal_or_checkpoint(&mut self, eav_batch: &[EavEntry]) -> Result<(), SlateError> {
+    pub(crate) fn commit_wal_or_checkpoint(&mut self, eav_batch: &[EavEntry]) -> Result<(), SlateError> {
+        let (wal_start, wal_cap) = wal_half_bounds(self.superblock.wal_pages, self.superblock.wal_epoch);
+        let wal_rem_pages = wal_cap.saturating_sub(self.wal_cursor);
         let new_words = &self.store.arena.words[self.wal_arena_watermark..];
-        let min_payload_bytes = 24
-            + new_words.len() * 8
-            + eav_batch.len() * 25;
-        let rem_wal_bytes = WAL_PAGES.saturating_sub(self.wal_cursor) as usize * 4096;
-        if min_payload_bytes + crate::storage::WAL_HEADER_SIZE > rem_wal_bytes {
+        let min_payload_bytes = 24 + new_words.len() * 8 + eav_batch.len() * 25;
+        if min_payload_bytes + WAL_HEADER_SIZE > (wal_rem_pages as usize) * 4096 {
             self.live_seq += 1;
             self.flush_and_commit()?;
             return Ok(());
@@ -252,29 +251,32 @@ impl<S: Storage> SlateDb<S> {
             new_words,
             eav_entries: eav_batch,
         };
-        let payload = encode_wal_payload(&delta);
-        let n_pages = pages_needed_for_payload(payload.len()) as u64;
-        if self.wal_cursor + n_pages <= WAL_PAGES {
-            let (written_pages, frame_hash) = write_wal_frame(
-                &mut self.storage,
-                self.wal_cursor,
-                self.superblock.wal_epoch,
-                self.wal_seq + 1,
-                self.last_wal_hash,
-                self.superblock.next_eid,
-                &payload,
-            )?;
-            self.wal_cursor += written_pages as u64;
-            self.wal_seq += 1;
-            self.live_seq += 1;
-            self.last_wal_hash = frame_hash;
-            self.wal_arena_watermark = self.store.arena.words.len();
-            self.wal_sym_watermark = self.store.syms.symbols.len();
-            self.pending_wal_schemas.clear();
-            self.store.freeze();
-        } else {
-            self.live_seq += 1;
-            self.flush_and_commit()?;
+        match write_wal_delta_with_scratch(
+            &mut self.storage,
+            &mut self.wal_scratch,
+            wal_start,
+            self.wal_cursor,
+            wal_rem_pages,
+            self.superblock.wal_epoch,
+            self.wal_seq + 1,
+            self.last_wal_hash,
+            self.superblock.next_eid,
+            &delta,
+        )? {
+            Some((written_pages, frame_hash)) => {
+                self.wal_cursor += written_pages as u64;
+                self.wal_seq += 1;
+                self.live_seq += 1;
+                self.last_wal_hash = frame_hash;
+                self.wal_arena_watermark = self.store.arena.words.len();
+                self.wal_sym_watermark = self.store.syms.symbols.len();
+                self.pending_wal_schemas.clear();
+                self.store.freeze();
+            }
+            None => {
+                self.live_seq += 1;
+                self.flush_and_commit()?;
+            }
         }
         Ok(())
     }
@@ -286,7 +288,7 @@ impl<S: Storage> SlateDb<S> {
         Ok(report)
     }
 
-    fn transact_staged(&mut self, tx: TxBuilder) -> Result<(TxReport, Vec<EavEntry>), SlateError> {
+    pub(crate) fn transact_staged(&mut self, tx: TxBuilder) -> Result<(TxReport, Vec<EavEntry>), SlateError> {
         let saved_next_eid = self.superblock.next_eid;
         let saved_arena_len = self.store.arena.words.len();
         let saved_sym_len = self.store.syms.symbols.len();

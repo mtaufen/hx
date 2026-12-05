@@ -4,10 +4,13 @@ use crate::block::{PAGE_SIZE, stamp_page_checksum, verify_page_checksum};
 verus! {
 
 pub const SUPERBLOCK_MAGIC: u32 = 0x534C_5342u32; // "SLSB"
-pub const SUPERBLOCK_VERSION: u32 = 2u32;
+pub const SUPERBLOCK_VERSION: u32 = 3u32;
 pub const WAL_MAGIC: u32 = 0x534C_574Cu32; // "SLWL"
 pub const WAL_START_PAGE: u64 = 2u64;
+pub const MIN_WAL_PAGES: u64 = 64u64;
 pub const WAL_PAGES: u64 = 256u64;
+pub const FILE_WAL_PAGES: u64 = 1024u64; // 4 MiB ring (2 MiB per ping-pong half)
+pub const MAX_WAL_PAGES: u64 = 65536u64;
 pub const FIRST_DATA_PAGE: u64 = WAL_START_PAGE + WAL_PAGES;
 pub const WAL_HEADER_SIZE: usize = 104usize;
 
@@ -15,6 +18,7 @@ pub const WAL_HEADER_SIZE: usize = 104usize;
 pub struct Superblock {
     pub seq: u64,
     pub wal_epoch: u64,
+    pub wal_pages: u64,
     pub next_eid: u64,
     pub next_page: u64,
     pub manifest_page: u64,
@@ -26,12 +30,27 @@ pub struct Superblock {
 }
 
 impl Superblock {
-    pub fn genesis() -> (s: Self) {
+    pub fn genesis() -> (s: Self)
+        ensures
+            s.wal_pages >= MIN_WAL_PAGES && s.wal_pages <= MAX_WAL_PAGES,
+            s.next_page >= WAL_START_PAGE + s.wal_pages,
+    {
+        Self::genesis_with_wal_pages(WAL_PAGES)
+    }
+
+    pub fn genesis_with_wal_pages(wal_pages: u64) -> (s: Self)
+        requires MIN_WAL_PAGES <= wal_pages && wal_pages <= MAX_WAL_PAGES,
+        ensures
+            s.wal_pages == wal_pages,
+            s.wal_pages >= MIN_WAL_PAGES && s.wal_pages <= MAX_WAL_PAGES,
+            s.next_page == WAL_START_PAGE + wal_pages,
+    {
         Superblock {
             seq: 0u64,
             wal_epoch: 0u64,
+            wal_pages,
             next_eid: 1u64,
-            next_page: FIRST_DATA_PAGE,
+            next_page: WAL_START_PAGE + wal_pages,
             manifest_page: 0u64,
             manifest_len: 0u32,
             arena_page: 0u64,
@@ -41,10 +60,41 @@ impl Superblock {
         }
     }
 
+    pub fn first_data_page(&self) -> (p: u64)
+        requires self.wal_pages <= MAX_WAL_PAGES,
+        ensures p == WAL_START_PAGE + self.wal_pages,
+    {
+        WAL_START_PAGE + self.wal_pages
+    }
+
     pub fn slot_page(&self) -> (p: u64)
         ensures p == 0u64 || p == 1u64,
     {
         self.wal_epoch % 2u64
+    }
+}
+
+/// Ping-pong WAL half bounds for `wal_epoch`: even epochs write to the first half
+/// `[WAL_START_PAGE, WAL_START_PAGE + half)` and odd epochs to the second half,
+/// allowing background checkpoints of the completed half to run concurrently with
+/// foreground WAL appends in the active half.
+pub fn wal_half_bounds(wal_pages: u64, wal_epoch: u64) -> (res: (u64, u64))
+    requires MIN_WAL_PAGES <= wal_pages && wal_pages <= MAX_WAL_PAGES,
+    ensures
+        res.0 >= WAL_START_PAGE,
+        res.1 >= 1u64,
+        res.1 <= MAX_WAL_PAGES,
+        res.0 + res.1 <= WAL_START_PAGE + wal_pages,
+{
+    if wal_pages < 128u64 {
+        (WAL_START_PAGE, wal_pages)
+    } else {
+        let half = wal_pages / 2u64;
+        if wal_epoch % 2u64 == 0u64 {
+            (WAL_START_PAGE, half)
+        } else {
+            (WAL_START_PAGE + half, wal_pages - half)
+        }
     }
 }
 
@@ -126,6 +176,7 @@ pub fn encode_superblock(sb: &Superblock) -> (page: [u8; 4096]) {
         i = i + 1;
     }
     sb_write_u64_le(&mut page, 160, sb.wal_epoch);
+    sb_write_u64_le(&mut page, 168, sb.wal_pages);
     stamp_page_checksum(&mut page);
     page
 }
@@ -133,7 +184,10 @@ pub fn encode_superblock(sb: &Superblock) -> (page: [u8; 4096]) {
 pub fn decode_superblock(page: &[u8; 4096]) -> (res: Option<Superblock>)
     ensures
         match res {
-            Some(sb) => sb.next_page >= FIRST_DATA_PAGE,
+            Some(sb) =>
+                sb.wal_pages >= MIN_WAL_PAGES
+                    && sb.wal_pages <= MAX_WAL_PAGES
+                    && sb.next_page >= WAL_START_PAGE + sb.wal_pages,
             None => true,
         },
 {
@@ -148,9 +202,6 @@ pub fn decode_superblock(page: &[u8; 4096]) -> (res: Option<Superblock>)
     let arena_len = sb_read_u32_le(page, 20);
     let next_eid = sb_read_u64_le(page, 64);
     let next_page = sb_read_u64_le(page, 72);
-    if next_page < FIRST_DATA_PAGE {
-        return None;
-    }
     let manifest_page = sb_read_u64_le(page, 80);
     let arena_page = sb_read_u64_le(page, 88);
     let mut prev_commit_hash = [0u8; 32];
@@ -165,9 +216,18 @@ pub fn decode_superblock(page: &[u8; 4096]) -> (res: Option<Superblock>)
         i = i + 1;
     }
     let wal_epoch = sb_read_u64_le(page, 160);
+    let raw_wp = sb_read_u64_le(page, 168);
+    let wal_pages = if raw_wp == 0u64 { WAL_PAGES } else { raw_wp };
+    if wal_pages < MIN_WAL_PAGES || wal_pages > MAX_WAL_PAGES {
+        return None;
+    }
+    if next_page < WAL_START_PAGE + wal_pages {
+        return None;
+    }
     Some(Superblock {
         seq,
         wal_epoch,
+        wal_pages,
         next_eid,
         next_page,
         manifest_page,
@@ -213,7 +273,9 @@ pub fn parse_wal_header_fields(
     expected_epoch: u64,
     expected_seq: u64,
     remaining_wal_pages: u64,
+    max_wal_pages: u64,
 ) -> (res: Option<WalHeader>)
+    requires max_wal_pages <= MAX_WAL_PAGES,
     ensures
         match res {
             Some(h) =>
@@ -221,6 +283,7 @@ pub fn parse_wal_header_fields(
                     && h.wal_seq == expected_seq
                     && h.n_pages >= 1u32
                     && (h.n_pages as u64) <= remaining_wal_pages
+                    && (h.n_pages as u64) <= max_wal_pages
                     && (h.payload_len as usize) + WAL_HEADER_SIZE <= (h.n_pages as usize) * 4096,
             None => true,
         },
@@ -237,7 +300,7 @@ pub fn parse_wal_header_fields(
         return None;
     }
     let n_pages = sb_read_u32_le(first_page, 24);
-    if n_pages == 0u32 || (n_pages as u64) > remaining_wal_pages || (n_pages as u64) > WAL_PAGES {
+    if n_pages == 0u32 || (n_pages as u64) > remaining_wal_pages || (n_pages as u64) > max_wal_pages {
         return None;
     }
     let payload_len = sb_read_u32_le(first_page, 28);
@@ -270,7 +333,10 @@ pub fn parse_wal_header_fields(
 pub fn select_best_superblock(slot0: &[u8; 4096], slot1: &[u8; 4096]) -> (res: Option<Superblock>)
     ensures
         match res {
-            Some(sb) => sb.next_page >= FIRST_DATA_PAGE,
+            Some(sb) =>
+                sb.wal_pages >= MIN_WAL_PAGES
+                    && sb.wal_pages <= MAX_WAL_PAGES
+                    && sb.next_page >= WAL_START_PAGE + sb.wal_pages,
             None => true,
         },
 {
@@ -310,6 +376,21 @@ pub trait Storage {
     fn read_page(&self, page_id: u64, out: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError>;
     fn write_page(&mut self, page_id: u64, data: &[u8; PAGE_SIZE]) -> Result<(), StorageError>;
     fn sync(&mut self) -> Result<(), StorageError>;
+
+    fn preferred_wal_pages(&self) -> u64 {
+        WAL_PAGES
+    }
+
+    fn preallocate_wal(&mut self, _wal_pages: u64) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn clone_shared_handle(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 
     fn write_pages_contiguous(&mut self, start_page: u64, bytes: &[u8]) -> Result<(), StorageError> {
         let mut off = 0usize;
@@ -394,11 +475,13 @@ impl Storage for MemStorage {
 pub struct FileStorage {
     file: std::fs::File,
     pages: u64,
+    prealloc_pages: u64,
 }
 
 impl FileStorage {
     pub fn open(path: &std::path::Path) -> Result<Self, StorageError> {
         use std::io::Seek;
+        let existed = path.exists();
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -407,13 +490,57 @@ impl FileStorage {
             .map_err(|e| StorageError::Io(e.to_string()))?;
         let len = file.seek(std::io::SeekFrom::End(0)).map_err(|e| StorageError::Io(e.to_string()))?;
         let pages = len / (PAGE_SIZE as u64);
-        Ok(Self { file, pages })
+        if !existed {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Ok(dir) = std::fs::File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            file,
+            pages,
+            prealloc_pages: pages,
+        })
+    }
+
+    fn ensure_prealloc(&mut self, _end_page: u64) -> Result<(), StorageError> {
+        Ok(())
     }
 }
 
 impl Storage for FileStorage {
     fn page_count(&self) -> u64 {
         self.pages
+    }
+
+    fn preferred_wal_pages(&self) -> u64 {
+        FILE_WAL_PAGES
+    }
+
+    fn preallocate_wal(&mut self, wal_pages: u64) -> Result<(), StorageError> {
+        // Materialize contiguous physical blocks for the WAL ring once at genesis so
+        // steady-state WAL writes are pure overwrites without ext4 extent-tree splits.
+        let zeros = vec![0u8; 64 * PAGE_SIZE];
+        let mut p = WAL_START_PAGE;
+        let end = WAL_START_PAGE + wal_pages;
+        while p < end {
+            let chunk_pages = (end - p).min(64) as usize;
+            let byte_len = chunk_pages * PAGE_SIZE;
+            self.write_pages_contiguous(p, &zeros[..byte_len])?;
+            p += chunk_pages as u64;
+        }
+        Ok(())
+    }
+
+    fn clone_shared_handle(&self) -> Option<Self> {
+        self.file.try_clone().ok().map(|f| Self {
+            file: f,
+            pages: self.pages,
+            prealloc_pages: self.prealloc_pages,
+        })
     }
 
     fn read_page(&self, page_id: u64, out: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
@@ -424,6 +551,7 @@ impl Storage for FileStorage {
 
     fn write_page(&mut self, page_id: u64, data: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
         use std::os::unix::fs::FileExt;
+        self.ensure_prealloc(page_id + 1)?;
         let off = page_id.checked_mul(PAGE_SIZE as u64).ok_or(StorageError::OutOfBounds)?;
         self.file.write_all_at(data, off).map_err(|e| StorageError::Io(e.to_string()))?;
         if page_id + 1 > self.pages {
@@ -442,6 +570,8 @@ impl Storage for FileStorage {
             return Ok(());
         }
         let n_pages = (bytes.len() + PAGE_SIZE - 1) / PAGE_SIZE;
+        let end_page = start_page + (n_pages as u64);
+        self.ensure_prealloc(end_page)?;
         let padded_len = n_pages * PAGE_SIZE;
         let off = start_page.checked_mul(PAGE_SIZE as u64).ok_or(StorageError::OutOfBounds)?;
         if bytes.len() == padded_len {
@@ -451,7 +581,6 @@ impl Storage for FileStorage {
             buf[..bytes.len()].copy_from_slice(bytes);
             self.file.write_all_at(&buf, off).map_err(|e| StorageError::Io(e.to_string()))?;
         }
-        let end_page = start_page + (n_pages as u64);
         if end_page > self.pages {
             self.pages = end_page;
         }

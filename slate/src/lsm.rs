@@ -6,7 +6,7 @@ use crate::block::{
     decode_eav_block, decode_vae_block, encode_ave_block, encode_eav_block, encode_vae_block,
 };
 use crate::collation::{CollationKey16, cmp_key16};
-use crate::storage::{FIRST_DATA_PAGE, Storage, StorageError};
+use crate::storage::{Storage, StorageError};
 
 pub const L0_COMPACT_TRIGGER: usize = 4;
 pub const L1_MAX_BLOCKS: usize = 16;
@@ -22,16 +22,18 @@ pub struct ArenaChunkMeta {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageAlloc {
     pub next_page: u64,
+    pub min_data_page: u64,
     pub free_extents: Vec<(u64, u64)>,
 }
 
 impl PageAlloc {
-    pub fn new(next_page: u64, free_extents: Vec<(u64, u64)>) -> Self {
+    pub fn new(next_page: u64, min_data_page: u64, free_extents: Vec<(u64, u64)>) -> Self {
         let mut alloc = Self {
-            next_page: next_page.max(FIRST_DATA_PAGE),
+            next_page: next_page.max(min_data_page),
+            min_data_page,
             free_extents,
         };
-        coalesce_extents(&mut alloc.free_extents);
+        coalesce_extents(&mut alloc.free_extents, min_data_page);
         alloc
     }
 
@@ -48,14 +50,14 @@ impl PageAlloc {
                 return s;
             }
         }
-        let p = self.next_page.max(FIRST_DATA_PAGE);
+        let p = self.next_page.max(self.min_data_page);
         self.next_page = p + need;
         p
     }
 }
 
-pub fn coalesce_extents(extents: &mut Vec<(u64, u64)>) {
-    extents.retain(|&(s, l)| s >= FIRST_DATA_PAGE && l > 0);
+pub fn coalesce_extents(extents: &mut Vec<(u64, u64)>, min_data_page: u64) {
+    extents.retain(|&(s, l)| s >= min_data_page && l > 0);
     if extents.len() <= 1 {
         return;
     }
@@ -183,6 +185,7 @@ impl BlockCache {
 #[derive(Clone, Default)]
 pub struct EavGroove {
     pub mem: BTreeMap<(u64, u32, u64), u8>,
+    pub flushing: Option<Arc<BTreeMap<(u64, u32, u64), u8>>>,
     pub l0: Vec<Vec<EavBlockMeta>>,
     pub l1: Vec<EavBlockMeta>,
     pub l2: Vec<EavBlockMeta>,
@@ -342,6 +345,27 @@ impl EavGroove {
         }
     }
 
+    pub fn flush_map_to_l0(
+        &mut self,
+        map: &BTreeMap<(u64, u32, u64), u8>,
+        alloc: &mut PageAlloc,
+        storage: &mut dyn Storage,
+        cache: &mut BlockCache,
+    ) -> Result<(), StorageError> {
+        if map.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<EavEntry> = map
+            .iter()
+            .map(|(&(e, a, v), &op)| EavEntry { e, a, v, op })
+            .collect();
+        let metas = flush_eav_entries(&entries, 0, alloc, storage, cache)?;
+        if !metas.is_empty() {
+            self.l0.push(metas);
+        }
+        Ok(())
+    }
+
     pub fn flush_mem(
         &mut self,
         alloc: &mut PageAlloc,
@@ -482,6 +506,17 @@ impl EavGroove {
                 runs.push(mem_run);
             }
         }
+        if let Some(ref fl) = self.flushing {
+            if !fl.is_empty() && (lo_e, lo_a, lo_v) <= (hi_e, hi_a, hi_v) {
+                let fl_run: Vec<EavEntry> = fl
+                    .range((lo_e, lo_a, lo_v)..=(hi_e, hi_a, hi_v))
+                    .map(|(&(e, a, v), &op)| EavEntry { e, a, v, op })
+                    .collect();
+                if !fl_run.is_empty() {
+                    runs.push(fl_run);
+                }
+            }
+        }
         for run in self.l0.iter().rev() {
             let r = read_eav_run_range(run, lo_e, lo_a, lo_v, hi_e, hi_a, hi_v, storage, cache)?;
             if !r.is_empty() {
@@ -529,6 +564,11 @@ impl EavGroove {
         if !self.mem.is_empty() {
             est += self.mem.range((e, lo_a, 0)..=(e, hi_a, u64::MAX)).take(64).count() as u64;
         }
+        if let Some(ref fl) = self.flushing {
+            if !fl.is_empty() {
+                est += fl.range((e, lo_a, 0)..=(e, hi_a, u64::MAX)).take(64).count() as u64;
+            }
+        }
         for run in &self.l0 {
             for m in run {
                 if !(cmp_eav_key(m.max_e, m.max_a, m.max_v, e, lo_a, 0) < 0
@@ -552,6 +592,9 @@ impl EavGroove {
 
     pub fn total_assert_est(&self) -> u64 {
         let mut tot = self.mem.values().filter(|&&op| op == OP_ASSERT).count() as u64;
+        if let Some(ref fl) = self.flushing {
+            tot += fl.values().filter(|&&op| op == OP_ASSERT).count() as u64;
+        }
         for run in &self.l0 {
             for m in run {
                 tot += m.assert_count as u64;
@@ -574,6 +617,7 @@ impl EavGroove {
 #[derive(Clone, Default)]
 pub struct AveGroove {
     pub mem: BTreeMap<(u32, [u8; 16], u64, u64), u8>,
+    pub flushing: Option<Arc<BTreeMap<(u32, [u8; 16], u64, u64), u8>>>,
     pub l0: Vec<Vec<AveBlockMeta>>,
     pub l1: Vec<AveBlockMeta>,
     pub l2: Vec<AveBlockMeta>,
@@ -750,6 +794,33 @@ impl AveGroove {
         }
     }
 
+    pub fn flush_map_to_l0(
+        &mut self,
+        map: &BTreeMap<(u32, [u8; 16], u64, u64), u8>,
+        alloc: &mut PageAlloc,
+        storage: &mut dyn Storage,
+        cache: &mut BlockCache,
+    ) -> Result<(), StorageError> {
+        if map.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<AveEntry> = map
+            .iter()
+            .map(|(&(a, bytes, e, v), &op)| AveEntry {
+                a,
+                key16: CollationKey16 { bytes },
+                e,
+                v,
+                op,
+            })
+            .collect();
+        let metas = flush_ave_entries(&entries, 0, alloc, storage, cache)?;
+        if !metas.is_empty() {
+            self.l0.push(metas);
+        }
+        Ok(())
+    }
+
     pub fn flush_mem(
         &mut self,
         alloc: &mut PageAlloc,
@@ -906,6 +977,23 @@ impl AveGroove {
                 runs.push(mem_run);
             }
         }
+        if let Some(ref fl) = self.flushing {
+            if !fl.is_empty() && (a, lo_k.bytes, lo_e, 0u64) <= (a, hi_k.bytes, hi_e, u64::MAX) {
+                let fl_run: Vec<AveEntry> = fl
+                    .range((a, lo_k.bytes, lo_e, 0u64)..=(a, hi_k.bytes, hi_e, u64::MAX))
+                    .map(|(&(a, bytes, e, v), &op)| AveEntry {
+                        a,
+                        key16: CollationKey16 { bytes },
+                        e,
+                        v,
+                        op,
+                    })
+                    .collect();
+                if !fl_run.is_empty() {
+                    runs.push(fl_run);
+                }
+            }
+        }
         for run in self.l0.iter().rev() {
             let r = read_ave_run_range(run, a, lo_k, lo_e, hi_k, hi_e, storage, cache)?;
             if !r.is_empty() {
@@ -943,6 +1031,14 @@ impl AveGroove {
                 .take(1024)
                 .count() as u64;
         }
+        if let Some(ref fl) = self.flushing {
+            if !fl.is_empty() && lo_k.bytes <= hi_k.bytes {
+                est += fl
+                    .range((a, lo_k.bytes, 0u64, 0u64)..=(a, hi_k.bytes, u64::MAX, u64::MAX))
+                    .take(1024)
+                    .count() as u64;
+            }
+        }
         for run in &self.l0 {
             for m in run {
                 if !(cmp_ave_key(m.max_a, &m.max_k, m.max_e, m.max_v, a, lo_k, 0, 0) < 0
@@ -972,6 +1068,7 @@ impl AveGroove {
 #[derive(Clone, Default)]
 pub struct VaeGroove {
     pub mem: BTreeMap<(u64, u32, u64), u8>,
+    pub flushing: Option<Arc<BTreeMap<(u64, u32, u64), u8>>>,
     pub l0: Vec<Vec<VaeBlockMeta>>,
     pub l1: Vec<VaeBlockMeta>,
     pub l2: Vec<VaeBlockMeta>,
@@ -1129,6 +1226,27 @@ impl VaeGroove {
         }
     }
 
+    pub fn flush_map_to_l0(
+        &mut self,
+        map: &BTreeMap<(u64, u32, u64), u8>,
+        alloc: &mut PageAlloc,
+        storage: &mut dyn Storage,
+        cache: &mut BlockCache,
+    ) -> Result<(), StorageError> {
+        if map.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<VaeEntry> = map
+            .iter()
+            .map(|(&(v_ref, a, e), &op)| VaeEntry { v_ref, a, e, op })
+            .collect();
+        let metas = flush_vae_entries(&entries, 0, alloc, storage, cache)?;
+        if !metas.is_empty() {
+            self.l0.push(metas);
+        }
+        Ok(())
+    }
+
     pub fn flush_mem(
         &mut self,
         alloc: &mut PageAlloc,
@@ -1268,6 +1386,17 @@ impl VaeGroove {
                 runs.push(mem_run);
             }
         }
+        if let Some(ref fl) = self.flushing {
+            if !fl.is_empty() && a_lo <= a_hi {
+                let fl_run: Vec<VaeEntry> = fl
+                    .range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX))
+                    .map(|(&(v_ref, a, e), &op)| VaeEntry { v_ref, a, e, op })
+                    .collect();
+                if !fl_run.is_empty() {
+                    runs.push(fl_run);
+                }
+            }
+        }
         for run in self.l0.iter().rev() {
             let r = read_vae_run_range(run, v_ref, a_lo, 0, v_ref, a_hi, u64::MAX, storage, cache)?;
             if !r.is_empty() {
@@ -1297,6 +1426,14 @@ impl VaeGroove {
                 .range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX))
                 .take(64)
                 .count() as u64;
+        }
+        if let Some(ref fl) = self.flushing {
+            if !fl.is_empty() && a_lo <= a_hi {
+                est += fl
+                    .range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX))
+                    .take(64)
+                    .count() as u64;
+            }
         }
         for run in &self.l0 {
             for m in run {

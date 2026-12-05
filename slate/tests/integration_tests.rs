@@ -679,3 +679,102 @@ fn test_wal_crash_recovery_checkpoint_recycling_and_tx_rollback() {
         total_pages_used
     );
 }
+
+#[test]
+fn test_group_commit_concurrent_writers_bg_ckpt_and_reopen() {
+    use slate::GroupCommitDb;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    let path = std::env::temp_dir().join("slate_group_commit_test.db");
+    let _ = std::fs::remove_file(&path);
+
+    let storage = FileStorage::open(&path).unwrap();
+    let mut sdb = SlateDb::open(storage).unwrap();
+    sdb.define_attr(
+        ":item/key",
+        AttrSchema::new(ValueType::Str).unique(UniqueMode::Value),
+    );
+    sdb.define_attr(":item/val", AttrSchema::new(ValueType::Int));
+    sdb.flush_and_commit().unwrap();
+
+    let gc = Arc::new(GroupCommitDb::new(sdb));
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Concurrent reader thread polling while writers & background checkpoint run
+    let gc_reader = Arc::clone(&gc);
+    let done_reader = Arc::clone(&done);
+    let reader = thread::spawn(move || {
+        let q = Query::find_rel(vec![FindExpr::Count(Var(0))])
+            .where_pat(Term::var(0), ":item/key", Term::var(1));
+        let mut prev_count = 0i64;
+        while !done_reader.load(Ordering::Acquire) {
+            let (store, res) = gc_reader.query(&q, &[]).unwrap();
+            let v = store.vec_get(res, 0).and_then(|r| store.vec_get(r, 0));
+            if let Some(vr) = v {
+                if let Some(c) = store.read_i64(vr) {
+                    assert!(c >= prev_count, "monotonic count violation: {} < {}", c, prev_count);
+                    prev_count = c;
+                }
+            }
+            thread::yield_now();
+        }
+    });
+
+    // 16 concurrent writer threads; thread 0 also intentionally triggers unique conflict once
+    let mut handles = Vec::new();
+    for tid in 0..16u64 {
+        let gc_w = Arc::clone(&gc);
+        handles.push(thread::spawn(move || {
+            let mut ok_count = 0usize;
+            for j in 0..80u64 {
+                let key = format!("k-{:02}-{:04}", tid, j);
+                let tx = TxBuilder::new()
+                    .assert(EntityArg::Temp(-1), ":item/key", key.clone())
+                    .assert(EntityArg::Temp(-1), ":item/val", (tid * 1000 + j) as i64);
+                gc_w.transact(tx).unwrap();
+                ok_count += 1;
+
+                // Intentionally collide on unique key every 20 txs to verify per-tx rollback inside group
+                if j % 20 == 19 {
+                    let dup = TxBuilder::new()
+                        .assert(EntityArg::Temp(-1), ":item/key", key)
+                        .assert(EntityArg::Temp(-1), ":item/val", -999i64);
+                    let err = gc_w.transact(dup).unwrap_err();
+                    assert!(matches!(err, slate::SlateError::UniqueConflict { .. }));
+                }
+            }
+            ok_count
+        }));
+    }
+
+    let mut total_ok = 0usize;
+    for h in handles {
+        total_ok += h.join().unwrap();
+    }
+    assert_eq!(total_ok, 16 * 80);
+
+    done.store(true, Ordering::Release);
+    reader.join().unwrap();
+
+    // Verify all 1,280 records are visible before and after reopen
+    let q_count = Query::find_rel(vec![FindExpr::Count(Var(0))])
+        .where_pat(Term::var(0), ":item/key", Term::var(1));
+    let (s1, r1) = gc.query(&q_count, &[]).unwrap();
+    let cnt1 = s1.read_i64(s1.vec_get(s1.vec_get(r1, 0).unwrap(), 0).unwrap()).unwrap();
+    assert_eq!(cnt1, 1280);
+
+    gc.verify_all_checksums().unwrap();
+    drop(gc);
+
+    let storage2 = FileStorage::open(&path).unwrap();
+    let db2 = SlateDb::open(storage2).unwrap();
+    db2.verify_all_checksums().unwrap();
+    let (s2, r2) = db2.query(&q_count, &[]).unwrap();
+    let cnt2 = s2.read_i64(s2.vec_get(s2.vec_get(r2, 0).unwrap(), 0).unwrap()).unwrap();
+    assert_eq!(cnt2, 1280);
+    let _ = std::fs::remove_file(&path);
+}

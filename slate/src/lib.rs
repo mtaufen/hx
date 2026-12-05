@@ -2,6 +2,7 @@ pub mod arena_log;
 pub mod block;
 pub mod collation;
 pub mod db;
+pub mod group_commit;
 pub mod lsm;
 pub mod planner;
 pub mod pull;
@@ -14,6 +15,7 @@ pub mod tx;
 pub mod wal;
 
 pub use db::{SlateDb, SlateError, SlateSnapshot};
+pub use group_commit::GroupCommitDb;
 pub use pull::{PullAttr, PullSpec};
 pub use query::{PreparedQuery, QueryScratch};
 pub use query_ast::{
