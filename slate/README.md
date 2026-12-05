@@ -24,6 +24,8 @@ SLATE unifies three complementary systems ideas:
 - `src/query_ast.rs` & `src/query.rs` — Rust Datalog AST, `PreparedQuery`, `QueryScratch`, joins, `or`/`or-join`/`not`/`not-join`, aggregates, sorting/pagination, outputting native `(StrataStore, StrataRef)`.
 - `src/pull.rs` — STRATA-native `PullSpec` (`pull`, `pull_many`) returning `KIND_RECORD`s sharing interned `Shape`s.
 
+See [`OPTIMIZATION_PLAN.md`](OPTIMIZATION_PLAN.md) for the multi-workload roadmap covering OLTP (TigerBeetle-class), time series (TimescaleDB-class), analytics (DuckDB-class), and out-of-line CAS blob storage (S3/GCS-class).
+
 ## Verification & Benchmarks
 
 Verified with `cargo verus verify` (**125 verified, 0 errors** in `slate`, **0 `assume`/`admit`/`external_body`**) and `cargo test` (**6/6 integration tests passed**).
