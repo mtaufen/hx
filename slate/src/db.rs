@@ -10,9 +10,14 @@ use crate::arena_log::{
     decode_arena_checkpoint, decode_arena_chunk, decode_sym_schema, encode_arena_checkpoint,
     encode_arena_chunk, encode_sym_schema, export_val_from_db, vacuum_store_and_scrub,
 };
-use crate::block::{AveEntry, EavEntry, OP_ASSERT, PAGE_SIZE, VaeEntry};
+use crate::block::{AveEntry, EavEntry, OP_ASSERT, OP_RETRACT, PAGE_SIZE, VaeEntry};
 use crate::collation::{CollationKey16, cmp_val64_exact, val64_to_key16};
-use crate::lsm::{ArenaChunkMeta, BlockCache, Manifest, PageAlloc, coalesce_extents};
+use crate::lsm::{
+    ArenaChunkMeta, BlockCache, ColumnarSegmentMeta, Manifest, PageAlloc, RoaringAttrEntry,
+    RoaringAttrIndex, TimeEpochMeta, WideChunkMeta, WideGroupSchema, coalesce_extents,
+    decode_columnar_segment, decode_wide_chunk, encode_columnar_segment, encode_wide_chunk,
+};
+use crate::roaring::RoaringBitmap;
 use crate::schema::{AttrSchema, AttrTelemetryTable, SchemaRegistry, UniqueMode};
 use crate::storage::{
     MemStorage, Storage, StorageError, Superblock, WAL_START_PAGE, encode_superblock,
@@ -44,6 +49,7 @@ pub struct SlateSnapshot {
     pub manifest: Manifest,
     pub store: StrataStore,
     pub schema: SchemaRegistry,
+    pub roaring: Arc<RoaringAttrIndex>,
 }
 
 pub struct SlateDb<S: Storage> {
@@ -63,6 +69,7 @@ pub struct SlateDb<S: Storage> {
     pub ckpt_arena_watermark: usize,
     pub wal_scratch: Vec<u8>,
     pub telemetry: Arc<AttrTelemetryTable>,
+    pub roaring: Arc<RoaringAttrIndex>,
 }
 
 impl SlateDb<MemStorage> {
@@ -125,6 +132,7 @@ impl<S: Storage> SlateDb<S> {
                 ckpt_arena_watermark: 0,
                 wal_scratch: Vec::with_capacity(8192),
                 telemetry: Arc::new(AttrTelemetryTable::new()),
+                roaring: Arc::new(RoaringAttrIndex::default()),
             });
         }
 
@@ -199,6 +207,7 @@ impl<S: Storage> SlateDb<S> {
             ckpt_arena_watermark,
             wal_scratch: Vec::with_capacity(8192),
             telemetry: Arc::new(AttrTelemetryTable::new()),
+            roaring: Arc::new(RoaringAttrIndex::default()),
         })
     }
 
@@ -236,6 +245,7 @@ impl<S: Storage> SlateDb<S> {
             manifest: self.manifest.clone(),
             store,
             schema,
+            roaring: Arc::clone(&self.roaring),
         }
     }
 
@@ -669,6 +679,526 @@ impl<S: Storage> SlateDb<S> {
         }
         for m in &self.manifest.vae.l1 { self.cache.get_vae(&self.storage, m.page_id)?; }
         for m in &self.manifest.vae.l2 { self.cache.get_vae(&self.storage, m.page_id)?; }
+        for seg in &self.manifest.columnar_segments {
+            let bytes = self.storage.read_pages_contiguous(seg.page_id, seg.byte_len as usize)?;
+            if decode_columnar_segment(&bytes).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
+        for wc in &self.manifest.wide_chunks {
+            let expected_cols = self
+                .manifest
+                .wide_groups
+                .iter()
+                .find(|g| g.group_id == wc.group_id)
+                .map(|g| g.attr_ids.len() + 1)
+                .ok_or_else(|| SlateError::CorruptState("missing wide group schema".into()))?;
+            let bytes = self.storage.read_pages_contiguous(wc.page_id, wc.byte_len as usize)?;
+            if decode_wide_chunk(&bytes, expected_cols).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // M4.2: Roaring Bitmap Index, Columnar Compression, Time Epochs, Wide Groups
+    // ========================================================================
+
+    pub fn build_roaring_for_attr(&mut self, attr: &str) -> Result<usize, SlateError> {
+        let aid = self
+            .attr_id(attr)
+            .ok_or_else(|| SlateError::InvalidQuery(format!("unknown attr {attr}")))?;
+        let mut entry = RoaringAttrEntry::default();
+        self.manifest.eav.scan_all_live(&self.storage, &self.cache)?
+            .into_iter()
+            .filter(|ent| ent.a == aid)
+            .for_each(|ent| {
+                if ent.e > u32::MAX as u64 {
+                    entry.overflow_eids = true;
+                } else {
+                    let v = Val64 { raw: ent.v };
+                    let k = val64_to_key16(&self.store.arena, 0, v);
+                    let exact = is_key16_exact(&self.store.arena, v);
+                    let slot = entry.by_key.entry(k.bytes).or_insert_with(|| (RoaringBitmap::new(), exact));
+                    slot.0.insert(ent.e as u32);
+                    if !exact {
+                        slot.1 = false;
+                    }
+                }
+            });
+        let distinct = entry.by_key.len();
+        Arc::make_mut(&mut self.roaring).attrs.insert(aid, entry);
+        Ok(distinct)
+    }
+
+    pub fn auto_tune_roaring(&mut self, max_distinct: usize, min_rows: usize) -> Result<Vec<u32>, SlateError> {
+        let live = self.manifest.eav.scan_all_live(&self.storage, &self.cache)?;
+        let mut by_attr: HashMap<u32, (usize, HashMap<[u8; 16], (RoaringBitmap, bool)>, bool)> = HashMap::new();
+        for ent in live {
+            let slot = by_attr.entry(ent.a).or_insert_with(|| (0, HashMap::new(), false));
+            slot.0 += 1;
+            if ent.e > u32::MAX as u64 {
+                slot.2 = true;
+                continue;
+            }
+            if slot.1.len() <= max_distinct {
+                let v = Val64 { raw: ent.v };
+                let k = val64_to_key16(&self.store.arena, 0, v);
+                let exact = is_key16_exact(&self.store.arena, v);
+                let bslot = slot.1.entry(k.bytes).or_insert_with(|| (RoaringBitmap::new(), exact));
+                bslot.0.insert(ent.e as u32);
+                if !exact {
+                    bslot.1 = false;
+                }
+            }
+        }
+        let mut enabled = Vec::new();
+        let roaring = Arc::make_mut(&mut self.roaring);
+        for (aid, (cnt, by_key, overflow)) in by_attr {
+            if !overflow && cnt >= min_rows && !by_key.is_empty() && by_key.len() <= max_distinct {
+                roaring.attrs.insert(aid, RoaringAttrEntry { by_key, overflow_eids: false });
+                enabled.push(aid);
+            }
+        }
+        Ok(enabled)
+    }
+
+    pub fn compact_columnar(&mut self) -> Result<usize, SlateError> {
+        self.flush_and_commit()?;
+        let min_data = self.superblock.first_data_page();
+        let mut alloc = PageAlloc::new(
+            self.superblock.next_page,
+            min_data,
+            std::mem::take(&mut self.manifest.free_extents),
+        );
+        for old_seg in std::mem::take(&mut self.manifest.columnar_segments) {
+            self.manifest
+                .quarantine_extents
+                .push((old_seg.page_id, page_span(old_seg.byte_len as usize)));
+        }
+
+        let live = self.manifest.eav.scan_all_live(&self.storage, &self.cache)?;
+        let mut by_attr: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+        for ent in live {
+            by_attr.entry(ent.a).or_default().push((ent.e, ent.v));
+        }
+
+        let mut new_segs = Vec::new();
+        let mut aids: Vec<u32> = by_attr.keys().copied().collect();
+        aids.sort_unstable();
+        for aid in aids {
+            let mut pairs = by_attr.remove(&aid).unwrap_or_default();
+            pairs.sort_unstable_by_key(|p| p.0);
+            for chunk in pairs.chunks(65536) {
+                let mut e_vals = Vec::with_capacity(chunk.len());
+                let mut v_vals = Vec::with_capacity(chunk.len());
+                let mut min_e = u64::MAX;
+                let mut max_e = 0u64;
+                let mut min_k = CollationKey16 { bytes: [0xFFu8; 16] };
+                let mut max_k = CollationKey16 { bytes: [0u8; 16] };
+                let mut min_i64 = i64::MAX;
+                let mut max_i64 = i64::MIN;
+                let mut all_i64 = true;
+                for &(e, v_raw) in chunk {
+                    e_vals.push(e);
+                    v_vals.push(v_raw);
+                    if e < min_e { min_e = e; }
+                    if e > max_e { max_e = e; }
+                    let val = Val64 { raw: v_raw };
+                    let k = val64_to_key16(&self.store.arena, 0, val);
+                    if crate::collation::cmp_key16(&k, &min_k) < 0 { min_k = k; }
+                    if crate::collation::cmp_key16(&k, &max_k) > 0 { max_k = k; }
+                    if all_i64 {
+                        if let Some(iv) = extract_i64_from_val(&self.store.arena, val) {
+                            if iv < min_i64 { min_i64 = iv; }
+                            if iv > max_i64 { max_i64 = iv; }
+                        } else {
+                            all_i64 = false;
+                        }
+                    }
+                }
+                let (bytes, codec_e, codec_v) = encode_columnar_segment(&e_vals, &v_vals);
+                let page_id = alloc.alloc_pages(page_span(bytes.len()));
+                self.storage.write_pages_contiguous(page_id, &bytes)?;
+                new_segs.push(ColumnarSegmentMeta {
+                    aid,
+                    count: chunk.len() as u32,
+                    min_e,
+                    max_e,
+                    min_k,
+                    max_k,
+                    min_i64: if all_i64 { min_i64 } else { 0 },
+                    max_i64: if all_i64 { max_i64 } else { 0 },
+                    has_i64_bounds: all_i64,
+                    page_id,
+                    byte_len: bytes.len() as u32,
+                    raw_bytes: (chunk.len() * 16) as u32,
+                    codec_e,
+                    codec_v,
+                });
+            }
+        }
+        let seg_count = new_segs.len();
+        self.manifest.columnar_segments = new_segs;
+        self.persist_manifest_and_superblock(alloc)?;
+        Ok(seg_count)
+    }
+
+    /// Vectorized columnar range scan with Value Zone-Map pruning (`min_i64`/`max_i64`).
+    /// Returns `(matching (eid, i64_val) pairs, segments_read, segments_pruned)`.
+    pub fn scan_attr_columnar_i64(
+        &self,
+        attr: &str,
+        lo_i64: i64,
+        hi_i64: i64,
+    ) -> Result<(Vec<(u64, i64)>, usize, usize), SlateError> {
+        let aid = self
+            .attr_id(attr)
+            .ok_or_else(|| SlateError::InvalidQuery(format!("unknown attr {attr}")))?;
+        let mut out = Vec::new();
+        let mut scanned = 0usize;
+        let mut pruned = 0usize;
+        for seg in &self.manifest.columnar_segments {
+            if seg.aid != aid {
+                continue;
+            }
+            if seg.has_i64_bounds && (seg.max_i64 < lo_i64 || seg.min_i64 > hi_i64) {
+                pruned += 1;
+                continue;
+            }
+            scanned += 1;
+            let bytes = self.storage.read_pages_contiguous(seg.page_id, seg.byte_len as usize)?;
+            let (e_col, v_col) = decode_columnar_segment(&bytes)
+                .ok_or(SlateError::Storage(StorageError::ChecksumMismatch))?;
+            for i in 0..e_col.len() {
+                if let Some(iv) = extract_i64_from_val(&self.store.arena, Val64 { raw: v_col[i] }) {
+                    if iv >= lo_i64 && iv <= hi_i64 {
+                        out.push((e_col[i], iv));
+                    }
+                }
+            }
+        }
+        Ok((out, scanned, pruned))
+    }
+
+    pub fn columnar_stats(&self, attr: &str) -> (usize, u64, u64, u64) {
+        let Some(aid) = self.attr_id(attr) else {
+            return (0, 0, 0, 0);
+        };
+        let mut segs = 0usize;
+        let mut rows = 0u64;
+        let mut comp = 0u64;
+        let mut raw = 0u64;
+        for seg in &self.manifest.columnar_segments {
+            if seg.aid == aid {
+                segs += 1;
+                rows += seg.count as u64;
+                comp += seg.byte_len as u64;
+                raw += seg.raw_bytes as u64;
+            }
+        }
+        (segs, rows, comp, raw)
+    }
+
+    pub fn enable_time_partitioning(&mut self, ts_attr: &str, epoch_width: u64) -> Result<u32, SlateError> {
+        let aid = self
+            .attr_id(ts_attr)
+            .ok_or_else(|| SlateError::InvalidQuery(format!("unknown ts attr {ts_attr}")))?;
+        self.manifest.ts_attr = Some(aid);
+        self.manifest.ts_epoch_width = epoch_width.max(1);
+        Ok(aid)
+    }
+
+    /// Drops all time-series epochs with `max_ts < cutoff_ts`, pruning non-overlapping
+    /// EAV blocks / columnar segments / wide chunks in O(1) metadata + quarantine and
+    /// retracting any remaining expired entities cleanly.
+    pub fn drop_older_than(&mut self, cutoff_ts: u64) -> Result<usize, SlateError> {
+        let Some(ts_aid) = self.manifest.ts_attr else {
+            return Ok(0);
+        };
+        let mut dropped_epochs = Vec::new();
+        let mut kept_epochs = Vec::new();
+        for ep in std::mem::take(&mut self.manifest.ts_epochs) {
+            if ep.max_ts < cutoff_ts {
+                if ep.col_page_id > 0 && ep.col_byte_len > 0 {
+                    self.manifest
+                        .quarantine_extents
+                        .push((ep.col_page_id, page_span(ep.col_byte_len as usize)));
+                }
+                dropped_epochs.push(ep);
+            } else {
+                kept_epochs.push(ep);
+            }
+        }
+        self.manifest.ts_epochs = kept_epochs;
+        if dropped_epochs.is_empty() {
+            return Ok(0);
+        }
+
+        // Determine non-overlapping [lo_e, hi_e] intervals safe for O(1) block drops
+        let mut safe_ranges: Vec<(u64, u64)> = Vec::new();
+        for dep in &dropped_epochs {
+            let overlaps_kept = self
+                .manifest
+                .ts_epochs
+                .iter()
+                .any(|kep| !(dep.max_e < kep.min_e || dep.min_e > kep.max_e));
+            if !overlaps_kept {
+                safe_ranges.push((dep.min_e, dep.max_e));
+            }
+        }
+
+        let mut eav_drop_only = true;
+        for (_, sc) in &self.schema.schemas {
+            if !sc.noindex || sc.is_ref {
+                eav_drop_only = false;
+                break;
+            }
+        }
+
+        for &(lo_e, hi_e) in &safe_ranges {
+            let mut retained_segs = Vec::with_capacity(self.manifest.columnar_segments.len());
+            for seg in std::mem::take(&mut self.manifest.columnar_segments) {
+                if seg.min_e >= lo_e && seg.max_e <= hi_e {
+                    self.manifest
+                        .quarantine_extents
+                        .push((seg.page_id, page_span(seg.byte_len as usize)));
+                } else {
+                    retained_segs.push(seg);
+                }
+            }
+            self.manifest.columnar_segments = retained_segs;
+
+            let mut retained_wc = Vec::with_capacity(self.manifest.wide_chunks.len());
+            for wc in std::mem::take(&mut self.manifest.wide_chunks) {
+                if wc.min_e >= lo_e && wc.max_e <= hi_e {
+                    self.manifest
+                        .quarantine_extents
+                        .push((wc.page_id, page_span(wc.byte_len as usize)));
+                } else {
+                    retained_wc.push(wc);
+                }
+            }
+            self.manifest.wide_chunks = retained_wc;
+
+            if eav_drop_only && self.roaring.is_empty() {
+                for p in self.manifest.eav.drop_blocks_strictly_inside(&self.cache, lo_e, hi_e) {
+                    self.manifest.quarantine_extents.push((p, 1));
+                }
+            }
+        }
+
+        // Retract any remaining live entities whose timestamp < cutoff_ts
+        let mut expired_eids: HashSet<u64> = HashSet::new();
+        let mut to_retract: Vec<EavEntry> = Vec::new();
+        for dep in &dropped_epochs {
+            let ents = self.manifest.eav.scan_range(
+                dep.min_e,
+                0,
+                0,
+                dep.max_e,
+                u32::MAX,
+                u64::MAX,
+                &self.storage,
+                &self.cache,
+            )?;
+            let mut by_e: HashMap<u64, Vec<EavEntry>> = HashMap::new();
+            for ent in ents {
+                by_e.entry(ent.e).or_default().push(ent);
+            }
+            for (eid, rows) in by_e {
+                let is_expired = rows.iter().any(|r| {
+                    r.a == ts_aid
+                        && extract_ts_u64(&self.store.arena, Val64 { raw: r.v })
+                            .map_or(false, |ts| ts < cutoff_ts)
+                });
+                if is_expired {
+                    expired_eids.insert(eid);
+                    to_retract.extend(rows);
+                }
+            }
+        }
+        let mut total_dropped_entities = expired_eids.len();
+
+        if !to_retract.is_empty() {
+            let mut eav_r = Vec::with_capacity(to_retract.len());
+            let mut ave_r = Vec::with_capacity(to_retract.len());
+            let mut vae_r = Vec::new();
+            for ent in to_retract {
+                eav_r.push(EavEntry { e: ent.e, a: ent.a, v: ent.v, op: OP_RETRACT });
+                let sc = self.schema.get(ent.a);
+                if !sc.noindex {
+                    let k = val64_to_key16(&self.store.arena, 0, Val64 { raw: ent.v });
+                    ave_r.push(AveEntry { a: ent.a, key16: k, e: ent.e, v: ent.v, op: OP_RETRACT });
+                }
+                if sc.is_ref {
+                    if let Some(vr) = self.decode_eid_val(Val64 { raw: ent.v }) {
+                        vae_r.push(VaeEntry { v_ref: vr, a: ent.a, e: ent.e, op: OP_RETRACT });
+                    }
+                }
+            }
+            self.stage_entries(eav_r, ave_r, vae_r);
+        }
+
+        if total_dropped_entities == 0 {
+            total_dropped_entities = dropped_epochs.iter().map(|ep| ep.row_count as usize).sum();
+        }
+        self.flush_and_commit()?;
+        Ok(total_dropped_entities)
+    }
+
+    pub fn define_wide_group(&mut self, name: &str, attrs: &[&str]) -> Result<u32, SlateError> {
+        let mut aids = Vec::with_capacity(attrs.len());
+        for a in attrs {
+            let aid = self
+                .attr_id(a)
+                .ok_or_else(|| SlateError::InvalidQuery(format!("unknown wide attr {a}")))?;
+            aids.push(aid);
+        }
+        if let Some(existing) = self.manifest.wide_groups.iter().find(|g| g.name == name) {
+            return Ok(existing.group_id);
+        }
+        let gid = self.manifest.wide_groups.len() as u32;
+        self.manifest.wide_groups.push(WideGroupSchema {
+            group_id: gid,
+            name: name.to_string(),
+            attr_ids: aids,
+        });
+        Ok(gid)
+    }
+
+    pub fn compact_wide_groups(&mut self) -> Result<usize, SlateError> {
+        self.flush_and_commit()?;
+        if self.manifest.wide_groups.is_empty() {
+            return Ok(0);
+        }
+        let min_data = self.superblock.first_data_page();
+        let mut alloc = PageAlloc::new(
+            self.superblock.next_page,
+            min_data,
+            std::mem::take(&mut self.manifest.free_extents),
+        );
+        for old_wc in std::mem::take(&mut self.manifest.wide_chunks) {
+            self.manifest
+                .quarantine_extents
+                .push((old_wc.page_id, page_span(old_wc.byte_len as usize)));
+        }
+
+        let live = self.manifest.eav.scan_all_live(&self.storage, &self.cache)?;
+        let mut by_e: HashMap<u64, HashMap<u32, u64>> = HashMap::new();
+        for ent in live {
+            by_e.entry(ent.e).or_default().insert(ent.a, ent.v);
+        }
+        let mut eids: Vec<u64> = by_e.keys().copied().collect();
+        eids.sort_unstable();
+
+        let groups = self.manifest.wide_groups.clone();
+        let mut new_chunks = Vec::new();
+        for g in &groups {
+            let mut matched_rows: Vec<(u64, Vec<u64>)> = Vec::new();
+            for &eid in &eids {
+                if let Some(emap) = by_e.get(&eid) {
+                    if g.attr_ids.iter().all(|aid| emap.contains_key(aid)) {
+                        let vals: Vec<u64> = g.attr_ids.iter().map(|aid| emap[aid]).collect();
+                        matched_rows.push((eid, vals));
+                    }
+                }
+            }
+            for chunk in matched_rows.chunks(65536) {
+                let n_cols = g.attr_ids.len() + 1;
+                let mut cols: Vec<Vec<u64>> = (0..n_cols).map(|_| Vec::with_capacity(chunk.len())).collect();
+                let mut min_e = u64::MAX;
+                let mut max_e = 0u64;
+                for (eid, vals) in chunk {
+                    if *eid < min_e { min_e = *eid; }
+                    if *eid > max_e { max_e = *eid; }
+                    cols[0].push(*eid);
+                    for (ci, &v) in vals.iter().enumerate() {
+                        cols[ci + 1].push(v);
+                    }
+                }
+                let bytes = encode_wide_chunk(&cols);
+                let page_id = alloc.alloc_pages(page_span(bytes.len()));
+                self.storage.write_pages_contiguous(page_id, &bytes)?;
+                new_chunks.push(WideChunkMeta {
+                    group_id: g.group_id,
+                    row_count: chunk.len() as u32,
+                    min_e,
+                    max_e,
+                    page_id,
+                    byte_len: bytes.len() as u32,
+                });
+            }
+        }
+        let cnt = new_chunks.len();
+        self.manifest.wide_chunks = new_chunks;
+        self.persist_manifest_and_superblock(alloc)?;
+        Ok(cnt)
+    }
+
+    pub fn scan_wide_group(&self, name: &str) -> Result<Vec<(u64, Vec<u64>)>, SlateError> {
+        let g = self
+            .manifest
+            .wide_groups
+            .iter()
+            .find(|g| g.name == name)
+            .ok_or_else(|| SlateError::InvalidQuery(format!("unknown wide group {name}")))?;
+        let n_cols = g.attr_ids.len() + 1;
+        let mut out = Vec::new();
+        for wc in &self.manifest.wide_chunks {
+            if wc.group_id != g.group_id {
+                continue;
+            }
+            let bytes = self.storage.read_pages_contiguous(wc.page_id, wc.byte_len as usize)?;
+            let cols = decode_wide_chunk(&bytes, n_cols)
+                .ok_or(SlateError::Storage(StorageError::ChecksumMismatch))?;
+            let nrows = cols[0].len();
+            for r in 0..nrows {
+                let eid = cols[0][r];
+                let mut vals = Vec::with_capacity(g.attr_ids.len());
+                for c in 1..n_cols {
+                    vals.push(cols[c][r]);
+                }
+                out.push((eid, vals));
+            }
+        }
+        Ok(out)
+    }
+
+    fn persist_manifest_and_superblock(&mut self, mut alloc: PageAlloc) -> Result<(), SlateError> {
+        let min_data = self.superblock.first_data_page();
+        if self.superblock.manifest_page >= min_data && self.superblock.manifest_len > 0 {
+            self.manifest
+                .quarantine_extents
+                .push((self.superblock.manifest_page, page_span(self.superblock.manifest_len as usize)));
+        }
+        coalesce_extents(&mut alloc.free_extents, min_data);
+        self.manifest.free_extents = alloc.free_extents;
+        let m_bytes = self.manifest.encode_bytes();
+        let mut alloc2 = PageAlloc::new(
+            alloc.next_page,
+            min_data,
+            std::mem::take(&mut self.manifest.free_extents),
+        );
+        let m_page = alloc2.alloc_pages(page_span(m_bytes.len()));
+        self.manifest.free_extents = alloc2.free_extents;
+        self.storage.write_pages_contiguous(m_page, &m_bytes)?;
+        self.storage.sync()?;
+
+        let old_sb_bytes = encode_superblock(&self.superblock);
+        let prev_commit_hash = blake3_hash(&old_sb_bytes);
+        let root_merkle =
+            compute_root_merkle(&m_bytes, &self.store, &self.schema, self.superblock.next_eid);
+        self.superblock.seq = self.live_seq;
+        self.superblock.next_page = alloc2.next_page;
+        self.superblock.manifest_page = m_page;
+        self.superblock.manifest_len = m_bytes.len() as u32;
+        self.superblock.prev_commit_hash = prev_commit_hash;
+        self.superblock.root_merkle = root_merkle;
+        let sb_page = encode_superblock(&self.superblock);
+        self.storage.write_page(self.superblock.slot_page(), &sb_page)?;
+        self.storage.sync()?;
         Ok(())
     }
 
@@ -679,9 +1209,121 @@ impl<S: Storage> SlateDb<S> {
         ave: Vec<AveEntry>,
         vae: Vec<VaeEntry>,
     ) {
+        if !self.roaring.is_empty() {
+            let roaring = Arc::make_mut(&mut self.roaring);
+            for ent in &eav {
+                if roaring.attrs.contains_key(&ent.a) {
+                    let v = Val64 { raw: ent.v };
+                    let k = val64_to_key16(&self.store.arena, 0, v);
+                    let exact = is_key16_exact(&self.store.arena, v);
+                    roaring.apply_delta(ent.e, ent.a, k.bytes, exact, ent.op);
+                }
+            }
+        }
+        if let Some(ts_aid) = self.manifest.ts_attr {
+            let ew = self.manifest.ts_epoch_width.max(1);
+            for ent in &eav {
+                if ent.a == ts_aid && ent.op == OP_ASSERT {
+                    if let Some(ts) = extract_ts_u64(&self.store.arena, Val64 { raw: ent.v }) {
+                        let epoch_id = ts / ew;
+                        match self.manifest.ts_epochs.binary_search_by_key(&epoch_id, |ep| ep.epoch_id) {
+                            Ok(idx) => {
+                                let ep = &mut self.manifest.ts_epochs[idx];
+                                if ts < ep.min_ts { ep.min_ts = ts; }
+                                if ts > ep.max_ts { ep.max_ts = ts; }
+                                if ent.e < ep.min_e { ep.min_e = ent.e; }
+                                if ent.e > ep.max_e { ep.max_e = ent.e; }
+                                ep.row_count += 1;
+                            }
+                            Err(idx) => {
+                                self.manifest.ts_epochs.insert(
+                                    idx,
+                                    TimeEpochMeta {
+                                        epoch_id,
+                                        min_ts: ts,
+                                        max_ts: ts,
+                                        min_e: ent.e,
+                                        max_e: ent.e,
+                                        row_count: 1,
+                                        col_page_id: 0,
+                                        col_byte_len: 0,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.manifest.eav.apply_batch(eav);
         self.manifest.ave.apply_batch(ave);
         self.manifest.vae.apply_batch(vae);
+    }
+}
+
+fn is_key16_exact(arena: &strata::arena::Arena, v: Val64) -> bool {
+    match val_tag(v) {
+        ValTag::Nil
+        | ValTag::Bool
+        | ValTag::I48
+        | ValTag::F64
+        | ValTag::InlineStr
+        | ValTag::InlineBin
+        | ValTag::EmptyVec
+        | ValTag::EmptyMap => true,
+        ValTag::Ref44 => {
+            let (k, rel) = decode_ref44(v);
+            match k {
+                strata::val64::KIND_I64 | strata::val64::KIND_U64 => true,
+                strata::val64::KIND_STR | strata::val64::KIND_BIN => {
+                    if let Some(addr) = resolve_rel_addr(0, rel, arena.len(), false) {
+                        header_len(arena.read_word(addr)) <= 14
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn extract_i64_from_val(arena: &strata::arena::Arena, v: Val64) -> Option<i64> {
+    match val_tag(v) {
+        ValTag::I48 => Some(decode_i48(v)),
+        ValTag::Ref44 => {
+            let (k, rel) = decode_ref44(v);
+            let addr = resolve_rel_addr(0, rel, arena.len(), false)?;
+            match k {
+                strata::val64::KIND_I64 => Some(arena.read_word(addr + 1) as i64),
+                strata::val64::KIND_U64 => i64::try_from(arena.read_word(addr + 1)).ok(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_ts_u64(arena: &strata::arena::Arena, v: Val64) -> Option<u64> {
+    match val_tag(v) {
+        ValTag::I48 => {
+            let iv = decode_i48(v);
+            if iv >= 0 { Some(iv as u64) } else { None }
+        }
+        ValTag::Ref44 => {
+            let (k, rel) = decode_ref44(v);
+            let addr = resolve_rel_addr(0, rel, arena.len(), false)?;
+            match k {
+                strata::val64::KIND_U64 => Some(arena.read_word(addr + 1)),
+                strata::val64::KIND_I64 => {
+                    let iv = arena.read_word(addr + 1) as i64;
+                    if iv >= 0 { Some(iv as u64) } else { None }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

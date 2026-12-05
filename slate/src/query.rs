@@ -11,7 +11,7 @@ use crate::collation::{
     CollationKey16, cmp_val64_exact, max_key16, val64_to_key16, zero_key16,
 };
 use crate::db::{SlateDb, SlateError, SlateSnapshot, TxPrimitive, encode_tx_primitive};
-use crate::lsm::{BlockCache, Manifest};
+use crate::lsm::{BlockCache, Manifest, RoaringAttrIndex};
 use crate::planner::{
     AveRangeHint, IndexChoice, QueryPlan, collect_clause_vars, plan_clauses, query_val_to_key16,
 };
@@ -30,6 +30,7 @@ pub struct DbView<'a, S: Storage> {
     pub storage: &'a S,
     pub cache: &'a BlockCache,
     pub telemetry: Option<&'a AttrTelemetryTable>,
+    pub roaring: Option<&'a RoaringAttrIndex>,
 }
 
 impl<'a, S: Storage> DbView<'a, S> {
@@ -41,6 +42,7 @@ impl<'a, S: Storage> DbView<'a, S> {
             storage: &db.storage,
             cache: &db.cache,
             telemetry: Some(&db.telemetry),
+            roaring: Some(&db.roaring),
         }
     }
 
@@ -325,6 +327,7 @@ impl SlateSnapshot {
             storage,
             cache: &cache,
             telemetry: None,
+            roaring: Some(&self.roaring),
         };
         let mut scratch = QueryScratch::new();
         let plan = plan_clauses(&query.where_clauses, &HashSet::new(), view.manifest, view.store, view.schema);
@@ -1151,6 +1154,36 @@ fn eval_pattern_step<S: Storage>(
         }
         IndexChoice::AveExact => {
             if let (Some(aid), Term::Const(qv)) = (fixed_aid, v_term) {
+                if e_const_id.is_none()
+                    && a_var.is_none()
+                    && e_var.is_some()
+                    && v_var.is_none()
+                    && !same_ev
+                    && !same_ea
+                    && !same_av
+                {
+                    if let (Some(pre), Some(roaring)) = (v_pre.as_ref(), view.roaring) {
+                        if let Some(bm) = roaring.lookup_exact(aid, &pre.key16.bytes) {
+                            let eids = bm.to_vec_u32();
+                            cand_data.reserve(eids.len());
+                            for eid in eids {
+                                cand_data.push(view.encode_eid_raw(eid as u64).unwrap_or(0));
+                            }
+                            cand_rows_cnt = cand_data.len();
+                            let cand = Relation {
+                                vars: cand_vars,
+                                width: cand_w,
+                                num_rows: cand_rows_cnt,
+                                data: cand_data,
+                                distinct: true,
+                            };
+                            if rel.vars.is_empty() && rel.num_rows == 1 {
+                                return Ok(cand);
+                            }
+                            return Ok(hash_join(view, rel, cand, flat_hash));
+                        }
+                    }
+                }
                 if let Some(k) = query_val_to_key16(qv) {
                     view.visit_ave_range(aid, &k, &k, |a, _k16, e, v| {
                         push_match(e, a, v);
@@ -1278,6 +1311,20 @@ fn index_nested_loop_e<S: Storage>(
     };
     let semi_only = a_new.is_none() && v_new.is_none();
 
+    // Roaring Bitmap O(1) semi-join filter for bound `?e` + low-cardinality `(aid, const_val)`
+    if semi_only && a_col.is_none() && v_col.is_none() {
+        if let (Some(aid), Some(ref pre), Some(roaring)) = (fixed_aid, v_pre.as_ref(), view.roaring) {
+            if let Some(bm) = roaring.lookup_exact(aid, &pre.key16.bytes) {
+                let mut out_rel = rel;
+                out_rel.retain_rows(|row| {
+                    view.decode_eid_raw(row[e_col])
+                        .map_or(false, |eid| eid <= u32::MAX as u64 && bm.contains(eid as u32))
+                });
+                return Ok(out_rel);
+            }
+        }
+    }
+
     // 1-slot consecutive entity cache avoids repeated scans when rows are grouped by eid
     let mut last_eid: Option<u64> = None;
     let mut last_ents: Vec<(u32, u64)> = Vec::new();
@@ -1335,6 +1382,9 @@ fn index_nested_loop_e<S: Storage>(
             if a_new.is_some() { out_data.push(encode_i48(ea as i64).raw); }
             if v_new.is_some() { out_data.push(ev); }
             out_rows += 1;
+            if semi_only {
+                return false;
+            }
             true
         })?;
     }

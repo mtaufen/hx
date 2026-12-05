@@ -8,6 +8,8 @@ use crate::block::{
     decode_vae_block, encode_ave_block, encode_eav_block, encode_vae_block, extent_sub_page,
 };
 use crate::collation::{CollationKey16, cmp_key16};
+use crate::column::{decode_column_u64, encode_best_u64};
+use crate::roaring::RoaringBitmap;
 use crate::storage::{Storage, StorageError};
 
 pub const L0_COMPACT_TRIGGER: usize = 4;
@@ -1193,6 +1195,46 @@ impl EavGroove {
         }
         tot
     }
+
+    pub fn drop_blocks_strictly_inside(
+        &mut self,
+        cache: &BlockCache,
+        lo_e: u64,
+        hi_e: u64,
+    ) -> Vec<u64> {
+        let mut freed = Vec::new();
+        for run in &mut self.l0 {
+            run.retain(|m| {
+                if m.min_e >= lo_e && m.max_e <= hi_e {
+                    cache.remove_eav(m.page_id);
+                    freed.push(m.page_id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.l0.retain(|r| !r.is_empty());
+        self.l1.retain(|m| {
+            if m.min_e >= lo_e && m.max_e <= hi_e {
+                cache.remove_eav(m.page_id);
+                freed.push(m.page_id);
+                false
+            } else {
+                true
+            }
+        });
+        self.l2.retain(|m| {
+            if m.min_e >= lo_e && m.max_e <= hi_e {
+                cache.remove_eav(m.page_id);
+                freed.push(m.page_id);
+                false
+            } else {
+                true
+            }
+        });
+        freed
+    }
 }
 
 // ============================================================================
@@ -2329,6 +2371,224 @@ impl VaeGroove {
 // Manifest (EAV + AVE + VAE block directory serialization)
 // ============================================================================
 
+// ============================================================================
+// Columnar Segments, Time-Series Epochs, Wide Groups, & Roaring Index (M4.2)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnarSegmentMeta {
+    pub aid: u32,
+    pub count: u32,
+    pub min_e: u64,
+    pub max_e: u64,
+    pub min_k: CollationKey16,
+    pub max_k: CollationKey16,
+    pub min_i64: i64,
+    pub max_i64: i64,
+    pub has_i64_bounds: bool,
+    pub page_id: u64,
+    pub byte_len: u32,
+    pub raw_bytes: u32,
+    pub codec_e: u8,
+    pub codec_v: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeEpochMeta {
+    pub epoch_id: u64,
+    pub min_ts: u64,
+    pub max_ts: u64,
+    pub min_e: u64,
+    pub max_e: u64,
+    pub row_count: u64,
+    pub col_page_id: u64,
+    pub col_byte_len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WideGroupSchema {
+    pub group_id: u32,
+    pub name: String,
+    pub attr_ids: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WideChunkMeta {
+    pub group_id: u32,
+    pub row_count: u32,
+    pub min_e: u64,
+    pub max_e: u64,
+    pub page_id: u64,
+    pub byte_len: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct RoaringAttrEntry {
+    pub by_key: HashMap<[u8; 16], (RoaringBitmap, bool)>,
+    pub overflow_eids: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct RoaringAttrIndex {
+    pub attrs: HashMap<u32, RoaringAttrEntry>,
+}
+
+impl RoaringAttrIndex {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.attrs.is_empty()
+    }
+
+    #[inline]
+    pub fn lookup_exact(&self, aid: u32, key16: &[u8; 16]) -> Option<&RoaringBitmap> {
+        let entry = self.attrs.get(&aid)?;
+        if entry.overflow_eids {
+            return None;
+        }
+        let (bm, exact) = entry.by_key.get(key16)?;
+        if *exact {
+            Some(bm)
+        } else {
+            None
+        }
+    }
+
+    pub fn apply_delta(&mut self, e: u64, aid: u32, key16: [u8; 16], key16_exact: bool, op: u8) {
+        let Some(entry) = self.attrs.get_mut(&aid) else {
+            return;
+        };
+        if e > u32::MAX as u64 {
+            entry.overflow_eids = true;
+            return;
+        }
+        let e32 = e as u32;
+        if op == OP_ASSERT {
+            let slot = entry.by_key.entry(key16).or_insert_with(|| (RoaringBitmap::new(), key16_exact));
+            slot.0.insert(e32);
+            if !key16_exact {
+                slot.1 = false;
+            }
+        } else if op == OP_RETRACT {
+            if let Some(slot) = entry.by_key.get_mut(&key16) {
+                slot.0.remove(e32);
+            }
+        }
+    }
+}
+
+pub fn encode_columnar_segment(e_vals: &[u64], v_vals: &[u64]) -> (Vec<u8>, u8, u8) {
+    debug_assert_eq!(e_vals.len(), v_vals.len());
+    let ce = encode_best_u64(e_vals);
+    let cv = encode_best_u64(v_vals);
+    let codec_e = ce.first().copied().unwrap_or(0);
+    let codec_v = cv.first().copied().unwrap_or(0);
+    let mut out = Vec::with_capacity(16 + ce.len() + cv.len() + 32);
+    out.extend_from_slice(b"SLCOL1");
+    out.push(codec_e);
+    out.push(codec_v);
+    out.extend_from_slice(&(ce.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ce);
+    out.extend_from_slice(&(cv.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cv);
+    let digest = strata::hash::blake3_hash(&out);
+    out.extend_from_slice(&digest);
+    (out, codec_e, codec_v)
+}
+
+pub fn decode_columnar_segment(src: &[u8]) -> Option<(Vec<u64>, Vec<u64>)> {
+    if src.len() < 48 {
+        return None;
+    }
+    let payload = &src[..src.len() - 32];
+    if &payload[0..6] != b"SLCOL1" {
+        return None;
+    }
+    let digest = strata::hash::blake3_hash(payload);
+    if digest != src[src.len() - 32..] {
+        return None;
+    }
+    let mut off = 8usize;
+    if off + 4 > payload.len() {
+        return None;
+    }
+    let e_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+    off += 4;
+    if off + e_len + 4 > payload.len() {
+        return None;
+    }
+    let e_col = decode_column_u64(&payload[off..off + e_len])?;
+    off += e_len;
+    let v_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+    off += 4;
+    if off + v_len != payload.len() {
+        return None;
+    }
+    let v_col = decode_column_u64(&payload[off..off + v_len])?;
+    if e_col.len() != v_col.len() {
+        return None;
+    }
+    Some((e_col, v_col))
+}
+
+pub fn encode_wide_chunk(cols: &[Vec<u64>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"SLWID1");
+    out.extend_from_slice(&(cols.len() as u32).to_le_bytes());
+    for col in cols {
+        let enc = encode_best_u64(col);
+        out.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+        out.extend_from_slice(&enc);
+    }
+    let digest = strata::hash::blake3_hash(&out);
+    out.extend_from_slice(&digest);
+    out
+}
+
+pub fn decode_wide_chunk(src: &[u8], expected_cols: usize) -> Option<Vec<Vec<u64>>> {
+    if src.len() < 42 {
+        return None;
+    }
+    let payload = &src[..src.len() - 32];
+    if &payload[0..6] != b"SLWID1" {
+        return None;
+    }
+    let digest = strata::hash::blake3_hash(payload);
+    if digest != src[src.len() - 32..] {
+        return None;
+    }
+    let n_cols = u32::from_le_bytes(payload[6..10].try_into().ok()?) as usize;
+    if n_cols != expected_cols {
+        return None;
+    }
+    let mut off = 10usize;
+    let mut out = Vec::with_capacity(n_cols);
+    let mut expected_rows: Option<usize> = None;
+    for _ in 0..n_cols {
+        if off + 4 > payload.len() {
+            return None;
+        }
+        let clen = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+        off += 4;
+        if off + clen > payload.len() {
+            return None;
+        }
+        let col = decode_column_u64(&payload[off..off + clen])?;
+        if let Some(er) = expected_rows {
+            if col.len() != er {
+                return None;
+            }
+        } else {
+            expected_rows = Some(col.len());
+        }
+        out.push(col);
+        off += clen;
+    }
+    if off != payload.len() {
+        return None;
+    }
+    Some(out)
+}
+
 #[derive(Clone, Default)]
 pub struct Manifest {
     pub eav: EavGroove,
@@ -2337,6 +2597,12 @@ pub struct Manifest {
     pub arena_chunks: Vec<ArenaChunkMeta>,
     pub free_extents: Vec<(u64, u64)>,
     pub quarantine_extents: Vec<(u64, u64)>,
+    pub columnar_segments: Vec<ColumnarSegmentMeta>,
+    pub ts_attr: Option<u32>,
+    pub ts_epoch_width: u64,
+    pub ts_epochs: Vec<TimeEpochMeta>,
+    pub wide_groups: Vec<WideGroupSchema>,
+    pub wide_chunks: Vec<WideChunkMeta>,
 }
 
 fn push_bloom(out: &mut Vec<u8>, b: Option<BlockBloom>) {
@@ -2529,6 +2795,63 @@ impl Manifest {
             out.extend_from_slice(&s.to_le_bytes());
             out.extend_from_slice(&l.to_le_bytes());
         }
+        // M4.2 tail: Columnar segments, Time epochs, Wide groups & chunks
+        out.extend_from_slice(&(self.columnar_segments.len() as u32).to_le_bytes());
+        for seg in &self.columnar_segments {
+            out.extend_from_slice(&seg.aid.to_le_bytes());
+            out.extend_from_slice(&seg.count.to_le_bytes());
+            out.extend_from_slice(&seg.min_e.to_le_bytes());
+            out.extend_from_slice(&seg.max_e.to_le_bytes());
+            out.extend_from_slice(&seg.min_k.bytes);
+            out.extend_from_slice(&seg.max_k.bytes);
+            out.extend_from_slice(&seg.min_i64.to_le_bytes());
+            out.extend_from_slice(&seg.max_i64.to_le_bytes());
+            out.push(if seg.has_i64_bounds { 1 } else { 0 });
+            out.extend_from_slice(&seg.page_id.to_le_bytes());
+            out.extend_from_slice(&seg.byte_len.to_le_bytes());
+            out.extend_from_slice(&seg.raw_bytes.to_le_bytes());
+            out.push(seg.codec_e);
+            out.push(seg.codec_v);
+        }
+        match self.ts_attr {
+            Some(aid) => {
+                out.push(1);
+                out.extend_from_slice(&aid.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&self.ts_epoch_width.to_le_bytes());
+        out.extend_from_slice(&(self.ts_epochs.len() as u32).to_le_bytes());
+        for ep in &self.ts_epochs {
+            out.extend_from_slice(&ep.epoch_id.to_le_bytes());
+            out.extend_from_slice(&ep.min_ts.to_le_bytes());
+            out.extend_from_slice(&ep.max_ts.to_le_bytes());
+            out.extend_from_slice(&ep.min_e.to_le_bytes());
+            out.extend_from_slice(&ep.max_e.to_le_bytes());
+            out.extend_from_slice(&ep.row_count.to_le_bytes());
+            out.extend_from_slice(&ep.col_page_id.to_le_bytes());
+            out.extend_from_slice(&ep.col_byte_len.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.wide_groups.len() as u32).to_le_bytes());
+        for wg in &self.wide_groups {
+            out.extend_from_slice(&wg.group_id.to_le_bytes());
+            let nb = wg.name.as_bytes();
+            out.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(&(wg.attr_ids.len() as u32).to_le_bytes());
+            for &aid in &wg.attr_ids {
+                out.extend_from_slice(&aid.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(self.wide_chunks.len() as u32).to_le_bytes());
+        for wc in &self.wide_chunks {
+            out.extend_from_slice(&wc.group_id.to_le_bytes());
+            out.extend_from_slice(&wc.row_count.to_le_bytes());
+            out.extend_from_slice(&wc.min_e.to_le_bytes());
+            out.extend_from_slice(&wc.max_e.to_le_bytes());
+            out.extend_from_slice(&wc.page_id.to_le_bytes());
+            out.extend_from_slice(&wc.byte_len.to_le_bytes());
+        }
         // Append 32-byte BLAKE3 checksum
         let digest = strata::hash::blake3_hash(&out);
         out.extend_from_slice(&digest);
@@ -2613,6 +2936,111 @@ impl Manifest {
             let s = read_u64(&mut off)?;
             let l = read_u64(&mut off)?;
             m.quarantine_extents.push((s, l));
+        }
+
+        if off < payload.len() {
+            let seg_n = read_u32(&mut off)? as usize;
+            for _ in 0..seg_n {
+                let aid = read_u32(&mut off)?;
+                let count = read_u32(&mut off)?;
+                let min_e = read_u64(&mut off)?;
+                let max_e = read_u64(&mut off)?;
+                if off + 32 > payload.len() { return None; }
+                let mut min_kb = [0u8; 16];
+                let mut max_kb = [0u8; 16];
+                min_kb.copy_from_slice(&payload[off..off + 16]);
+                max_kb.copy_from_slice(&payload[off + 16..off + 32]);
+                off += 32;
+                let min_i64 = read_u64(&mut off)? as i64;
+                let max_i64 = read_u64(&mut off)? as i64;
+                if off >= payload.len() { return None; }
+                let has_i64_bounds = payload[off] != 0;
+                off += 1;
+                let page_id = read_u64(&mut off)?;
+                let byte_len = read_u32(&mut off)?;
+                let raw_bytes = read_u32(&mut off)?;
+                if off + 2 > payload.len() { return None; }
+                let codec_e = payload[off];
+                let codec_v = payload[off + 1];
+                off += 2;
+                m.columnar_segments.push(ColumnarSegmentMeta {
+                    aid,
+                    count,
+                    min_e,
+                    max_e,
+                    min_k: CollationKey16 { bytes: min_kb },
+                    max_k: CollationKey16 { bytes: max_kb },
+                    min_i64,
+                    max_i64,
+                    has_i64_bounds,
+                    page_id,
+                    byte_len,
+                    raw_bytes,
+                    codec_e,
+                    codec_v,
+                });
+            }
+            if off >= payload.len() { return None; }
+            let has_ts = payload[off];
+            off += 1;
+            if has_ts == 1 {
+                m.ts_attr = Some(read_u32(&mut off)?);
+            } else if has_ts != 0 {
+                return None;
+            }
+            m.ts_epoch_width = read_u64(&mut off)?;
+            let ep_n = read_u32(&mut off)? as usize;
+            for _ in 0..ep_n {
+                let epoch_id = read_u64(&mut off)?;
+                let min_ts = read_u64(&mut off)?;
+                let max_ts = read_u64(&mut off)?;
+                let min_e = read_u64(&mut off)?;
+                let max_e = read_u64(&mut off)?;
+                let row_count = read_u64(&mut off)?;
+                let col_page_id = read_u64(&mut off)?;
+                let col_byte_len = read_u32(&mut off)?;
+                m.ts_epochs.push(TimeEpochMeta {
+                    epoch_id,
+                    min_ts,
+                    max_ts,
+                    min_e,
+                    max_e,
+                    row_count,
+                    col_page_id,
+                    col_byte_len,
+                });
+            }
+            let wg_n = read_u32(&mut off)? as usize;
+            for _ in 0..wg_n {
+                let group_id = read_u32(&mut off)?;
+                let nlen = read_u32(&mut off)? as usize;
+                if off + nlen > payload.len() { return None; }
+                let name = String::from_utf8(payload[off..off + nlen].to_vec()).ok()?;
+                off += nlen;
+                let alen = read_u32(&mut off)? as usize;
+                let mut attr_ids = Vec::with_capacity(alen);
+                for _ in 0..alen {
+                    attr_ids.push(read_u32(&mut off)?);
+                }
+                m.wide_groups.push(WideGroupSchema { group_id, name, attr_ids });
+            }
+            let wc_n = read_u32(&mut off)? as usize;
+            for _ in 0..wc_n {
+                let group_id = read_u32(&mut off)?;
+                let row_count = read_u32(&mut off)?;
+                let min_e = read_u64(&mut off)?;
+                let max_e = read_u64(&mut off)?;
+                let page_id = read_u64(&mut off)?;
+                let byte_len = read_u32(&mut off)?;
+                m.wide_chunks.push(WideChunkMeta {
+                    group_id,
+                    row_count,
+                    min_e,
+                    max_e,
+                    page_id,
+                    byte_len,
+                });
+            }
         }
 
         if off != payload.len() {

@@ -278,7 +278,7 @@ fn main() {
     };
     println!("retract-5 (20k entity retracts->commit): {}", fmt_ms(retract_only_ms));
 
-    let db = load_people(&people);
+    let mut db = load_people(&people);
 
     // Queries: measure BOTH uncached `db.query(...)` (full plan+exec like Datalevin cache?=false)
     // AND `PreparedQuery::execute(...)` (reusing QueryPlan + QueryScratch)
@@ -404,4 +404,52 @@ fn main() {
     run_rule("rules-long-10x3", &load_long_db(10, 3));
     run_rule("rules-long-30x3", &load_long_db(30, 3));
     run_rule("rules-long-30x5", &load_long_db(30, 5));
+
+    // M4: Roaring Bitmap Index on low-cardinality `:sex` & Columnar Compression + Zone-Map Scan
+    let enabled_roaring = db.auto_tune_roaring(64, 100).unwrap();
+    println!("auto_tune_roaring enabled attrs: {:?}", enabled_roaring);
+    let run_roaring = |label: &str, q: &Query| {
+        let pq = db.prepare(q);
+        let mut scratch = slate::query::QueryScratch::new();
+        let (s, r) = pq.execute(&db, &[], &mut scratch).unwrap();
+        let cnt = s.vec_len(r).unwrap_or(0);
+        let ms = bench_median_ms(200, 1000, 10, || {
+            let res = pq.execute(&db, &[], &mut scratch).unwrap();
+            std::hint::black_box(res.1.val.raw);
+        });
+        println!("{:<14} (hits={:<6}): query={:<10}", label, cnt, fmt_ms(ms));
+    };
+    run_roaring("q3-roaring", &q3);
+    run_roaring("q4-roaring", &q4);
+
+    let t_col = Instant::now();
+    let segs = db.compact_columnar().unwrap();
+    let col_ms = t_col.elapsed().as_secs_f64() * 1000.0;
+    let (_, age_rows, age_comp, age_raw) = db.columnar_stats(":age");
+    let (_, sex_rows, sex_comp, sex_raw) = db.columnar_stats(":sex");
+    println!(
+        "compact_columnar ({} segs) in {} | :age {} rows {} -> {} bytes ({:.1}x) | :sex {} rows {} -> {} bytes ({:.1}x)",
+        segs,
+        fmt_ms(col_ms),
+        age_rows,
+        age_raw,
+        age_comp,
+        age_raw as f64 / (age_comp.max(1) as f64),
+        sex_rows,
+        sex_raw,
+        sex_comp,
+        sex_raw as f64 / (sex_comp.max(1) as f64),
+    );
+    let ms_zm = bench_median_ms(200, 1000, 10, || {
+        let (hits, scanned, pruned) = db.scan_attr_columnar_i64(":age", 40, 42).unwrap();
+        std::hint::black_box((hits.len(), scanned, pruned));
+    });
+    let (zm_hits, zm_scanned, zm_pruned) = db.scan_attr_columnar_i64(":age", 40, 42).unwrap();
+    println!(
+        "columnar-zm    (hits={:<6}, scanned={}, pruned={}): {}",
+        zm_hits.len(),
+        zm_scanned,
+        zm_pruned,
+        fmt_ms(ms_zm),
+    );
 }

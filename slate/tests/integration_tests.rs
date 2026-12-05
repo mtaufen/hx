@@ -2,6 +2,12 @@ use slate::block::PAGE_SIZE;
 use slate::query_ast::{
     Bind, FindExpr, OrderDir, PredOp, Query, QueryVal, RuleDef, RuleSet, Term, Var, WhereClause,
 };
+use slate::column::{
+    CODEC_DELTA_DOD, CODEC_DICT_RLE, CODEC_FOR_BITPACK, CODEC_GORILLA_XOR, decode_column_u64,
+    encode_best_u64, encode_dict_rle_u64, encode_dod_u64, encode_for_u64, encode_gorilla_u64,
+    encode_raw_u64, zigzag_decode, zigzag_encode,
+};
+use slate::roaring::RoaringBitmap;
 use slate::schema::{AttrSchema, Cardinality, UniqueMode, ValueType};
 use slate::storage::{FaultySimStorage, FileStorage, Storage};
 use slate::{EntityArg, PullSpec, QueryScratch, SlateDb, SlateError, TxBuilder, TxVal};
@@ -865,3 +871,187 @@ fn test_bloom_64kb_extents_and_adaptive_ave_telemetry() {
     assert_eq!(sp2.read_i64(rp2).unwrap(), 2500);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn test_columnar_codecs_zone_maps_and_wide_groups() {
+    // 1. Direct codec round-trips & compression ratios
+    assert_eq!(zigzag_decode(zigzag_encode(0)), 0);
+    assert_eq!(zigzag_decode(zigzag_encode(-1)), -1);
+    assert_eq!(zigzag_decode(zigzag_encode(i64::MIN)), i64::MIN);
+    assert_eq!(zigzag_decode(zigzag_encode(i64::MAX)), i64::MAX);
+
+    let monotonic_ts: Vec<u64> = (0..10_000u64).map(|i| 1_700_000_000_000 + i * 1000).collect();
+    let dod = encode_dod_u64(&monotonic_ts);
+    assert_eq!(dod[0], CODEC_DELTA_DOD);
+    assert!(dod.len() < monotonic_ts.len() * 8 / 6, "DoD len={}", dod.len());
+    assert_eq!(decode_column_u64(&dod).unwrap(), monotonic_ts);
+
+    let narrow_ints: Vec<u64> = (0..10_000u64).map(|i| 500 + (i % 64)).collect();
+    let for_b = encode_for_u64(&narrow_ints);
+    assert_eq!(for_b[0], CODEC_FOR_BITPACK);
+    assert!(for_b.len() < narrow_ints.len() * 8 / 8, "FOR len={}", for_b.len());
+    assert_eq!(decode_column_u64(&for_b).unwrap(), narrow_ints);
+
+    let f64_series: Vec<u64> = (0..2_000usize)
+        .map(|i| {
+            let v = if i % 4 == 0 { 42.5 + (i as f64) * 0.001 } else { 42.5 };
+            v.to_bits()
+        })
+        .collect();
+    let gor = encode_gorilla_u64(&f64_series);
+    assert_eq!(gor[0], CODEC_GORILLA_XOR);
+    assert!(gor.len() < f64_series.len() * 8 / 2, "Gorilla len={}", gor.len());
+    assert_eq!(decode_column_u64(&gor).unwrap(), f64_series);
+
+    let low_card: Vec<u64> = (0..10_000u64).map(|i| (i / 100) % 4).collect();
+    let drle = encode_dict_rle_u64(&low_card).unwrap();
+    assert_eq!(drle[0], CODEC_DICT_RLE);
+    assert!(drle.len() < 1000, "Dict+RLE len={}", drle.len());
+    assert_eq!(decode_column_u64(&drle).unwrap(), low_card);
+
+    let raw = encode_raw_u64(&[0, 1, u64::MAX, i64::MIN as u64]);
+    assert_eq!(decode_column_u64(&raw).unwrap(), vec![0, 1, u64::MAX, i64::MIN as u64]);
+    assert_eq!(decode_column_u64(&encode_best_u64(&monotonic_ts)).unwrap(), monotonic_ts);
+
+    // 2. Database columnar compression, Value Zone Maps, & Wide Groups + FileStorage persistence
+    use slate::tx::TypedTxBatch;
+    let path = std::env::temp_dir().join("slate_test_m4_columnar.db");
+    let _ = std::fs::remove_file(&path);
+    let storage = FileStorage::open(&path).unwrap();
+    let mut db = SlateDb::open(storage).unwrap();
+
+    db.define_attr(":m/ts", AttrSchema::new(ValueType::Int)).unwrap();
+    db.define_attr(":m/val", AttrSchema::new(ValueType::Int)).unwrap();
+    db.define_attr(":m/tag", AttrSchema::new(ValueType::Str)).unwrap();
+    let h_ts = db.attr_handle(":m/ts").unwrap();
+    let h_val = db.attr_handle(":m/val").unwrap();
+    let h_tag = db.attr_handle(":m/tag").unwrap();
+
+    for chunk_start in (0..2500u64).step_by(500) {
+        let mut batch = TypedTxBatch::new_fresh(1500, 8192);
+        for i in chunk_start..chunk_start + 500 {
+            let eid = db.alloc_eid();
+            batch.assert_i64(eid, h_ts, 10_000 + (i as i64) * 10);
+            batch.assert_i64(eid, h_val, (i as i64) * 2);
+            batch.assert_str(eid, h_tag, if i % 2 == 0 { "prod" } else { "staging" });
+        }
+        db.transact_typed(&batch).unwrap();
+    }
+
+    let wg_id = db.define_wide_group("metrics", &[":m/ts", ":m/val", ":m/tag"]).unwrap();
+    assert_eq!(wg_id, 0);
+    let n_segs = db.compact_columnar().unwrap();
+    assert!(n_segs >= 3);
+    let n_wide = db.compact_wide_groups().unwrap();
+    assert_eq!(n_wide, 1);
+
+    let (segs, rows, comp_b, raw_b) = db.columnar_stats(":m/ts");
+    assert_eq!(segs, 1);
+    assert_eq!(rows, 2500);
+    assert!(comp_b * 3 < raw_b, "comp={} raw={}", comp_b, raw_b);
+
+    let (hits, scanned, _pruned) = db.scan_attr_columnar_i64(":m/val", 4900, 4998).unwrap();
+    assert_eq!(scanned, 1);
+    assert_eq!(hits.len(), 50);
+    assert_eq!(hits[0].1, 4900);
+    assert_eq!(hits[49].1, 4998);
+
+    // Out-of-bounds range should be pruned 100% by Value Zone Maps!
+    let (empty_hits, scanned2, pruned2) = db.scan_attr_columnar_i64(":m/val", 99_999, 100_000).unwrap();
+    assert!(empty_hits.is_empty());
+    assert_eq!(scanned2, 0);
+    assert_eq!(pruned2, 1);
+
+    let wide_rows = db.scan_wide_group("metrics").unwrap();
+    assert_eq!(wide_rows.len(), 2500);
+
+    db.verify_all_checksums().unwrap();
+    drop(db);
+
+    // Reopen and verify columnar + wide chunks survive Manifest persistence
+    let storage2 = FileStorage::open(&path).unwrap();
+    let db2 = SlateDb::open(storage2).unwrap();
+    db2.verify_all_checksums().unwrap();
+    let (hits2, _, _) = db2.scan_attr_columnar_i64(":m/val", 4900, 4998).unwrap();
+    assert_eq!(hits2.len(), 50);
+    assert_eq!(db2.scan_wide_group("metrics").unwrap().len(), 2500);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_roaring_bitmap_index_and_time_series_drop_older_than() {
+    // 1. RoaringBitmap array -> bitmap promotion, intersect, remove
+    let mut r1 = RoaringBitmap::new();
+    let mut r2 = RoaringBitmap::new();
+    for i in 0..5000u32 {
+        r1.insert(i * 2);
+        if i < 2000 {
+            r2.insert(i * 4);
+        }
+    }
+    assert!(r1.contains(8000));
+    assert!(!r1.contains(8001));
+    assert_eq!(r1.cardinality(), 5000);
+    let r_and = r1.intersect(&r2);
+    assert_eq!(r_and.cardinality(), 2000);
+    assert!(r1.remove(8000));
+    assert!(!r1.contains(8000));
+    assert_eq!(r1.cardinality(), 4999);
+
+    // 2. End-to-end Roaring query execution + live updates + Time-Series drop_older_than
+    use slate::tx::{TxBuilder, TypedTxBatch};
+    let mut db = SlateDb::open_in_memory().unwrap();
+    db.define_attr(":u/name", AttrSchema::new(ValueType::Str)).unwrap();
+    db.define_attr(":u/sex", AttrSchema::new(ValueType::Str)).unwrap();
+    db.define_attr(":u/ts", AttrSchema::new(ValueType::Int)).unwrap();
+    let h_name = db.attr_handle(":u/name").unwrap();
+    let h_sex = db.attr_handle(":u/sex").unwrap();
+    let h_ts = db.attr_handle(":u/ts").unwrap();
+    db.enable_time_partitioning(":u/ts", 1000).unwrap();
+
+    let mut batch = TypedTxBatch::new_fresh(3000, 16384);
+    for i in 0..1000u64 {
+        let eid = db.alloc_eid();
+        batch.assert_str(eid, h_name, if i % 4 == 0 { "Ivan" } else { "Petr" });
+        batch.assert_str(eid, h_sex, if i % 2 == 0 { "male" } else { "female" });
+        batch.assert_i64(eid, h_ts, (i as i64) * 5); // ts: 0..4995 across epochs 0..4
+    }
+    db.transact_typed(&batch).unwrap();
+    db.compact_columnar().unwrap();
+
+    // Baseline query without Roaring
+    let q_ivan_male = Query::find_rel(vec![FindExpr::Var(Var(0))])
+        .where_pat(Term::var(0), ":u/name", Term::val("Ivan"))
+        .where_pat(Term::var(0), ":u/sex", Term::val("male"));
+    let (s0, r0) = db.query(&q_ivan_male, &[]).unwrap();
+    let base_cnt = s0.vec_len(r0).unwrap();
+    assert_eq!(base_cnt, 250);
+
+    // Enable auto-tuned Roaring index for low-cardinality `:u/sex`
+    let enabled = db.auto_tune_roaring(16, 100).unwrap();
+    assert!(enabled.contains(&h_sex.0));
+    let (s1, r1) = db.query(&q_ivan_male, &[]).unwrap();
+    assert_eq!(s1.vec_len(r1).unwrap(), 250);
+
+    // Live overwrite & retract keep Roaring 100% consistent!
+    let eid_flip = 2u64; // i=1 was ("Petr", "female", ts=5)
+    db.transact(
+        TxBuilder::new()
+            .assert(EntityArg::Id(eid_flip), ":u/name", "Ivan")
+            .assert(EntityArg::Id(eid_flip), ":u/sex", "female"),
+    ).unwrap();
+    // Flip eid 2 from female -> male (now matches!)
+    db.transact(TxBuilder::new().assert(EntityArg::Id(eid_flip), ":u/sex", "male")).unwrap();
+    let (s2, r2) = db.query(&q_ivan_male, &[]).unwrap();
+    assert_eq!(s2.vec_len(r2).unwrap(), 251);
+
+    // Drop epochs older than ts=2000 (epochs 0 and 1: ts 0..1995 => 400 entities)
+    let dropped = db.drop_older_than(2000).unwrap();
+    assert_eq!(dropped, 400);
+    db.verify_all_checksums().unwrap();
+
+    let (s3, r3) = db.query(&q_ivan_male, &[]).unwrap();
+    // Entities 1..=400 (100 original Ivan+male + eid 2) are all dropped => 251 - 101 = 150!
+    assert_eq!(s3.vec_len(r3).unwrap(), 150);
+}
+

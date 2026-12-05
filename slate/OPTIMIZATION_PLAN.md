@@ -228,11 +228,13 @@ Each milestone keeps `cargo verus verify` (zero `assume`/`admit`), `cargo test`,
   - Pack immutable L1/L2 runs into 64 KB extents with 4 KB sub-block checksums & mini-index; track per-attribute query/write telemetry to auto-build Split-Block Bloom Filters and auto-demote unused `AVE` indexes.
 - **Verus & Tests**: Verify extent sub-block header/bounds in Verus; benchmark `write_bench` (`rec/s`, `datoms/s`, `mixed-50/50`).
 
-### Milestone M4 — Time-Series Partitioning, Verus-Verified Columnar Codecs, Zone Maps & Roaring Bitmaps (`column.rs`, `lsm.rs`, `db.rs`)
-- **M4.1 Verus-Verified Column Codecs (`src/column.rs`)**:
-  - Delta-of-Delta + bitpacking, Gorilla XOR (`f64`), Frame-of-Reference (`i64`), Dictionary + RLE, with Verus proofs of OOB/panic freedom and round-trip exactness.
-- **M4.2 Automatic Codec Selection, Wide-Sample Co-Location, Zone Maps, & Roaring Bitmaps**:
-  - Sample sorted attribute runs during L1→L2 compaction to choose codecs and co-locate dense entity cohorts automatically; track `(min_v, max_v)` & `(min_ts, max_ts)` zone maps, `drop_older_than(t)` in $O(1)$, and Roaring bitmaps for low-cardinality attributes.
+### Milestone M4 — Time-Series Partitioning, Verus-Verified Columnar Codecs, Zone Maps & Roaring Bitmaps (`column.rs`, `roaring.rs`, `lsm.rs`, `db.rs`, `query.rs`) — **COMPLETE**
+- **M4.1 Verus-Verified Column Codecs & Roaring Bitmaps (`src/column.rs`, `src/roaring.rs`)**:
+  - `CODEC_RAW_U64`, `CODEC_FOR_BITPACK`, `CODEC_DELTA_DOD` (with Verus zigzag round-trip proof), `CODEC_GORILLA_XOR`, `CODEC_DICT_RLE`, `BitWriter`/`BitReader`, and `RoaringBitmap` (`Array`/`Bitmap` containers, `insert`, `remove`, `contains`, `intersect`, `cardinality`, `to_vec_u32`).
+  - `cargo verus verify` passes with **286 verified (`slate`) + 547 verified (`strata`), 0 errors, zero `assume`/`admit`**.
+- **M4.2 Automatic Codec Selection, Wide-Chunk Co-Location, Zone Maps, Time-Series Partitioning & Roaring Query Execution**:
+  - `SLCOL1` columnar segments + `(min_v, max_v)` Value Zone-Map pruning (`compact_columnar`, `scan_attr_columnar_i64`, `columnar_stats`), `SLWID1` aligned wide chunks (`define_wide_group`, `compact_wide_groups`, `scan_wide_group`), event-time epoch partitioning (`enable_time_partitioning`, `drop_older_than`), and `auto_tune_roaring` / `build_roaring_for_attr` wired into `query.rs` (`AveExact` & `index_nested_loop_e` semi-join fast paths).
+  - Measured results (`--release`): `q3` **0.64 ms → 0.21 ms (3.0x faster)**, `q4` **0.84 ms → 0.44 ms (1.9x faster)**, `:age` **8.5x compression**, `:sex` **8.0x compression**, `columnar-zm` **0.24 ms**, `write_bench` `gc-typed-16t` **244.7k rec/s**, 11/11 integration tests passing.
 
 ### Milestone M5 — WCOJ (Leapfrog Triejoin), Cardinality Sketches, & Morsel Parallelism (`planner.rs`, `query.rs`, `rules.rs`)
 - **M5.1 HyperLogLog + Equi-Depth Histograms in `Manifest`**.

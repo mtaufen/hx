@@ -1,6 +1,7 @@
 pub mod arena_log;
 pub mod block;
 pub mod collation;
+pub mod column;
 pub mod db;
 pub mod group_commit;
 pub mod lsm;
@@ -8,6 +9,7 @@ pub mod planner;
 pub mod pull;
 pub mod query;
 pub mod query_ast;
+pub mod roaring;
 pub mod rules;
 pub mod schema;
 pub mod storage;
