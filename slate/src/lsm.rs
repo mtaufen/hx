@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use crate::block::{
     AveBlock, AveEntry, BlockBloom, CAP_AVE, CAP_EAV, CAP_VAE, EXTENT_MAX_PAGES, EavBlock,
@@ -10,6 +10,7 @@ use crate::block::{
 use crate::collation::{CollationKey16, cmp_key16};
 use crate::column::{decode_column_u64, encode_best_u64};
 use crate::roaring::RoaringBitmap;
+use crate::sketch::{AttrSketch, EquiDepthHist, HLL_M, HLL_MAX_RHO, HyperLogLog64, MAX_HIST_BUCKETS};
 use crate::storage::{Storage, StorageError};
 
 pub const L0_COMPACT_TRIGGER: usize = 4;
@@ -2603,6 +2604,7 @@ pub struct Manifest {
     pub ts_epochs: Vec<TimeEpochMeta>,
     pub wide_groups: Vec<WideGroupSchema>,
     pub wide_chunks: Vec<WideChunkMeta>,
+    pub sketches: BTreeMap<u32, AttrSketch>,
 }
 
 fn push_bloom(out: &mut Vec<u8>, b: Option<BlockBloom>) {
@@ -2852,6 +2854,29 @@ impl Manifest {
             out.extend_from_slice(&wc.page_id.to_le_bytes());
             out.extend_from_slice(&wc.byte_len.to_le_bytes());
         }
+        // M5.1 tail: HyperLogLog + EquiDepthHist sketches (`SLSKH1` magic guard)
+        if !self.sketches.is_empty() {
+            out.extend_from_slice(b"SLSKH1");
+            out.extend_from_slice(&(self.sketches.len() as u32).to_le_bytes());
+            for (&aid, sk) in &self.sketches {
+                out.extend_from_slice(&aid.to_le_bytes());
+                out.extend_from_slice(&sk.total_rows.to_le_bytes());
+                for i in 0..HLL_M {
+                    out.push(*sk.hll_e.regs.get(i).unwrap_or(&0));
+                }
+                for i in 0..HLL_M {
+                    out.push(*sk.hll_v.regs.get(i).unwrap_or(&0));
+                }
+                out.extend_from_slice(&sk.hist_v.lo_bound);
+                let nb = sk.hist_v.counts.len().min(MAX_HIST_BUCKETS);
+                out.push(nb as u8);
+                for i in 0..nb {
+                    out.extend_from_slice(&sk.hist_v.hi_bounds[i]);
+                    out.extend_from_slice(&sk.hist_v.counts[i].to_le_bytes());
+                }
+                out.extend_from_slice(&sk.hist_v.total_rows.to_le_bytes());
+            }
+        }
         // Append 32-byte BLAKE3 checksum
         let digest = strata::hash::blake3_hash(&out);
         out.extend_from_slice(&digest);
@@ -3040,6 +3065,58 @@ impl Manifest {
                     page_id,
                     byte_len,
                 });
+            }
+            if off + 6 <= payload.len() && &payload[off..off + 6] == b"SLSKH1" {
+                off += 6;
+                let sk_n = read_u32(&mut off)? as usize;
+                for _ in 0..sk_n {
+                    let aid = read_u32(&mut off)?;
+                    let total_rows = read_u64(&mut off)?;
+                    if off + HLL_M * 2 + 17 > payload.len() { return None; }
+                    let mut regs_e = Vec::with_capacity(HLL_M);
+                    for j in 0..HLL_M {
+                        regs_e.push(payload[off + j].min(HLL_MAX_RHO));
+                    }
+                    off += HLL_M;
+                    let mut regs_v = Vec::with_capacity(HLL_M);
+                    for j in 0..HLL_M {
+                        regs_v.push(payload[off + j].min(HLL_MAX_RHO));
+                    }
+                    off += HLL_M;
+                    let mut lo_bound = [0u8; 16];
+                    lo_bound.copy_from_slice(&payload[off..off + 16]);
+                    off += 16;
+                    let nb = payload[off] as usize;
+                    off += 1;
+                    if nb > MAX_HIST_BUCKETS || off + nb * 24 + 8 > payload.len() {
+                        return None;
+                    }
+                    let mut hi_bounds = Vec::with_capacity(nb);
+                    let mut counts = Vec::with_capacity(nb);
+                    for _ in 0..nb {
+                        let mut hb = [0u8; 16];
+                        hb.copy_from_slice(&payload[off..off + 16]);
+                        off += 16;
+                        let cnt = read_u64(&mut off)?;
+                        hi_bounds.push(hb);
+                        counts.push(cnt);
+                    }
+                    let hist_total = read_u64(&mut off)?;
+                    m.sketches.insert(
+                        aid,
+                        AttrSketch {
+                            hll_e: HyperLogLog64 { regs: regs_e },
+                            hll_v: HyperLogLog64 { regs: regs_v },
+                            hist_v: EquiDepthHist {
+                                lo_bound,
+                                hi_bounds,
+                                counts,
+                                total_rows: hist_total,
+                            },
+                            total_rows,
+                        },
+                    );
+                }
             }
         }
 

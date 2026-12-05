@@ -261,8 +261,37 @@ pub fn collect_clause_vars(c: &WhereClause, out: &mut Vec<Var>) {
     }
 }
 
-/// Cost-based greedy query planner using Manifest `(min, max, count)` statistics
-/// and predicate push-down to AVE range scans.
+fn est_attr_eq(manifest: &Manifest, aid: u32, k: &CollationKey16) -> u64 {
+    let block_est = manifest.ave.estimate_range(aid, k, k).max(1);
+    if let Some(sk) = manifest.sketches.get(&aid) {
+        let sk_est = sk.estimate_eq_v().max(1);
+        sk_est.min(block_est)
+    } else {
+        block_est
+    }
+}
+
+fn est_attr_range(manifest: &Manifest, aid: u32, lo: &CollationKey16, hi: &CollationKey16) -> u64 {
+    let block_est = manifest.ave.estimate_range(aid, lo, hi).max(1);
+    if let Some(sk) = manifest.sketches.get(&aid) {
+        let sk_est = sk.estimate_range_v(&lo.bytes, &hi.bytes).max(1);
+        sk_est.min(block_est)
+    } else {
+        block_est
+    }
+}
+
+fn est_attr_total(manifest: &Manifest, aid: u32) -> u64 {
+    if let Some(sk) = manifest.sketches.get(&aid) {
+        if sk.total_rows > 0 {
+            return sk.total_rows;
+        }
+    }
+    manifest.ave.estimate_range(aid, &zero_key16(0), &max_key16(255)).max(1)
+}
+
+/// Cost-based greedy query planner using Manifest `(min, max, count)` statistics,
+/// HyperLogLog + EquiDepthHist sketches, and predicate push-down to AVE range scans.
 pub fn plan_clauses(
     clauses: &[WhereClause],
     initially_bound: &HashSet<Var>,
@@ -380,7 +409,7 @@ pub fn plan_clauses(
                     let (choice, est) = if let (Some(aid), Term::Const(qv)) = (aid_opt, v) {
                         if !noindex {
                             if let Some(k) = query_val_to_key16(qv) {
-                                let est = manifest.ave.estimate_range(aid, &k, &k).max(1);
+                                let est = est_attr_eq(manifest, aid, &k);
                                 if e_bound {
                                     (IndexChoice::EavPoint, 1)
                                 } else {
@@ -389,7 +418,7 @@ pub fn plan_clauses(
                             } else if e_bound {
                                 (IndexChoice::EavPoint, 1)
                             } else {
-                                (IndexChoice::AveAttr, manifest.ave.estimate_range(aid, &zero_key16(0), &max_key16(255)).max(1))
+                                (IndexChoice::AveAttr, est_attr_total(manifest, aid))
                             }
                         } else if e_bound {
                             (IndexChoice::EavPoint, 1)
@@ -413,16 +442,21 @@ pub fn plan_clauses(
                         };
                         (IndexChoice::VaeRef, v_est)
                     } else if let (Some(aid), Some(rh)) = (aid_opt, &range_hint) {
-                        let est = (manifest.ave.estimate_range(aid, &rh.lo_k, &rh.hi_k) / 2).max(2);
+                        let est = est_attr_range(manifest, aid, &rh.lo_k, &rh.hi_k).max(2);
                         (IndexChoice::AveRange, est)
                     } else if aid_opt.is_some() && v_bound && !noindex {
-                        let est = (manifest.ave.estimate_range(aid_opt.unwrap(), &zero_key16(0), &max_key16(255)) / 8).max(2);
+                        let aid = aid_opt.unwrap();
+                        let est = manifest
+                            .sketches
+                            .get(&aid)
+                            .map(|sk| sk.estimate_eq_v().max(2))
+                            .unwrap_or_else(|| (est_attr_total(manifest, aid) / 8).max(2));
                         (IndexChoice::AveExact, est)
                     } else if e_bound {
                         (IndexChoice::EavEntity, 8)
                     } else if let Some(aid) = aid_opt {
                         if !noindex {
-                            let est = manifest.ave.estimate_range(aid, &zero_key16(0), &max_key16(255)).max(4);
+                            let est = est_attr_total(manifest, aid).max(4);
                             (IndexChoice::AveAttr, est)
                         } else {
                             (IndexChoice::FullScan, manifest.eav.total_assert_est().max(10))

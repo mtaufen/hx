@@ -1055,3 +1055,101 @@ fn test_roaring_bitmap_index_and_time_series_drop_older_than() {
     assert_eq!(s3.vec_len(r3).unwrap(), 150);
 }
 
+#[test]
+fn test_sketches_wcoj_triangles_and_morsel_parallelism() {
+    use slate::collation::encode_i64_key16;
+    use slate::tx::TypedTxBatch;
+
+    let tmp_dir = std::env::temp_dir().join(format!("slate_m5_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("db.slate");
+
+    // 1. HLL + EquiDepthHist persistence + Morsel-parallel 2500-entity join
+    {
+        let mut db = SlateDb::open(FileStorage::open(&db_path).unwrap()).unwrap();
+        db.define_attr(":g/tag", AttrSchema::new(ValueType::Str)).unwrap();
+        db.define_attr(":g/score", AttrSchema::new(ValueType::Int)).unwrap();
+        let mut follows = AttrSchema::new(ValueType::Ref);
+        follows.cardinality = Cardinality::Many;
+        db.define_attr(":g/follows", follows).unwrap();
+
+        let h_tag = db.attr_handle(":g/tag").unwrap();
+        let h_score = db.attr_handle(":g/score").unwrap();
+        let h_fol = db.attr_handle(":g/follows").unwrap();
+
+        let mut batch = TypedTxBatch::new_fresh(10_000, 128 * 1024);
+        let n_nodes = 2500u64;
+        for i in 1..=n_nodes {
+            let eid = db.alloc_eid();
+            assert_eq!(eid, i);
+            batch.assert_str(eid, h_tag, if i % 5 == 0 { "hub" } else { "leaf" });
+            batch.assert_i64(eid, h_score, (i as i64) * 10);
+        }
+        // Build 10 disjoint triangles (e.g. nodes 1->2->3 & 1->3) + long paths across 2500 nodes
+        for t in 0..10u64 {
+            let a = 1 + t * 3;
+            let b = a + 1;
+            let c = a + 2;
+            batch.assert_ref(a, h_fol, b);
+            batch.assert_ref(b, h_fol, c);
+            batch.assert_ref(a, h_fol, c);
+        }
+        // Extra non-triangle edges to test WCOJ pruning + morsel parallelism
+        for i in 100..=2400u64 {
+            batch.assert_ref(i, h_fol, i + 1);
+        }
+        db.transact_typed(&batch).unwrap();
+
+        let sk_cnt = db.build_sketches().unwrap();
+        assert_eq!(sk_cnt, 3);
+        let sk_score = db.attr_sketch(":g/score").unwrap();
+        assert_eq!(sk_score.total_rows, 2500);
+        let ndv_score = sk_score.hll_v.estimate_ndv();
+        assert!(ndv_score >= 1600 && ndv_score <= 3600, "unexpected HLL NDV: {ndv_score}");
+        let lo_k = encode_i64_key16(5000);
+        let hi_k = encode_i64_key16(15000);
+        let est_rng = sk_score.estimate_range_v(&lo_k.bytes, &hi_k.bytes);
+        assert!(est_rng >= 700 && est_rng <= 1400, "unexpected hist est: {est_rng}");
+
+        // Triangle query (triggers WCOJ Leapfrog Triejoin!)
+        let q_tri = Query::find_rel(vec![
+            FindExpr::Var(Var(0)),
+            FindExpr::Var(Var(1)),
+            FindExpr::Var(Var(2)),
+        ])
+        .where_pat(Term::var(0), ":g/follows", Term::var(1))
+        .where_pat(Term::var(1), ":g/follows", Term::var(2))
+        .where_pat(Term::var(0), ":g/follows", Term::var(2));
+        let (st, rt) = db.query(&q_tri, &[]).unwrap();
+        assert_eq!(st.vec_len(rt).unwrap(), 10);
+
+        // Morsel-parallel 2-hop join across > 2048 rows
+        let q_morsel = Query::find_rel(vec![FindExpr::Var(Var(0)), FindExpr::Var(Var(1))])
+            .where_pat(Term::var(0), ":g/score", Term::var(2))
+            .where_pat(Term::var(0), ":g/tag", Term::var(1));
+        let (sm, rm) = db.query(&q_morsel, &[]).unwrap();
+        assert_eq!(sm.vec_len(rm).unwrap(), 2500);
+    }
+
+    // 2. Reopen file and confirm persisted SLSKH1 sketches + WCOJ still match
+    {
+        let db2 = SlateDb::open(FileStorage::open(&db_path).unwrap()).unwrap();
+        db2.verify_all_checksums().unwrap();
+        let sk_score = db2.attr_sketch(":g/score").unwrap();
+        assert_eq!(sk_score.total_rows, 2500);
+        let q_tri = Query::find_rel(vec![
+            FindExpr::Var(Var(0)),
+            FindExpr::Var(Var(1)),
+            FindExpr::Var(Var(2)),
+        ])
+        .where_pat(Term::var(0), ":g/follows", Term::var(1))
+        .where_pat(Term::var(1), ":g/follows", Term::var(2))
+        .where_pat(Term::var(0), ":g/follows", Term::var(2));
+        let (st, rt) = db2.query(&q_tri, &[]).unwrap();
+        assert_eq!(st.vec_len(rt).unwrap(), 10);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+

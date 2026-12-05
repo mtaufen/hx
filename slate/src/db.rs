@@ -841,8 +841,62 @@ impl<S: Storage> SlateDb<S> {
         }
         let seg_count = new_segs.len();
         self.manifest.columnar_segments = new_segs;
+        self.rebuild_sketches_in_memory()?;
         self.persist_manifest_and_superblock(alloc)?;
         Ok(seg_count)
+    }
+
+    fn rebuild_sketches_in_memory(&mut self) -> Result<(), SlateError> {
+        use crate::sketch::{AttrSketch, EquiDepthHist, HyperLogLog64};
+        let mut by_attr: HashMap<u32, (HyperLogLog64, HyperLogLog64, Vec<[u8; 16]>, u64)> =
+            HashMap::new();
+        let all_eav = self.manifest.eav.scan_all_live(&self.storage, &self.cache)?;
+        for ent in all_eav {
+            let k = val64_to_key16(&self.store.arena, 0, Val64 { raw: ent.v });
+            let slot = by_attr
+                .entry(ent.a)
+                .or_insert_with(|| (HyperLogLog64::new(), HyperLogLog64::new(), Vec::new(), 0));
+            slot.0.observe_u64(ent.e);
+            slot.1.observe_bytes(&k.bytes);
+            slot.2.push(k.bytes);
+            slot.3 += 1;
+        }
+        let mut new_sketches = std::collections::BTreeMap::new();
+        for (aid, (hll_e, hll_v, mut keys, total_rows)) in by_attr {
+            keys.sort_unstable();
+            let hist_v = EquiDepthHist::build_from_sorted(&keys);
+            new_sketches.insert(
+                aid,
+                AttrSketch {
+                    hll_e,
+                    hll_v,
+                    hist_v,
+                    total_rows,
+                },
+            );
+        }
+        self.manifest.sketches = new_sketches;
+        Ok(())
+    }
+
+    /// Build HyperLogLog + EquiDepthHist cardinality sketches for all attributes
+    /// and persist them in `Manifest` (`SLSKH1`).
+    pub fn build_sketches(&mut self) -> Result<usize, SlateError> {
+        self.rebuild_sketches_in_memory()?;
+        let min_data = self.superblock.first_data_page();
+        let alloc = PageAlloc::new(
+            self.superblock.next_page,
+            min_data,
+            std::mem::take(&mut self.manifest.free_extents),
+        );
+        let n = self.manifest.sketches.len();
+        self.persist_manifest_and_superblock(alloc)?;
+        Ok(n)
+    }
+
+    pub fn attr_sketch(&self, attr: &str) -> Option<&crate::sketch::AttrSketch> {
+        let aid = self.attr_id(attr)?;
+        self.manifest.sketches.get(&aid)
     }
 
     /// Vectorized columnar range scan with Value Zone-Map pruning (`min_i64`/`max_i64`).
@@ -1251,6 +1305,18 @@ impl<S: Storage> SlateDb<S> {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+        if !self.manifest.sketches.is_empty() {
+            for ent in &eav {
+                if ent.op == OP_ASSERT {
+                    if let Some(sk) = self.manifest.sketches.get_mut(&ent.a) {
+                        let k = val64_to_key16(&self.store.arena, 0, Val64 { raw: ent.v });
+                        sk.hll_e.observe_u64(ent.e);
+                        sk.hll_v.observe_bytes(&k.bytes);
+                        sk.total_rows = sk.total_rows.saturating_add(1);
                     }
                 }
             }

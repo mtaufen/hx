@@ -495,7 +495,7 @@ fn arena_b_cmp_ok_fast(
     false
 }
 
-fn vals_equal_with_const<S: Storage>(
+pub(crate) fn vals_equal_with_const<S: Storage>(
     view: &DbView<'_, S>,
     db_raw: u64,
     qv: &QueryVal,
@@ -844,6 +844,54 @@ pub fn eval_planned_clauses<S: Storage>(
 }
 
 fn eval_planned_clauses_inner<S: Storage>(
+    view: &DbView<'_, S>,
+    clauses: &[WhereClause],
+    plan: &QueryPlan,
+    initial: Option<Relation>,
+    derived: &DerivedRelMap,
+    delta_override: Option<(usize, &[Vec<u64>])>,
+    final_live_vars: Option<&HashSet<Var>>,
+    scratch: &mut QueryScratch,
+) -> Result<Relation, SlateError> {
+    if initial.is_none() && delta_override.is_none() {
+        if let Some((cycle_clauses, var_order)) = crate::wcoj::detect_wcoj_cycle(view, clauses) {
+            let cycle_set: HashSet<usize> = cycle_clauses.iter().copied().collect();
+            let rel = crate::wcoj::eval_wcoj_component(view, clauses, &cycle_clauses, &var_order)?;
+            let rem_steps: Vec<_> = plan
+                .steps
+                .iter()
+                .filter(|st| !cycle_set.contains(&st.clause_idx))
+                .cloned()
+                .collect();
+            if rem_steps.is_empty() {
+                return Ok(rel);
+            }
+            let rem_plan = QueryPlan { steps: rem_steps };
+            return eval_planned_clauses_inner_body(
+                view,
+                clauses,
+                &rem_plan,
+                Some(rel),
+                derived,
+                None,
+                final_live_vars,
+                scratch,
+            );
+        }
+    }
+    eval_planned_clauses_inner_body(
+        view,
+        clauses,
+        plan,
+        initial,
+        derived,
+        delta_override,
+        final_live_vars,
+        scratch,
+    )
+}
+
+fn eval_planned_clauses_inner_body<S: Storage>(
     view: &DbView<'_, S>,
     clauses: &[WhereClause],
     plan: &QueryPlan,
@@ -1271,6 +1319,100 @@ fn eval_pattern_step<S: Storage>(
     Ok(hash_join(view, rel, cand, flat_hash))
 }
 
+const MORSEL_PARALLEL_MIN_ROWS: usize = 16384;
+
+#[inline]
+fn morsel_threads(rows: usize) -> usize {
+    if rows < MORSEL_PARALLEL_MIN_ROWS {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    avail.min(8).min((rows + 8191) / 8192).max(1)
+}
+
+fn index_nested_loop_e_slice<S: Storage>(
+    view: &DbView<'_, S>,
+    data_slice: &[u64],
+    in_w: usize,
+    e_col: usize,
+    fixed_aid: Option<u32>,
+    a_col: Option<usize>,
+    v_col: Option<usize>,
+    v_pre: Option<&PreEncodedConst>,
+    a_new: bool,
+    v_new: bool,
+    same_new_av: bool,
+    semi_only: bool,
+) -> Result<(Vec<u64>, usize), SlateError> {
+    let n_rows = if in_w == 0 { 0 } else { data_slice.len() / in_w };
+    let out_w = in_w + usize::from(a_new) + usize::from(v_new);
+    let mut out_data = Vec::with_capacity(n_rows * out_w);
+    let mut out_rows = 0usize;
+    let mut last_eid: Option<u64> = None;
+    let mut last_ents: Vec<(u32, u64)> = Vec::new();
+
+    for r in 0..n_rows {
+        let row = &data_slice[r * in_w..(r + 1) * in_w];
+        let eraw = row[e_col];
+        let eid = match view.decode_eid_raw(eraw) {
+            Some(id) => id,
+            None => continue,
+        };
+
+        if last_eid == Some(eid) {
+            for &(ea, ev) in &last_ents {
+                if let Some(ac) = a_col {
+                    if row[ac] != encode_i48(ea as i64).raw { continue; }
+                }
+                if let Some(vc) = v_col {
+                    if !raw_vals_equal(view, row[vc], ev) { continue; }
+                }
+                if let Some(pre) = v_pre {
+                    if !pre.matches_db(&view.store.arena, ev) { continue; }
+                }
+                if same_new_av && !raw_vals_equal(view, encode_i48(ea as i64).raw, ev) {
+                    continue;
+                }
+                out_data.extend_from_slice(row);
+                if a_new { out_data.push(encode_i48(ea as i64).raw); }
+                if v_new { out_data.push(ev); }
+                out_rows += 1;
+                if semi_only {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        last_ents.clear();
+        last_eid = Some(eid);
+        view.visit_eav(eid, fixed_aid, |_, ea, ev| {
+            last_ents.push((ea, ev));
+            if let Some(ac) = a_col {
+                if row[ac] != encode_i48(ea as i64).raw { return true; }
+            }
+            if let Some(vc) = v_col {
+                if !raw_vals_equal(view, row[vc], ev) { return true; }
+            }
+            if let Some(pre) = v_pre {
+                if !pre.matches_db(&view.store.arena, ev) { return true; }
+            }
+            if same_new_av && !raw_vals_equal(view, encode_i48(ea as i64).raw, ev) {
+                return true;
+            }
+            out_data.extend_from_slice(row);
+            if a_new { out_data.push(encode_i48(ea as i64).raw); }
+            if v_new { out_data.push(ev); }
+            out_rows += 1;
+            if semi_only {
+                return false;
+            }
+            true
+        })?;
+    }
+    Ok((out_data, out_rows))
+}
+
 fn index_nested_loop_e<S: Storage>(
     view: &DbView<'_, S>,
     rel: Relation,
@@ -1299,8 +1441,6 @@ fn index_nested_loop_e<S: Storage>(
     };
 
     let out_w = out_vars.len();
-    let mut out_data = Vec::with_capacity(rel.num_rows * out_w);
-    let mut out_rows = 0usize;
     let v_pre = match v_term {
         Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
         _ => None,
@@ -1325,69 +1465,66 @@ fn index_nested_loop_e<S: Storage>(
         }
     }
 
-    // 1-slot consecutive entity cache avoids repeated scans when rows are grouped by eid
-    let mut last_eid: Option<u64> = None;
-    let mut last_ents: Vec<(u32, u64)> = Vec::new();
-
-    for r in 0..rel.num_rows {
-        let row = rel.row(r);
-        let eraw = row[e_col];
-        let eid = match view.decode_eid_raw(eraw) {
-            Some(id) => id,
-            None => continue,
-        };
-
-        if last_eid == Some(eid) {
-            for &(ea, ev) in &last_ents {
-                if let Some(ac) = a_col {
-                    if row[ac] != encode_i48(ea as i64).raw { continue; }
-                }
-                if let Some(vc) = v_col {
-                    if !raw_vals_equal(view, row[vc], ev) { continue; }
-                }
-                if let Some(ref pre) = v_pre {
-                    if !pre.matches_db(&view.store.arena, ev) { continue; }
-                }
-                if same_new_av && !raw_vals_equal(view, encode_i48(ea as i64).raw, ev) {
-                    continue;
-                }
-                out_data.extend_from_slice(row);
-                if a_new.is_some() { out_data.push(encode_i48(ea as i64).raw); }
-                if v_new.is_some() { out_data.push(ev); }
-                out_rows += 1;
-                if semi_only {
-                    break;
-                }
+    let n_threads = if rel.width > 0 { morsel_threads(rel.num_rows) } else { 1 };
+    let (out_data, out_rows) = if n_threads <= 1 {
+        index_nested_loop_e_slice(
+            view,
+            &rel.data,
+            rel.width,
+            e_col,
+            fixed_aid,
+            a_col,
+            v_col,
+            v_pre.as_ref(),
+            a_new.is_some(),
+            v_new.is_some(),
+            same_new_av,
+            semi_only,
+        )?
+    } else {
+        let rows_per = (rel.num_rows + n_threads - 1) / n_threads;
+        let in_w = rel.width;
+        let v_pre_ref = v_pre.as_ref();
+        let a_new_flag = a_new.is_some();
+        let v_new_flag = v_new.is_some();
+        let mut results: Vec<Result<(Vec<u64>, usize), SlateError>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for chunk in rel.data.chunks(rows_per * in_w) {
+                handles.push(s.spawn(move || {
+                    index_nested_loop_e_slice(
+                        view,
+                        chunk,
+                        in_w,
+                        e_col,
+                        fixed_aid,
+                        a_col,
+                        v_col,
+                        v_pre_ref,
+                        a_new_flag,
+                        v_new_flag,
+                        same_new_av,
+                        semi_only,
+                    )
+                }));
             }
-            continue;
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut total_rows = 0usize;
+        let mut total_words = 0usize;
+        for r in &results {
+            if let Ok((d, c)) = r {
+                total_rows += *c;
+                total_words += d.len();
+            }
         }
+        let mut merged = Vec::with_capacity(total_words);
+        for r in results.drain(..) {
+            let (d, _) = r?;
+            merged.extend_from_slice(&d);
+        }
+        (merged, total_rows)
+    };
 
-        last_ents.clear();
-        last_eid = Some(eid);
-        view.visit_eav(eid, fixed_aid, |_, ea, ev| {
-            last_ents.push((ea, ev));
-            if let Some(ac) = a_col {
-                if row[ac] != encode_i48(ea as i64).raw { return true; }
-            }
-            if let Some(vc) = v_col {
-                if !raw_vals_equal(view, row[vc], ev) { return true; }
-            }
-            if let Some(ref pre) = v_pre {
-                if !pre.matches_db(&view.store.arena, ev) { return true; }
-            }
-            if same_new_av && !raw_vals_equal(view, encode_i48(ea as i64).raw, ev) {
-                return true;
-            }
-            out_data.extend_from_slice(row);
-            if a_new.is_some() { out_data.push(encode_i48(ea as i64).raw); }
-            if v_new.is_some() { out_data.push(ev); }
-            out_rows += 1;
-            if semi_only {
-                return false;
-            }
-            true
-        })?;
-    }
     Ok(Relation {
         vars: out_vars,
         width: out_w,
@@ -1397,41 +1534,27 @@ fn index_nested_loop_e<S: Storage>(
     })
 }
 
-fn index_nested_loop_v<S: Storage>(
+fn index_nested_loop_v_slice<S: Storage>(
     view: &DbView<'_, S>,
-    rel: Relation,
+    data_slice: &[u64],
+    in_w: usize,
     v_col: usize,
-    e_term: &Term,
+    e_const_id: Option<u64>,
+    e_col: Option<usize>,
+    e_new: bool,
     aid: u32,
     is_ref: bool,
     has_ave: bool,
-) -> Result<Relation, SlateError> {
-    let mut out_vars = rel.vars.clone();
-    let e_var = match e_term { Term::Var(ev) => Some(*ev), _ => None };
-    let e_col = e_var.and_then(|ev| rel.var_index(ev));
-    let e_new = match e_var {
-        Some(ev) if e_col.is_none() => {
-            out_vars.push(ev);
-            Some(out_vars.len() - 1)
-        }
-        _ => None,
-    };
-    let e_const_id = match e_term {
-        Term::Const(QueryVal::UInt(u)) => Some(*u),
-        Term::Const(QueryVal::Int(i)) if *i >= 0 => Some(*i as u64),
-        Term::Const(QueryVal::Raw(w)) => view.decode_eid_raw(*w),
-        Term::Const(_) => return Ok(Relation::empty(out_vars)),
-        _ => None,
-    };
-
-    let out_w = out_vars.len();
-    let mut out_data = Vec::with_capacity(rel.num_rows * out_w);
+) -> Result<(Vec<u64>, usize), SlateError> {
+    let n_rows = if in_w == 0 { 0 } else { data_slice.len() / in_w };
+    let out_w = in_w + usize::from(e_new);
+    let mut out_data = Vec::with_capacity(n_rows * out_w);
     let mut out_rows = 0usize;
     let mut cached_eids: Vec<u64> = Vec::new();
     let mut lookup_cache: HashMap<u64, (usize, usize)> = HashMap::new();
 
-    for r in 0..rel.num_rows {
-        let row = rel.row(r);
+    for r in 0..n_rows {
+        let row = &data_slice[r * in_w..(r + 1) * in_w];
         let vraw = row[v_col];
         let (start, len) = if let Some(&span) = lookup_cache.get(&vraw) {
             span
@@ -1466,12 +1589,97 @@ fn index_nested_loop_v<S: Storage>(
                 if row[ec] != eraw { continue; }
             }
             out_data.extend_from_slice(row);
-            if e_new.is_some() {
+            if e_new {
                 out_data.push(eraw);
             }
             out_rows += 1;
         }
     }
+    Ok((out_data, out_rows))
+}
+
+fn index_nested_loop_v<S: Storage>(
+    view: &DbView<'_, S>,
+    rel: Relation,
+    v_col: usize,
+    e_term: &Term,
+    aid: u32,
+    is_ref: bool,
+    has_ave: bool,
+) -> Result<Relation, SlateError> {
+    let mut out_vars = rel.vars.clone();
+    let e_var = match e_term { Term::Var(ev) => Some(*ev), _ => None };
+    let e_col = e_var.and_then(|ev| rel.var_index(ev));
+    let e_new = match e_var {
+        Some(ev) if e_col.is_none() => {
+            out_vars.push(ev);
+            Some(out_vars.len() - 1)
+        }
+        _ => None,
+    };
+    let e_const_id = match e_term {
+        Term::Const(QueryVal::UInt(u)) => Some(*u),
+        Term::Const(QueryVal::Int(i)) if *i >= 0 => Some(*i as u64),
+        Term::Const(QueryVal::Raw(w)) => view.decode_eid_raw(*w),
+        Term::Const(_) => return Ok(Relation::empty(out_vars)),
+        _ => None,
+    };
+
+    let out_w = out_vars.len();
+    let n_threads = if rel.width > 0 { morsel_threads(rel.num_rows) } else { 1 };
+    let (out_data, out_rows) = if n_threads <= 1 {
+        index_nested_loop_v_slice(
+            view,
+            &rel.data,
+            rel.width,
+            v_col,
+            e_const_id,
+            e_col,
+            e_new.is_some(),
+            aid,
+            is_ref,
+            has_ave,
+        )?
+    } else {
+        let rows_per = (rel.num_rows + n_threads - 1) / n_threads;
+        let in_w = rel.width;
+        let e_new_flag = e_new.is_some();
+        let mut results: Vec<Result<(Vec<u64>, usize), SlateError>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for chunk in rel.data.chunks(rows_per * in_w) {
+                handles.push(s.spawn(move || {
+                    index_nested_loop_v_slice(
+                        view,
+                        chunk,
+                        in_w,
+                        v_col,
+                        e_const_id,
+                        e_col,
+                        e_new_flag,
+                        aid,
+                        is_ref,
+                        has_ave,
+                    )
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut total_rows = 0usize;
+        let mut total_words = 0usize;
+        for r in &results {
+            if let Ok((d, c)) = r {
+                total_rows += *c;
+                total_words += d.len();
+            }
+        }
+        let mut merged = Vec::with_capacity(total_words);
+        for r in results.drain(..) {
+            let (d, _) = r?;
+            merged.extend_from_slice(&d);
+        }
+        (merged, total_rows)
+    };
+
     Ok(Relation {
         vars: out_vars,
         width: out_w,
@@ -1549,27 +1757,81 @@ fn hash_join<S: Storage>(
         flat_hash.insert(r_idx, key);
     }
 
-    let mut out_data = Vec::new();
-    let mut out_rows = 0usize;
-    for l_idx in 0..left.num_rows {
-        let lr = left.row(l_idx);
-        let key = hash_key_for_raw(view, lr[li0]);
-        let mut cur = flat_hash.head(key);
-        while cur != u32::MAX {
-            let r_idx = cur as usize;
-            if flat_hash.hashes[r_idx] == key {
-                let rr = right.row(r_idx);
-                if shared.iter().all(|&(li, ri)| raw_vals_equal(view, lr[li], rr[ri])) {
-                    out_data.extend_from_slice(lr);
-                    for &ri in &right_only {
-                        out_data.push(rr[ri]);
+    let n_threads = if left.width > 0 && left.num_rows >= 4096 {
+        morsel_threads(left.num_rows)
+    } else {
+        1
+    };
+
+    let (out_data, out_rows) = if n_threads <= 1 {
+        let mut out_data = Vec::new();
+        let mut out_rows = 0usize;
+        for l_idx in 0..left.num_rows {
+            let lr = left.row(l_idx);
+            let key = hash_key_for_raw(view, lr[li0]);
+            let mut cur = flat_hash.head(key);
+            while cur != u32::MAX {
+                let r_idx = cur as usize;
+                if flat_hash.hashes[r_idx] == key {
+                    let rr = right.row(r_idx);
+                    if shared.iter().all(|&(li, ri)| raw_vals_equal(view, lr[li], rr[ri])) {
+                        out_data.extend_from_slice(lr);
+                        for &ri in &right_only {
+                            out_data.push(rr[ri]);
+                        }
+                        out_rows += 1;
                     }
-                    out_rows += 1;
                 }
+                cur = flat_hash.next[r_idx];
             }
-            cur = flat_hash.next[r_idx];
         }
-    }
+        (out_data, out_rows)
+    } else {
+        let rows_per = (left.num_rows + n_threads - 1) / n_threads;
+        let lw = left.width;
+        let flat_ref: &FlatHashIndex = flat_hash;
+        let right_ref = &right;
+        let shared_ref = &shared;
+        let right_only_ref = &right_only;
+        let chunks: Vec<(Vec<u64>, usize)> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for chunk in left.data.chunks(rows_per * lw) {
+                handles.push(s.spawn(move || {
+                    let nrows = chunk.len() / lw;
+                    let mut local_data = Vec::new();
+                    let mut local_rows = 0usize;
+                    for l_idx in 0..nrows {
+                        let lr = &chunk[l_idx * lw..(l_idx + 1) * lw];
+                        let key = hash_key_for_raw(view, lr[li0]);
+                        let mut cur = flat_ref.head(key);
+                        while cur != u32::MAX {
+                            let r_idx = cur as usize;
+                            if flat_ref.hashes[r_idx] == key {
+                                let rr = right_ref.row(r_idx);
+                                if shared_ref.iter().all(|&(li, ri)| raw_vals_equal(view, lr[li], rr[ri])) {
+                                    local_data.extend_from_slice(lr);
+                                    for &ri in right_only_ref {
+                                        local_data.push(rr[ri]);
+                                    }
+                                    local_rows += 1;
+                                }
+                            }
+                            cur = flat_ref.next[r_idx];
+                        }
+                    }
+                    (local_data, local_rows)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let total_rows: usize = chunks.iter().map(|c| c.1).sum();
+        let total_words: usize = chunks.iter().map(|c| c.0.len()).sum();
+        let mut merged = Vec::with_capacity(total_words);
+        for (d, _) in chunks {
+            merged.extend_from_slice(&d);
+        }
+        (merged, total_rows)
+    };
     Relation {
         vars: out_vars,
         width: out_w,

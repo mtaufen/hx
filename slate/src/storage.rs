@@ -371,7 +371,7 @@ pub enum StorageError {
     CorruptSuperblock,
 }
 
-pub trait Storage {
+pub trait Storage: Send + Sync {
     fn page_count(&self) -> u64;
     fn read_page(&self, page_id: u64, out: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError>;
     fn write_page(&mut self, page_id: u64, data: &[u8; PAGE_SIZE]) -> Result<(), StorageError>;

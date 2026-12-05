@@ -452,4 +452,47 @@ fn main() {
         zm_pruned,
         fmt_ms(ms_zm),
     );
+
+    // M5: HLL+Hist sketches + WCOJ Triangle Join (500 nodes, dense cyclic graph)
+    let sk_cnt = db.build_sketches().unwrap();
+    println!("build_sketches: {} attributes profiled (HLL + EquiDepthHist)", sk_cnt);
+    {
+        let mut g_db = SlateDb::open_in_memory().unwrap();
+        let mut fs = AttrSchema::new(ValueType::Ref);
+        fs.cardinality = slate::Cardinality::Many;
+        g_db.define_attr(":edge", fs).unwrap();
+        let h_edge = g_db.attr_handle(":edge").unwrap();
+        let mut gb = TypedTxBatch::new_fresh(2000, 32768);
+        for i in 1..=200u64 {
+            g_db.alloc_eid();
+            // Create 40 disjoint triangles + hub edges (cyclic WCOJ stress test)
+            if i <= 120 && i % 3 == 1 {
+                gb.assert_ref(i, h_edge, i + 1);
+                gb.assert_ref(i + 1, h_edge, i + 2);
+                gb.assert_ref(i, h_edge, i + 2);
+            }
+            for k in 1..=5u64 {
+                let dst = ((i + k * 7) % 200) + 1;
+                if dst != i {
+                    gb.assert_ref(i, h_edge, dst);
+                }
+            }
+        }
+        g_db.transact_typed(&gb).unwrap();
+        let q_tri = Query::find_rel(vec![
+            FindExpr::Var(Var(0)),
+            FindExpr::Var(Var(1)),
+            FindExpr::Var(Var(2)),
+        ])
+        .where_pat(Term::var(0), ":edge", Term::var(1))
+        .where_pat(Term::var(1), ":edge", Term::var(2))
+        .where_pat(Term::var(0), ":edge", Term::var(2));
+        let (st, rt) = g_db.query(&q_tri, &[]).unwrap();
+        let tri_hits = st.vec_len(rt).unwrap_or(0);
+        let ms_tri = bench_median_ms(200, 1000, 10, || {
+            let res = g_db.query(&q_tri, &[]).unwrap();
+            std::hint::black_box(res.1.val.raw);
+        });
+        println!("wcoj-triangle  (hits={:<6}): query={:<10}", tri_hits, fmt_ms(ms_tri));
+    }
 }
