@@ -20,7 +20,7 @@ use crate::query_ast::{
     WhereClause,
 };
 use crate::rules::{DerivedRelMap, evaluate_rules};
-use crate::schema::SchemaRegistry;
+use crate::schema::{AttrTelemetryTable, SchemaRegistry};
 use crate::storage::Storage;
 
 pub struct DbView<'a, S: Storage> {
@@ -29,6 +29,7 @@ pub struct DbView<'a, S: Storage> {
     pub schema: &'a SchemaRegistry,
     pub storage: &'a S,
     pub cache: &'a BlockCache,
+    pub telemetry: Option<&'a AttrTelemetryTable>,
 }
 
 impl<'a, S: Storage> DbView<'a, S> {
@@ -39,6 +40,7 @@ impl<'a, S: Storage> DbView<'a, S> {
             schema: &db.schema,
             storage: &db.storage,
             cache: &db.cache,
+            telemetry: Some(&db.telemetry),
         }
     }
 
@@ -71,6 +73,9 @@ impl<'a, S: Storage> DbView<'a, S> {
     where
         F: FnMut(u64, u32, u64) -> bool,
     {
+        if let (Some(a), Some(t)) = (a_opt, self.telemetry) {
+            t.record_eav_read(a);
+        }
         Ok(self.manifest.eav.visit_entity_live(e, a_opt, self.storage, self.cache, f)?)
     }
 
@@ -84,6 +89,9 @@ impl<'a, S: Storage> DbView<'a, S> {
     where
         F: FnMut(u32, CollationKey16, u64, u64) -> bool,
     {
+        if let Some(t) = self.telemetry {
+            t.record_ave_read(a);
+        }
         Ok(self.manifest.ave.visit_range_live(a, lo_k, 0, hi_k, u64::MAX, self.storage, self.cache, f)?)
     }
 
@@ -91,6 +99,9 @@ impl<'a, S: Storage> DbView<'a, S> {
     where
         F: FnMut(u32, CollationKey16, u64, u64) -> bool,
     {
+        if let Some(t) = self.telemetry {
+            t.record_ave_read(a);
+        }
         Ok(self.manifest.ave.visit_attr_live(a, self.storage, self.cache, f)?)
     }
 
@@ -313,6 +324,7 @@ impl SlateSnapshot {
             schema: &self.schema,
             storage,
             cache: &cache,
+            telemetry: None,
         };
         let mut scratch = QueryScratch::new();
         let plan = plan_clauses(&query.where_clauses, &HashSet::new(), view.manifest, view.store, view.schema);

@@ -9,7 +9,7 @@ pub const WAL_MAGIC: u32 = 0x534C_574Cu32; // "SLWL"
 pub const WAL_START_PAGE: u64 = 2u64;
 pub const MIN_WAL_PAGES: u64 = 64u64;
 pub const WAL_PAGES: u64 = 256u64;
-pub const FILE_WAL_PAGES: u64 = 1024u64; // 4 MiB ring (2 MiB per ping-pong half)
+pub const FILE_WAL_PAGES: u64 = 4096u64; // 16 MiB ring (8 MiB per ping-pong half)
 pub const MAX_WAL_PAGES: u64 = 65536u64;
 pub const FIRST_DATA_PAGE: u64 = WAL_START_PAGE + WAL_PAGES;
 pub const WAL_HEADER_SIZE: usize = 104usize;
@@ -446,6 +446,10 @@ impl MemStorage {
 impl Storage for MemStorage {
     fn page_count(&self) -> u64 {
         self.pages.len() as u64
+    }
+
+    fn preferred_wal_pages(&self) -> u64 {
+        4096u64
     }
 
     fn read_page(&self, page_id: u64, out: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {

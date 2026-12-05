@@ -10,8 +10,8 @@ use crate::arena_log::import_val_to_db;
 use crate::block::{AveEntry, EavEntry, OP_ASSERT, OP_RETRACT, VaeEntry};
 use crate::collation::{cmp_val64_exact, val64_to_key16};
 use crate::db::{
-    SlateDb, SlateError, TxPrimitive, encode_tx_primitive, ensure_attr_id,
-    extract_strata_record_fields,
+    SlateDb, SlateError, encode_bin_bytes_to_db, encode_i64_to_db, encode_str_bytes_to_db,
+    encode_u64_to_db, ensure_attr_id, extract_strata_record_fields,
 };
 use crate::schema::{Cardinality, UniqueMode};
 use crate::storage::{Storage, WAL_HEADER_SIZE, wal_half_bounds};
@@ -152,11 +152,11 @@ fn encode_tx_val_to_db<S: Storage>(
     match v {
         TxVal::Nil => Ok(strata::val64::val_nil()),
         TxVal::Bool(b) => Ok(strata::val64::val_bool(*b)),
-        TxVal::Int(i) => encode_tx_primitive(&mut db.store, TxPrimitive::Int(*i)),
-        TxVal::UInt(u) => encode_tx_primitive(&mut db.store, TxPrimitive::UInt(*u)),
-        TxVal::Float(f) => encode_tx_primitive(&mut db.store, TxPrimitive::Float(*f)),
-        TxVal::Str(s) => encode_tx_primitive(&mut db.store, TxPrimitive::Str(s.clone())),
-        TxVal::Bin(b) => encode_tx_primitive(&mut db.store, TxPrimitive::Bin(b.clone())),
+        TxVal::Int(i) => encode_i64_to_db(&mut db.store, *i),
+        TxVal::UInt(u) => encode_u64_to_db(&mut db.store, *u),
+        TxVal::Float(f) => Ok(strata::val64::canonicalize_f64_bits(f.to_bits())),
+        TxVal::Str(s) => encode_str_bytes_to_db(&mut db.store, s.as_bytes()),
+        TxVal::Bin(b) => encode_bin_bytes_to_db(&mut db.store, b),
         TxVal::Ref(earg) => {
             let eid = resolve_entity_arg(db, earg, temp_map, fresh_eids, true)?;
             db.encode_eid_val(eid)
@@ -306,22 +306,27 @@ impl<S: Storage> SlateDb<S> {
         // Cache disk/mem `scan_ave_exact` lookups from pre-pass so main pass doesn't re-scan.
         let mut unique_disk_cache: HashMap<(u32, u64), Option<u64>> = HashMap::new();
 
-        // Pre-pass: resolve `:db/unique :identity` tempids so assertions on the same tempid unify.
-        for op in &tx.ops {
-            if let TxOp::Assert { entity: EntityArg::Temp(tid), attr, val } = op {
-                if let Some(aid) = self.attr_id(attr) {
-                    let sc = self.schema.get(aid);
-                    if sc.unique == UniqueMode::Identity {
-                        let db_val = encode_tx_val_to_db(self, val, &mut temp_map, &mut fresh_eids)?;
-                        let hit_eid = if let Some(&cached) = unique_disk_cache.get(&(aid, db_val.raw)) {
-                            cached
-                        } else {
-                            let first = self.find_first_ave_exact(aid, db_val)?;
-                            unique_disk_cache.insert((aid, db_val.raw), first);
-                            first
-                        };
-                        if let Some(he) = hit_eid {
-                            temp_map.insert(*tid, he);
+        // Pre-pass: only run if tx has any Temp entity arg AND schema has UniqueMode::Identity
+        let has_temp = tx.ops.iter().any(|op| {
+            matches!(op, TxOp::Assert { entity: EntityArg::Temp(_), .. })
+        });
+        if has_temp {
+            for op in &tx.ops {
+                if let TxOp::Assert { entity: EntityArg::Temp(tid), attr, val } = op {
+                    if let Some(aid) = self.attr_id(attr) {
+                        let sc = self.schema.get(aid);
+                        if sc.unique == UniqueMode::Identity {
+                            let db_val = encode_tx_val_to_db(self, val, &mut temp_map, &mut fresh_eids)?;
+                            let hit_eid = if let Some(&cached) = unique_disk_cache.get(&(aid, db_val.raw)) {
+                                cached
+                            } else {
+                                let first = self.find_first_ave_exact(aid, db_val)?;
+                                unique_disk_cache.insert((aid, db_val.raw), first);
+                                first
+                            };
+                            if let Some(he) = hit_eid {
+                                temp_map.insert(*tid, he);
+                            }
                         }
                     }
                 }
@@ -337,12 +342,33 @@ impl<S: Storage> SlateDb<S> {
 
         // Track in-batch `:one` overrides and `:unique` constraints (keyed by CollationKey16 bytes + exact check)
         let mut batch_unique: HashMap<(u32, [u8; 16]), Vec<(Val64, u64)>> = HashMap::new();
-        let mut batch_one: HashMap<(u64, u32), Val64> = HashMap::new();
+        let mut batch_one: HashMap<(u64, u32), Val64> = HashMap::with_capacity(tx.ops.len());
+        let mut attr_cache: [(&str, u32); 8] = [("", 0); 8];
+        let mut attr_cache_len = 0usize;
 
         for op in &tx.ops {
             match op {
                 TxOp::Assert { entity, attr, val } => {
-                    let aid = ensure_attr_id(&mut self.store, attr)?;
+                    let aid = {
+                        let mut hit = None;
+                        for idx in 0..attr_cache_len {
+                            if attr_cache[idx].0 == attr.as_str() {
+                                hit = Some(attr_cache[idx].1);
+                                break;
+                            }
+                        }
+                        match hit {
+                            Some(id) => id,
+                            None => {
+                                let id = ensure_attr_id(&mut self.store, attr)?;
+                                if attr_cache_len < 8 {
+                                    attr_cache[attr_cache_len] = (attr.as_str(), id);
+                                    attr_cache_len += 1;
+                                }
+                                id
+                            }
+                        }
+                    };
                     let sc = self.schema.get(aid);
                     let e = resolve_entity_arg(self, entity, &mut temp_map, &mut fresh_eids, true)?;
                     let db_val = encode_tx_val_to_db(self, val, &mut temp_map, &mut fresh_eids)?;
@@ -417,19 +443,36 @@ impl<S: Storage> SlateDb<S> {
                                 }
                                 retracted += 1;
                             }
-                        } else if !fresh_eids.contains(&e) {
-                            let existing = self.scan_eav(e, Some(aid))?;
-                            for old in existing {
-                                let pk16 = val64_to_key16(&self.store.arena, 0, Val64 { raw: old.v });
-                                if cmp_val64_exact(&self.store.arena, 0, Val64 { raw: old.v }, &pk16, 0, db_val, &k16) == 0 {
+                        } else if !fresh_eids.contains(&e) && !self.manifest.eav.is_empty() {
+                            let mut existing_vals: [u64; 4] = [0; 4];
+                            let mut existing_cnt = 0usize;
+                            let mut existing_overflow: Option<Vec<u64>> = None;
+                            self.manifest.eav.visit_entity_live(e, Some(aid), &self.storage, &self.cache, |_, _, ov| {
+                                if existing_cnt < 4 && existing_overflow.is_none() {
+                                    existing_vals[existing_cnt] = ov;
+                                    existing_cnt += 1;
+                                } else {
+                                    let mut vec = existing_overflow.take().unwrap_or_else(|| existing_vals[..existing_cnt].to_vec());
+                                    vec.push(ov);
+                                    existing_overflow = Some(vec);
+                                }
+                                true
+                            })?;
+                            let old_slice: &[u64] = match existing_overflow {
+                                Some(ref v) => v.as_slice(),
+                                None => &existing_vals[..existing_cnt],
+                            };
+                            for &old_v in old_slice {
+                                let pk16 = val64_to_key16(&self.store.arena, 0, Val64 { raw: old_v });
+                                if cmp_val64_exact(&self.store.arena, 0, Val64 { raw: old_v }, &pk16, 0, db_val, &k16) == 0 {
                                     already_present = true;
                                 } else {
-                                    eav_batch.push(EavEntry { e, a: aid, v: old.v, op: OP_RETRACT });
+                                    eav_batch.push(EavEntry { e, a: aid, v: old_v, op: OP_RETRACT });
                                     if !sc.noindex {
-                                        ave_batch.push(AveEntry { a: aid, key16: pk16, e, v: old.v, op: OP_RETRACT });
+                                        ave_batch.push(AveEntry { a: aid, key16: pk16, e, v: old_v, op: OP_RETRACT });
                                     }
                                     if sc.is_ref {
-                                        if let Some(vr) = self.decode_eid_val(Val64 { raw: old.v }) {
+                                        if let Some(vr) = self.decode_eid_val(Val64 { raw: old_v }) {
                                             vae_batch.push(VaeEntry { v_ref: vr, a: aid, e, op: OP_RETRACT });
                                         }
                                     }
@@ -441,6 +484,7 @@ impl<S: Storage> SlateDb<S> {
                     }
 
                     if !already_present {
+                        self.telemetry.record_ave_write(aid);
                         eav_batch.push(EavEntry { e, a: aid, v: db_val.raw, op: OP_ASSERT });
                         if !sc.noindex {
                             ave_batch.push(AveEntry { a: aid, key16: k16, e, v: db_val.raw, op: OP_ASSERT });
@@ -793,6 +837,7 @@ impl<S: Storage> SlateDb<S> {
             }
 
             if !already_present {
+                self.telemetry.record_ave_write(aid);
                 eav_batch.push(EavEntry { e, a: aid, v: db_val.raw, op: OP_ASSERT });
                 if !sc.noindex {
                     ave_batch.push(AveEntry { a: aid, key16: k16, e, v: db_val.raw, op: OP_ASSERT });
@@ -806,6 +851,366 @@ impl<S: Storage> SlateDb<S> {
             }
         }
         Ok(e)
+    }
+}
+
+/// Pre-resolved attribute handle for zero-lookup `TypedTxBatch` ingestion.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AttrHandle(pub u32);
+
+#[derive(Copy, Clone, Debug)]
+enum TypedValRef {
+    Nil,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Ref(u64),
+    StrSlice { off: u32, len: u32 },
+    BinSlice { off: u32, len: u32 },
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TypedAssert {
+    eid: u64,
+    attr: AttrHandle,
+    val: TypedValRef,
+    is_fresh: bool,
+}
+
+/// Zero-boxing columnar batch builder for high-throughput typed OLTP/time-series ingestion.
+/// All strings/blobs pack into one contiguous `str_buf` with zero per-datom heap allocations.
+#[derive(Clone, Default, Debug)]
+pub struct TypedTxBatch {
+    ops: Vec<TypedAssert>,
+    str_buf: Vec<u8>,
+    pub all_fresh: bool,
+}
+
+impl TypedTxBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(ops_cap: usize, str_cap: usize) -> Self {
+        Self {
+            ops: Vec::with_capacity(ops_cap),
+            str_buf: Vec::with_capacity(str_cap),
+            all_fresh: false,
+        }
+    }
+
+    pub fn new_fresh(ops_cap: usize, str_cap: usize) -> Self {
+        Self {
+            ops: Vec::with_capacity(ops_cap),
+            str_buf: Vec::with_capacity(str_cap),
+            all_fresh: true,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.str_buf.clear();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    #[inline]
+    pub fn set_all_fresh(&mut self, all_fresh: bool) {
+        self.all_fresh = all_fresh;
+    }
+
+    #[inline]
+    pub fn assert_nil(&mut self, eid: u64, attr: AttrHandle) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::Nil, is_fresh: self.all_fresh });
+    }
+
+    #[inline]
+    pub fn assert_bool(&mut self, eid: u64, attr: AttrHandle, v: bool) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::Bool(v), is_fresh: self.all_fresh });
+    }
+
+    #[inline]
+    pub fn assert_i64(&mut self, eid: u64, attr: AttrHandle, v: i64) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::I64(v), is_fresh: self.all_fresh });
+    }
+
+    #[inline]
+    pub fn assert_u64(&mut self, eid: u64, attr: AttrHandle, v: u64) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::U64(v), is_fresh: self.all_fresh });
+    }
+
+    #[inline]
+    pub fn assert_f64(&mut self, eid: u64, attr: AttrHandle, v: f64) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::F64(v), is_fresh: self.all_fresh });
+    }
+
+    #[inline]
+    pub fn assert_ref(&mut self, eid: u64, attr: AttrHandle, target_eid: u64) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::Ref(target_eid), is_fresh: self.all_fresh });
+    }
+
+    #[inline]
+    pub fn assert_str(&mut self, eid: u64, attr: AttrHandle, s: &str) {
+        let off = self.str_buf.len() as u32;
+        let len = s.len() as u32;
+        self.str_buf.extend_from_slice(s.as_bytes());
+        self.ops.push(TypedAssert {
+            eid,
+            attr,
+            val: TypedValRef::StrSlice { off, len },
+            is_fresh: self.all_fresh,
+        });
+    }
+
+    #[inline]
+    pub fn assert_bin(&mut self, eid: u64, attr: AttrHandle, b: &[u8]) {
+        let off = self.str_buf.len() as u32;
+        let len = b.len() as u32;
+        self.str_buf.extend_from_slice(b);
+        self.ops.push(TypedAssert {
+            eid,
+            attr,
+            val: TypedValRef::BinSlice { off, len },
+            is_fresh: self.all_fresh,
+        });
+    }
+
+    #[inline]
+    pub fn assert_fresh_i64(&mut self, eid: u64, attr: AttrHandle, v: i64) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::I64(v), is_fresh: true });
+    }
+
+    #[inline]
+    pub fn assert_fresh_f64(&mut self, eid: u64, attr: AttrHandle, v: f64) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::F64(v), is_fresh: true });
+    }
+
+    #[inline]
+    pub fn assert_fresh_str(&mut self, eid: u64, attr: AttrHandle, s: &str) {
+        let off = self.str_buf.len() as u32;
+        let len = s.len() as u32;
+        self.str_buf.extend_from_slice(s.as_bytes());
+        self.ops.push(TypedAssert {
+            eid,
+            attr,
+            val: TypedValRef::StrSlice { off, len },
+            is_fresh: true,
+        });
+    }
+
+    #[inline]
+    pub fn assert_fresh_ref(&mut self, eid: u64, attr: AttrHandle, target_eid: u64) {
+        self.ops.push(TypedAssert { eid, attr, val: TypedValRef::Ref(target_eid), is_fresh: true });
+    }
+}
+
+impl<S: Storage> SlateDb<S> {
+    /// Intern / resolve an attribute name once for zero-lookup `TypedTxBatch` ingestion.
+    pub fn attr_handle(&mut self, name: &str) -> Result<AttrHandle, SlateError> {
+        let aid = ensure_attr_id(&mut self.store, name)?;
+        Ok(AttrHandle(aid))
+    }
+
+    pub fn transact_typed(&mut self, batch: &TypedTxBatch) -> Result<TxReport, SlateError> {
+        let (report, eav_batch) = self.transact_typed_staged(batch)?;
+        self.commit_wal_or_checkpoint(&eav_batch)?;
+        Ok(TxReport {
+            commit_seq: self.live_seq,
+            ..report
+        })
+    }
+
+    pub fn transact_typed_buffered(&mut self, batch: &TypedTxBatch) -> Result<TxReport, SlateError> {
+        let (report, _) = self.transact_typed_staged(batch)?;
+        Ok(report)
+    }
+
+    pub(crate) fn transact_typed_staged(
+        &mut self,
+        batch: &TypedTxBatch,
+    ) -> Result<(TxReport, Vec<EavEntry>), SlateError> {
+        let saved_next_eid = self.superblock.next_eid;
+        let saved_arena_len = self.store.arena.words.len();
+        let saved_sym_len = self.store.syms.symbols.len();
+        let res = self.transact_typed_staged_inner(batch);
+        if res.is_err() {
+            rollback_staged_allocs(self, saved_next_eid, saved_arena_len, saved_sym_len);
+        }
+        res
+    }
+
+    fn transact_typed_staged_inner(
+        &mut self,
+        batch: &TypedTxBatch,
+    ) -> Result<(TxReport, Vec<EavEntry>), SlateError> {
+        let n = batch.ops.len();
+        let mut eav_batch: Vec<EavEntry> = Vec::with_capacity(n);
+        let mut ave_batch: Vec<AveEntry> = Vec::with_capacity(n);
+        let mut vae_batch: Vec<VaeEntry> = Vec::new();
+        let mut asserted = 0usize;
+        let mut retracted = 0usize;
+        let mut batch_unique: HashMap<(u32, [u8; 16]), Vec<(Val64, u64)>> = HashMap::new();
+        let mut batch_one: HashMap<(u64, u32), Val64> = HashMap::with_capacity(n);
+
+        for &op in &batch.ops {
+            let aid = op.attr.0;
+            let e = op.eid;
+            let sc = self.schema.get(aid);
+            let db_val = match op.val {
+                TypedValRef::Nil => strata::val64::val_nil(),
+                TypedValRef::Bool(b) => strata::val64::val_bool(b),
+                TypedValRef::I64(i) => encode_i64_to_db(&mut self.store, i)?,
+                TypedValRef::U64(u) => encode_u64_to_db(&mut self.store, u)?,
+                TypedValRef::F64(f) => strata::val64::canonicalize_f64_bits(f.to_bits()),
+                TypedValRef::Ref(target) => self.encode_eid_val(target)?,
+                TypedValRef::StrSlice { off, len } => {
+                    let s = &batch.str_buf[off as usize..(off as usize + len as usize)];
+                    encode_str_bytes_to_db(&mut self.store, s)?
+                }
+                TypedValRef::BinSlice { off, len } => {
+                    let b = &batch.str_buf[off as usize..(off as usize + len as usize)];
+                    encode_bin_bytes_to_db(&mut self.store, b)?
+                }
+            };
+            let k16 = val64_to_key16(&self.store.arena, 0, db_val);
+
+            if sc.unique != UniqueMode::None {
+                let attr_name = self
+                    .store
+                    .syms
+                    .symbols
+                    .get(aid as usize)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("attr#{}", aid));
+                if let Some(entries) = batch_unique.get(&(aid, k16.bytes)) {
+                    for &(prev_v, other_e) in entries {
+                        if other_e != e
+                            && cmp_val64_exact(&self.store.arena, 0, prev_v, &k16, 0, db_val, &k16) == 0
+                        {
+                            return Err(SlateError::UniqueConflict {
+                                attr: attr_name,
+                                existing: other_e,
+                            });
+                        }
+                    }
+                }
+                if !self.manifest.ave.is_empty() {
+                    if let Some(other_e) = self.find_first_ave_exact(aid, db_val)? {
+                        if other_e != e {
+                            return Err(SlateError::UniqueConflict {
+                                attr: attr_name,
+                                existing: other_e,
+                            });
+                        }
+                    }
+                }
+                batch_unique.entry((aid, k16.bytes)).or_default().push((db_val, e));
+            }
+
+            let mut already_present = false;
+            if sc.cardinality == Cardinality::One {
+                if let Some(&prev_val) = batch_one.get(&(e, aid)) {
+                    let pk16 = val64_to_key16(&self.store.arena, 0, prev_val);
+                    if cmp_val64_exact(&self.store.arena, 0, prev_val, &pk16, 0, db_val, &k16) == 0 {
+                        already_present = true;
+                    } else {
+                        eav_batch.push(EavEntry { e, a: aid, v: prev_val.raw, op: OP_RETRACT });
+                        if !sc.noindex {
+                            ave_batch.push(AveEntry { a: aid, key16: pk16, e, v: prev_val.raw, op: OP_RETRACT });
+                        }
+                        if sc.is_ref {
+                            if let Some(vr) = self.decode_eid_val(prev_val) {
+                                vae_batch.push(VaeEntry { v_ref: vr, a: aid, e, op: OP_RETRACT });
+                            }
+                        }
+                        retracted += 1;
+                    }
+                } else if !op.is_fresh && !self.manifest.eav.is_empty() {
+                    let mut existing_vals: [u64; 4] = [0; 4];
+                    let mut existing_cnt = 0usize;
+                    let mut existing_overflow: Option<Vec<u64>> = None;
+                    self.manifest.eav.visit_entity_live(e, Some(aid), &self.storage, &self.cache, |_, _, ov| {
+                        if existing_cnt < 4 && existing_overflow.is_none() {
+                            existing_vals[existing_cnt] = ov;
+                            existing_cnt += 1;
+                        } else {
+                            let mut vec = existing_overflow.take().unwrap_or_else(|| existing_vals[..existing_cnt].to_vec());
+                            vec.push(ov);
+                            existing_overflow = Some(vec);
+                        }
+                        true
+                    })?;
+                    let old_slice: &[u64] = match existing_overflow {
+                        Some(ref v) => v.as_slice(),
+                        None => &existing_vals[..existing_cnt],
+                    };
+                    for &old_v in old_slice {
+                        let pk16 = val64_to_key16(&self.store.arena, 0, Val64 { raw: old_v });
+                        if cmp_val64_exact(&self.store.arena, 0, Val64 { raw: old_v }, &pk16, 0, db_val, &k16) == 0 {
+                            already_present = true;
+                        } else {
+                            eav_batch.push(EavEntry { e, a: aid, v: old_v, op: OP_RETRACT });
+                            if !sc.noindex {
+                                ave_batch.push(AveEntry { a: aid, key16: pk16, e, v: old_v, op: OP_RETRACT });
+                            }
+                            if sc.is_ref {
+                                if let Some(vr) = self.decode_eid_val(Val64 { raw: old_v }) {
+                                    vae_batch.push(VaeEntry { v_ref: vr, a: aid, e, op: OP_RETRACT });
+                                }
+                            }
+                            retracted += 1;
+                        }
+                    }
+                }
+                batch_one.insert((e, aid), db_val);
+            }
+
+            if !already_present {
+                self.telemetry.record_ave_write(aid);
+                eav_batch.push(EavEntry { e, a: aid, v: db_val.raw, op: OP_ASSERT });
+                if !sc.noindex {
+                    ave_batch.push(AveEntry { a: aid, key16: k16, e, v: db_val.raw, op: OP_ASSERT });
+                }
+                if sc.is_ref {
+                    let vr = self.decode_eid_val(db_val).ok_or_else(|| SlateError::TypeMismatch {
+                        attr: self
+                            .store
+                            .syms
+                            .symbols
+                            .get(aid as usize)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("attr#{}", aid)),
+                    })?;
+                    vae_batch.push(VaeEntry { v_ref: vr, a: aid, e, op: OP_ASSERT });
+                }
+                asserted += 1;
+            }
+        }
+
+        let wal_eav = eav_batch.clone();
+        self.stage_entries(eav_batch, ave_batch, vae_batch);
+        Ok((
+            TxReport {
+                tempids: HashMap::new(),
+                datoms_asserted: asserted,
+                datoms_retracted: retracted,
+                commit_seq: self.live_seq,
+                scrubbed: false,
+            },
+            wal_eav,
+        ))
     }
 }
 

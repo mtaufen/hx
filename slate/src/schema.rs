@@ -1,5 +1,133 @@
 use std::collections::HashMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use strata::shape::SymbolTable;
+
+pub const INLINE_TELEMETRY_ATTRS: usize = 256;
+
+#[derive(Default)]
+pub struct AttrCounters {
+    pub ave_reads: AtomicU64,
+    pub ave_writes: AtomicU64,
+    pub eav_reads: AtomicU64,
+}
+
+pub struct AttrTelemetryTable {
+    pub inline: Box<[AttrCounters; INLINE_TELEMETRY_ATTRS]>,
+    pub extra: RwLock<Vec<AttrCounters>>,
+}
+
+impl Default for AttrTelemetryTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AttrTelemetryTable {
+    pub fn new() -> Self {
+        let mut v = Vec::with_capacity(INLINE_TELEMETRY_ATTRS);
+        for _ in 0..INLINE_TELEMETRY_ATTRS {
+            v.push(AttrCounters::default());
+        }
+        let boxed: Box<[AttrCounters; INLINE_TELEMETRY_ATTRS]> = v
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            inline: boxed,
+            extra: RwLock::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub fn record_ave_write(&self, aid: u32) {
+        let idx = aid as usize;
+        if idx < INLINE_TELEMETRY_ATTRS {
+            self.inline[idx].ave_writes.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let ex_idx = idx - INLINE_TELEMETRY_ATTRS;
+        {
+            let rd = self.extra.read().unwrap();
+            if ex_idx < rd.len() {
+                rd[ex_idx].ave_writes.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut wr = self.extra.write().unwrap();
+        while wr.len() <= ex_idx {
+            wr.push(AttrCounters::default());
+        }
+        wr[ex_idx].ave_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_ave_read(&self, aid: u32) {
+        let idx = aid as usize;
+        if idx < INLINE_TELEMETRY_ATTRS {
+            self.inline[idx].ave_reads.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let ex_idx = idx - INLINE_TELEMETRY_ATTRS;
+        {
+            let rd = self.extra.read().unwrap();
+            if ex_idx < rd.len() {
+                rd[ex_idx].ave_reads.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut wr = self.extra.write().unwrap();
+        while wr.len() <= ex_idx {
+            wr.push(AttrCounters::default());
+        }
+        wr[ex_idx].ave_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_eav_read(&self, aid: u32) {
+        let idx = aid as usize;
+        if idx < INLINE_TELEMETRY_ATTRS {
+            self.inline[idx].eav_reads.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let ex_idx = idx - INLINE_TELEMETRY_ATTRS;
+        {
+            let rd = self.extra.read().unwrap();
+            if ex_idx < rd.len() {
+                rd[ex_idx].eav_reads.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut wr = self.extra.write().unwrap();
+        while wr.len() <= ex_idx {
+            wr.push(AttrCounters::default());
+        }
+        wr[ex_idx].eav_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self, aid: u32) -> (u64, u64, u64) {
+        let idx = aid as usize;
+        if idx < INLINE_TELEMETRY_ATTRS {
+            let c = &self.inline[idx];
+            return (
+                c.ave_reads.load(Ordering::Relaxed),
+                c.ave_writes.load(Ordering::Relaxed),
+                c.eav_reads.load(Ordering::Relaxed),
+            );
+        }
+        let ex_idx = idx - INLINE_TELEMETRY_ATTRS;
+        let rd = self.extra.read().unwrap();
+        if ex_idx < rd.len() {
+            let c = &rd[ex_idx];
+            return (
+                c.ave_reads.load(Ordering::Relaxed),
+                c.ave_writes.load(Ordering::Relaxed),
+                c.eav_reads.load(Ordering::Relaxed),
+            );
+        }
+        (0, 0, 0)
+    }
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ValueType {

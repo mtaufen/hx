@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use strata::hash::blake3_hash;
 use strata::node::{header_kind, header_len, resolve_rel_addr};
 use strata::strata::{StrataRef, StrataStore};
@@ -12,7 +13,7 @@ use crate::arena_log::{
 use crate::block::{AveEntry, EavEntry, OP_ASSERT, PAGE_SIZE, VaeEntry};
 use crate::collation::{CollationKey16, cmp_val64_exact, val64_to_key16};
 use crate::lsm::{ArenaChunkMeta, BlockCache, Manifest, PageAlloc, coalesce_extents};
-use crate::schema::{AttrSchema, SchemaRegistry};
+use crate::schema::{AttrSchema, AttrTelemetryTable, SchemaRegistry, UniqueMode};
 use crate::storage::{
     MemStorage, Storage, StorageError, Superblock, WAL_START_PAGE, encode_superblock,
     select_best_superblock, wal_half_bounds,
@@ -61,6 +62,7 @@ pub struct SlateDb<S: Storage> {
     pub pending_wal_schemas: Vec<(u32, AttrSchema)>,
     pub ckpt_arena_watermark: usize,
     pub wal_scratch: Vec<u8>,
+    pub telemetry: Arc<AttrTelemetryTable>,
 }
 
 impl SlateDb<MemStorage> {
@@ -122,6 +124,7 @@ impl<S: Storage> SlateDb<S> {
                 pending_wal_schemas: Vec::new(),
                 ckpt_arena_watermark: 0,
                 wal_scratch: Vec::with_capacity(8192),
+                telemetry: Arc::new(AttrTelemetryTable::new()),
             });
         }
 
@@ -195,6 +198,7 @@ impl<S: Storage> SlateDb<S> {
             pending_wal_schemas: Vec::new(),
             ckpt_arena_watermark,
             wal_scratch: Vec::with_capacity(8192),
+            telemetry: Arc::new(AttrTelemetryTable::new()),
         })
     }
 
@@ -293,6 +297,7 @@ impl<S: Storage> SlateDb<S> {
     }
 
     pub fn scan_ave_exact(&self, a: u32, val: Val64) -> Result<Vec<AveEntry>, SlateError> {
+        self.telemetry.record_ave_read(a);
         let k = val64_to_key16(&self.store.arena, 0, val);
         let mut out = Vec::new();
         self.manifest.ave.visit_range_live(a, &k, 0, &k, u64::MAX, &self.storage, &self.cache, |_, key16, e, v| {
@@ -306,6 +311,7 @@ impl<S: Storage> SlateDb<S> {
     }
 
     pub fn find_first_ave_exact(&self, a: u32, val: Val64) -> Result<Option<u64>, SlateError> {
+        self.telemetry.record_ave_read(a);
         let k = val64_to_key16(&self.store.arena, 0, val);
         let mut hit = None;
         self.manifest.ave.visit_range_live(a, &k, 0, &k, u64::MAX, &self.storage, &self.cache, |_, key16, e, v| {
@@ -317,6 +323,58 @@ impl<S: Storage> SlateDb<S> {
             true
         })?;
         Ok(hit)
+    }
+
+    pub fn attr_telemetry(&self, attr: &str) -> Option<(u64, u64, u64)> {
+        let aid = self.store.syms.lookup(attr.as_bytes())?;
+        Some(self.telemetry.snapshot(aid))
+    }
+
+    /// Demote write-heavy, zero-AVE-read attributes to `noindex = true` to eliminate
+    /// secondary `AVE` write amplification automatically.
+    pub fn auto_tune_ave(&mut self, min_writes_for_demote: u64) -> Vec<u32> {
+        let mut demoted = Vec::new();
+        let aids: Vec<(u32, AttrSchema)> = self.schema.schemas.iter().map(|(&k, &v)| (k, v)).collect();
+        for (aid, mut sc) in aids {
+            if sc.unique == UniqueMode::None && !sc.noindex {
+                let (ave_reads, ave_writes, _) = self.telemetry.snapshot(aid);
+                if ave_writes >= min_writes_for_demote && ave_reads == 0 {
+                    sc.noindex = true;
+                    self.schema.schemas.insert(aid, sc);
+                    self.pending_wal_schemas.push((aid, sc));
+                    demoted.push(aid);
+                }
+            }
+        }
+        demoted
+    }
+
+    /// Rebuild `AVE` index for a previously `noindex` attribute from `EAV` and mark it indexed.
+    pub fn rebuild_ave_for_attr(&mut self, attr: &str) -> Result<usize, SlateError> {
+        let aid = self
+            .store
+            .syms
+            .lookup(attr.as_bytes())
+            .ok_or_else(|| SlateError::InvalidQuery(format!("unknown attribute: {}", attr)))?;
+        let mut entries = Vec::new();
+        self.manifest.eav.visit_range_live(0, 0, 0, u64::MAX, u32::MAX, u64::MAX, &self.storage, &self.cache, |e, a, v| {
+            if a == aid {
+                let k16 = val64_to_key16(&self.store.arena, 0, Val64 { raw: v });
+                entries.push(AveEntry { a: aid, key16: k16, e, v, op: OP_ASSERT });
+            }
+            true
+        })?;
+        let cnt = entries.len();
+        if !entries.is_empty() {
+            self.manifest.ave.apply_batch(entries);
+        }
+        let mut sc = self.schema.get(aid);
+        if sc.noindex {
+            sc.noindex = false;
+            self.schema.schemas.insert(aid, sc);
+            self.pending_wal_schemas.push((aid, sc));
+        }
+        Ok(cnt)
     }
 
     pub fn scan_ave_attr(&self, a: u32) -> Result<Vec<AveEntry>, SlateError> {
@@ -696,67 +754,79 @@ pub(crate) fn ensure_attr_id(store: &mut StrataStore, name: &str) -> Result<u32,
     store.syms.intern(name.as_bytes()).ok_or(SlateError::ArenaFull)
 }
 
+#[inline]
+pub(crate) fn encode_i64_to_db(store: &mut StrataStore, i: i64) -> Result<Val64, SlateError> {
+    if i >= I48_MIN && i <= I48_MAX {
+        Ok(encode_i48(i))
+    } else {
+        let r = store.int(i).ok_or(SlateError::ArenaFull)?;
+        if val_tag(r.val) == ValTag::Ref44 {
+            let (_, rel) = decode_ref44(r.val);
+            let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
+                .ok_or(SlateError::ArenaFull)?;
+            strata::node::make_rel_ref(strata::val64::KIND_I64, 0, target)
+                .ok_or(SlateError::ArenaFull)
+        } else {
+            Ok(r.val)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn encode_u64_to_db(store: &mut StrataStore, u: u64) -> Result<Val64, SlateError> {
+    if u <= I48_MAX as u64 {
+        Ok(encode_i48(u as i64))
+    } else {
+        let r = store.uint(u).ok_or(SlateError::ArenaFull)?;
+        if val_tag(r.val) == ValTag::Ref44 {
+            let (_, rel) = decode_ref44(r.val);
+            let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
+                .ok_or(SlateError::ArenaFull)?;
+            strata::node::make_rel_ref(strata::val64::KIND_U64, 0, target)
+                .ok_or(SlateError::ArenaFull)
+        } else {
+            Ok(r.val)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn encode_str_bytes_to_db(store: &mut StrataStore, bytes: &[u8]) -> Result<Val64, SlateError> {
+    let r = store.str_bytes(bytes).ok_or(SlateError::ArenaFull)?;
+    if val_tag(r.val) == ValTag::Ref44 {
+        let (_, rel) = decode_ref44(r.val);
+        let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
+            .ok_or(SlateError::ArenaFull)?;
+        strata::node::make_rel_ref(strata::val64::KIND_STR, 0, target)
+            .ok_or(SlateError::ArenaFull)
+    } else {
+        Ok(r.val)
+    }
+}
+
+#[inline]
+pub(crate) fn encode_bin_bytes_to_db(store: &mut StrataStore, bytes: &[u8]) -> Result<Val64, SlateError> {
+    let r = store.bin(bytes).ok_or(SlateError::ArenaFull)?;
+    if val_tag(r.val) == ValTag::Ref44 {
+        let (_, rel) = decode_ref44(r.val);
+        let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
+            .ok_or(SlateError::ArenaFull)?;
+        strata::node::make_rel_ref(strata::val64::KIND_BIN, 0, target)
+            .ok_or(SlateError::ArenaFull)
+    } else {
+        Ok(r.val)
+    }
+}
+
 pub(crate) fn encode_tx_primitive(store: &mut StrataStore, val: TxPrimitive) -> Result<Val64, SlateError> {
     match val {
         TxPrimitive::Nil => Ok(strata::val64::val_nil()),
         TxPrimitive::Bool(b) => Ok(strata::val64::val_bool(b)),
-        TxPrimitive::Int(i) => {
-            if i >= I48_MIN && i <= I48_MAX {
-                Ok(encode_i48(i))
-            } else {
-                let r = store.int(i).ok_or(SlateError::ArenaFull)?;
-                if val_tag(r.val) == ValTag::Ref44 {
-                    let (_, rel) = decode_ref44(r.val);
-                    let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
-                        .ok_or(SlateError::ArenaFull)?;
-                    strata::node::make_rel_ref(strata::val64::KIND_I64, 0, target)
-                        .ok_or(SlateError::ArenaFull)
-                } else {
-                    Ok(r.val)
-                }
-            }
-        }
-        TxPrimitive::UInt(u) => {
-            if u <= I48_MAX as u64 {
-                Ok(encode_i48(u as i64))
-            } else {
-                let r = store.uint(u).ok_or(SlateError::ArenaFull)?;
-                if val_tag(r.val) == ValTag::Ref44 {
-                    let (_, rel) = decode_ref44(r.val);
-                    let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
-                        .ok_or(SlateError::ArenaFull)?;
-                    strata::node::make_rel_ref(strata::val64::KIND_U64, 0, target)
-                        .ok_or(SlateError::ArenaFull)
-                } else {
-                    Ok(r.val)
-                }
-            }
-        }
+        TxPrimitive::Int(i) => encode_i64_to_db(store, i),
+        TxPrimitive::UInt(u) => encode_u64_to_db(store, u),
         TxPrimitive::Float(f) => Ok(strata::val64::canonicalize_f64_bits(f.to_bits())),
-        TxPrimitive::Str(s) => {
-            let r = store.str_bytes(s.as_bytes()).ok_or(SlateError::ArenaFull)?;
-            if val_tag(r.val) == ValTag::Ref44 {
-                let (_, rel) = decode_ref44(r.val);
-                let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
-                    .ok_or(SlateError::ArenaFull)?;
-                strata::node::make_rel_ref(strata::val64::KIND_STR, 0, target)
-                    .ok_or(SlateError::ArenaFull)
-            } else {
-                Ok(r.val)
-            }
-        }
-        TxPrimitive::Bin(b) => {
-            let r = store.bin(&b).ok_or(SlateError::ArenaFull)?;
-            if val_tag(r.val) == ValTag::Ref44 {
-                let (_, rel) = decode_ref44(r.val);
-                let target = resolve_rel_addr(r.slot_base, rel, store.arena.len(), false)
-                    .ok_or(SlateError::ArenaFull)?;
-                strata::node::make_rel_ref(strata::val64::KIND_BIN, 0, target)
-                    .ok_or(SlateError::ArenaFull)
-            } else {
-                Ok(r.val)
-            }
-        }
+        TxPrimitive::Str(s) => encode_str_bytes_to_db(store, s.as_bytes()),
+        TxPrimitive::Bin(b) => encode_bin_bytes_to_db(store, &b),
     }
 }
 

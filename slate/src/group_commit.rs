@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -6,10 +6,10 @@ use strata::hash::blake3_hash;
 use strata::strata::{StrataRef, StrataStore};
 
 use crate::arena_log::{encode_arena_chunk, encode_sym_schema};
-use crate::block::{EavEntry, PAGE_SIZE};
+use crate::block::{AveEntry, EavEntry, PAGE_SIZE, VaeEntry};
 use crate::db::{SlateDb, SlateError, SlateSnapshot, compute_root_merkle_parts, page_span};
 use crate::lsm::{
-    ArenaChunkMeta, AveBlockMeta, BlockCache, EavBlockMeta, PageAlloc, VaeBlockMeta,
+    ArenaChunkMeta, AveBlockMeta, BlockCache, EavBlockMeta, MemTable, PageAlloc, VaeBlockMeta,
     coalesce_extents,
 };
 use crate::query::PreparedQuery;
@@ -18,12 +18,17 @@ use crate::schema::AttrSchema;
 use crate::storage::{
     Storage, Superblock, WAL_HEADER_SIZE, encode_superblock, wal_half_bounds,
 };
-use crate::tx::{TxBuilder, TxReport};
+use crate::tx::{AttrHandle, TxBuilder, TxReport, TypedTxBatch};
 use crate::wal::{WalDeltaRef, write_wal_delta_with_scratch};
+
+enum PendingKind {
+    Builder(TxBuilder),
+    Typed(TypedTxBatch),
+}
 
 struct PendingTx {
     ticket: u64,
-    tx: TxBuilder,
+    kind: PendingKind,
 }
 
 struct QueueState {
@@ -35,9 +40,9 @@ struct QueueState {
 
 struct BgCheckpointJob {
     // Frozen memtables shared read-only with foreground `flushing`.
-    frozen_eav: Arc<BTreeMap<(u64, u32, u64), u8>>,
-    frozen_ave: Arc<BTreeMap<(u32, [u8; 16], u64, u64), u8>>,
-    frozen_vae: Arc<BTreeMap<(u64, u32, u64), u8>>,
+    frozen_eav: Arc<MemTable<EavEntry>>,
+    frozen_ave: Arc<MemTable<AveEntry>>,
+    frozen_vae: Arc<MemTable<VaeEntry>>,
     // Cloned disk metadata at snapshot time.
     eav_l0: Vec<Vec<EavBlockMeta>>,
     eav_l1: Vec<EavBlockMeta>,
@@ -144,13 +149,13 @@ fn run_bg_checkpoint_job(
 
     manifest
         .eav
-        .flush_map_to_l0(&job.frozen_eav, &mut alloc, storage, &mut cache)?;
+        .flush_mem_table_to_l0(&job.frozen_eav, &mut alloc, storage, &mut cache)?;
     manifest
         .ave
-        .flush_map_to_l0(&job.frozen_ave, &mut alloc, storage, &mut cache)?;
+        .flush_mem_table_to_l0(&job.frozen_ave, &mut alloc, storage, &mut cache)?;
     manifest
         .vae
-        .flush_map_to_l0(&job.frozen_vae, &mut alloc, storage, &mut cache)?;
+        .flush_mem_table_to_l0(&job.frozen_vae, &mut alloc, storage, &mut cache)?;
 
     let mut dead_pages = Vec::new();
     dead_pages.extend(manifest.eav.maybe_compact(&mut alloc, storage, &mut cache, false)?);
@@ -492,13 +497,26 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
         Ok(())
     }
 
+    pub fn attr_handle(&self, name: &str) -> Result<AttrHandle, SlateError> {
+        let mut db = self.db.lock().unwrap();
+        db.attr_handle(name)
+    }
+
     pub fn transact(&self, tx: TxBuilder) -> Result<TxReport, SlateError> {
+        self.submit_pending(PendingKind::Builder(tx))
+    }
+
+    pub fn transact_typed(&self, batch: TypedTxBatch) -> Result<TxReport, SlateError> {
+        self.submit_pending(PendingKind::Typed(batch))
+    }
+
+    fn submit_pending(&self, kind: PendingKind) -> Result<TxReport, SlateError> {
         let my_ticket: u64;
         {
             let mut q = self.queue.lock().unwrap();
             my_ticket = q.next_ticket;
             q.next_ticket += 1;
-            q.pending.push(PendingTx { ticket: my_ticket, tx });
+            q.pending.push(PendingTx { ticket: my_ticket, kind });
 
             loop {
                 if let Some(res) = q.results.remove(&my_ticket) {
@@ -548,7 +566,11 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
             }
 
             for item in batch {
-                match db.transact_staged(item.tx) {
+                let staged = match item.kind {
+                    PendingKind::Builder(tx) => db.transact_staged(tx),
+                    PendingKind::Typed(tb) => db.transact_typed_staged(&tb),
+                };
+                match staged {
                     Ok((rep, eav)) => {
                         any_ok = true;
                         combined_eav.extend(eav);

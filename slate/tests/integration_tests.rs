@@ -778,3 +778,90 @@ fn test_group_commit_concurrent_writers_bg_ckpt_and_reopen() {
     assert_eq!(cnt2, 1280);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn test_bloom_64kb_extents_and_adaptive_ave_telemetry() {
+    use slate::tx::{AttrHandle, TypedTxBatch};
+
+    let path = std::env::temp_dir().join("slate_bloom_extents_test.db");
+    let _ = std::fs::remove_file(&path);
+
+    let storage = FileStorage::open(&path).unwrap();
+    let mut db = SlateDb::open(storage).unwrap();
+    db.define_attr(":doc/id", AttrSchema::new(ValueType::Int).unique(UniqueMode::Value));
+    db.define_attr(":doc/payload", AttrSchema::new(ValueType::Str));
+
+    let h_id: AttrHandle = db.attr_handle(":doc/id").unwrap();
+    let h_payload: AttrHandle = db.attr_handle(":doc/payload").unwrap();
+
+    // Flush across 5 batches (> L0_COMPACT_TRIGGER) so L1/L2 64KB extents & BlockBlooms are built!
+    for round in 0..5u64 {
+        let mut tb = TypedTxBatch::new_fresh(1200, 12000);
+        for i in 0..600u64 {
+            let seq = round * 600 + i + 1;
+            let eid = db.alloc_eid();
+            tb.assert_i64(eid, h_id, seq as i64);
+            tb.assert_str(eid, h_payload, &format!("payload-{}", seq));
+        }
+        db.transact_typed(&tb).unwrap();
+        db.flush_and_commit().unwrap();
+    }
+
+    assert!(!db.manifest.eav.l1.is_empty() || !db.manifest.eav.l2.is_empty());
+    for m in db.manifest.eav.l1.iter().chain(db.manifest.eav.l2.iter()) {
+        assert!(m.bloom.is_some());
+    }
+    for m in db.manifest.ave.l1.iter().chain(db.manifest.ave.l2.iter()) {
+        assert!(m.bloom.is_some());
+    }
+
+    // Verify point lookup hits and non-existent lookup misses (exercising Bloom filter skips)
+    let q_hit = Query::find_scalar(FindExpr::Var(Var(0)))
+        .where_pat(Term::var(1), ":doc/id", Term::val(1500i64))
+        .where_pat(Term::var(1), ":doc/payload", Term::var(0));
+    let (sh, rh) = db.query(&q_hit, &[]).unwrap();
+    assert_eq!(read_str(&sh, rh), "payload-1500");
+
+    let q_miss = Query::find_scalar(FindExpr::Var(Var(0)))
+        .where_pat(Term::var(1), ":doc/id", Term::val(999999i64))
+        .where_pat(Term::var(1), ":doc/payload", Term::var(0));
+    let (_, rm) = db.query(&q_miss, &[]).unwrap();
+    assert!(rm.val == strata::val64::val_nil());
+
+    // Telemetry & adaptive AVE demotion/rebuild
+    let (reads_id, writes_id, _) = db.attr_telemetry(":doc/id").unwrap();
+    assert!(writes_id >= 3000);
+    assert!(reads_id >= 2);
+    let (_, writes_pay, _) = db.attr_telemetry(":doc/payload").unwrap();
+    assert_eq!(writes_pay, 3000);
+
+    // Demote write-heavy zero-AVE-read `:doc/payload` to noindex
+    let demoted = db.auto_tune_ave(1000);
+    assert_eq!(demoted, vec![h_payload.0]);
+    assert!(db.schema.get(h_payload.0).noindex);
+
+    // Rebuild AVE from EAV when later queried by value
+    let rebuilt = db.rebuild_ave_for_attr(":doc/payload").unwrap();
+    assert_eq!(rebuilt, 3000);
+    assert!(!db.schema.get(h_payload.0).noindex);
+
+    let q_by_payload = Query::find_scalar(FindExpr::Var(Var(0)))
+        .where_pat(Term::var(1), ":doc/payload", Term::val("payload-2500"))
+        .where_pat(Term::var(1), ":doc/id", Term::var(0));
+    let (sp, rp) = db.query(&q_by_payload, &[]).unwrap();
+    assert_eq!(sp.read_i64(rp).unwrap(), 2500);
+
+    db.flush_and_commit().unwrap();
+    drop(db);
+
+    // Reopen and verify Bloom metadata + rebuilt AVE survived Manifest serialization
+    let storage2 = FileStorage::open(&path).unwrap();
+    let db2 = SlateDb::open(storage2).unwrap();
+    db2.verify_all_checksums().unwrap();
+    for m in db2.manifest.eav.l1.iter().chain(db2.manifest.eav.l2.iter()) {
+        assert!(m.bloom.is_some());
+    }
+    let (sp2, rp2) = db2.query(&q_by_payload, &[]).unwrap();
+    assert_eq!(sp2.read_i64(rp2).unwrap(), 2500);
+    let _ = std::fs::remove_file(&path);
+}

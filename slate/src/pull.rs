@@ -307,6 +307,7 @@ impl SlateSnapshot {
             schema: &self.schema,
             storage,
             cache: &cache,
+            telemetry: None,
         };
         let mut out_store = StrataStore::new();
         let root = pull_entity_with_view(&view, eid, spec, &mut out_store, 0)?;

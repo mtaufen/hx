@@ -21,6 +21,101 @@ pub const OP_ASSERT: u8 = 1u8;
 pub const CAP_EAV: usize = 192;
 pub const CAP_AVE: usize = 108;
 pub const CAP_VAE: usize = 192;
+pub const EXTENT_MAX_PAGES: usize = 16usize; // 64 KiB physical extent = 16 * 4 KiB seekable sub-blocks
+
+pub fn extent_sub_page(base_page: u64, sub_idx: usize, _block_count: usize) -> (page_id: u64)
+    requires
+        sub_idx < _block_count,
+        _block_count <= EXTENT_MAX_PAGES,
+        base_page <= u64::MAX - (EXTENT_MAX_PAGES as u64),
+    ensures
+        page_id == base_page + (sub_idx as u64),
+        page_id < base_page + (_block_count as u64),
+{
+    base_page + (sub_idx as u64)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct BlockBloom {
+    pub words: [u64; 8],
+}
+
+pub fn bloom_hash_u64(x: u64) -> u64 {
+    let h1 = x ^ (x >> 30u64);
+    let h2 = h1.wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+    let h3 = h2 ^ (h2 >> 27u64);
+    let h4 = h3.wrapping_mul(0x94d0_49bb_1331_11ebu64);
+    h4 ^ (h4 >> 31u64)
+}
+
+pub fn bloom_hash_ak(a: u32, key16: &[u8; 16]) -> u64 {
+    let mut k0: u64 = 0u64;
+    let mut k1: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < 8
+        invariant 0 <= i <= 8,
+        decreases 8 - i,
+    {
+        k0 = k0 | ((key16[i] as u64) << ((i * 8) as u64));
+        k1 = k1 | ((key16[8 + i] as u64) << ((i * 8) as u64));
+        i = i + 1;
+    }
+    let ha = bloom_hash_u64((a as u64) ^ 0x9e37_79b9_7f4a_7c15u64);
+    let hk0 = bloom_hash_u64(k0 ^ ha);
+    bloom_hash_u64(k1 ^ hk0)
+}
+
+impl BlockBloom {
+    pub fn empty() -> Self {
+        BlockBloom { words: [0u64; 8] }
+    }
+
+    pub fn insert_hash(&mut self, h: u64) {
+        let b0: usize = (h & 511u64) as usize;
+        let b1: usize = ((h >> 9u64) & 511u64) as usize;
+        let b2: usize = ((h >> 18u64) & 511u64) as usize;
+        proof {
+            assert((h & 511u64) < 512u64) by (bit_vector);
+            assert(((h >> 9u64) & 511u64) < 512u64) by (bit_vector);
+            assert(((h >> 18u64) & 511u64) < 512u64) by (bit_vector);
+            assert((b0 >> 6usize) < 8usize && (b0 & 63usize) < 64usize) by (bit_vector) requires b0 < 512usize;
+            assert((b1 >> 6usize) < 8usize && (b1 & 63usize) < 64usize) by (bit_vector) requires b1 < 512usize;
+            assert((b2 >> 6usize) < 8usize && (b2 & 63usize) < 64usize) by (bit_vector) requires b2 < 512usize;
+        }
+        let w0 = b0 >> 6usize;
+        let s0 = (b0 & 63usize) as u64;
+        self.words[w0] = self.words[w0] | (1u64 << s0);
+        let w1 = b1 >> 6usize;
+        let s1 = (b1 & 63usize) as u64;
+        self.words[w1] = self.words[w1] | (1u64 << s1);
+        let w2 = b2 >> 6usize;
+        let s2 = (b2 & 63usize) as u64;
+        self.words[w2] = self.words[w2] | (1u64 << s2);
+    }
+
+    pub fn may_contain_hash(&self, h: u64) -> bool {
+        let b0: usize = (h & 511u64) as usize;
+        let b1: usize = ((h >> 9u64) & 511u64) as usize;
+        let b2: usize = ((h >> 18u64) & 511u64) as usize;
+        proof {
+            assert((h & 511u64) < 512u64) by (bit_vector);
+            assert(((h >> 9u64) & 511u64) < 512u64) by (bit_vector);
+            assert(((h >> 18u64) & 511u64) < 512u64) by (bit_vector);
+            assert((b0 >> 6usize) < 8usize && (b0 & 63usize) < 64usize) by (bit_vector) requires b0 < 512usize;
+            assert((b1 >> 6usize) < 8usize && (b1 & 63usize) < 64usize) by (bit_vector) requires b1 < 512usize;
+            assert((b2 >> 6usize) < 8usize && (b2 & 63usize) < 64usize) by (bit_vector) requires b2 < 512usize;
+        }
+        let w0 = b0 >> 6usize;
+        let s0 = (b0 & 63usize) as u64;
+        let w1 = b1 >> 6usize;
+        let s1 = (b1 & 63usize) as u64;
+        let w2 = b2 >> 6usize;
+        let s2 = (b2 & 63usize) as u64;
+        ((self.words[w0] >> s0) & 1u64) != 0u64
+            && ((self.words[w1] >> s1) & 1u64) != 0u64
+            && ((self.words[w2] >> s2) & 1u64) != 0u64
+    }
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct EavEntry {

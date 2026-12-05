@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use slate::query_ast::{FindExpr, Query, QueryVal, Term, Var};
 use slate::schema::{AttrSchema, UniqueMode, ValueType};
-use slate::{EntityArg, FileStorage, GroupCommitDb, QueryScratch, SlateDb, TxBuilder};
+use slate::{EntityArg, FileStorage, GroupCommitDb, QueryScratch, SlateDb, TxBuilder, TypedTxBatch};
 
 const FIRST_NAMES: [&str; 32] = [
     "Avery", "Camila", "Charlotte", "Daniel", "Elijah", "Emma", "Ethan", "Grace",
@@ -265,6 +265,69 @@ fn run_group_commit(path: &PathBuf, threads: usize, total: usize, batch: usize) 
     let _ = std::fs::remove_file(path);
 }
 
+fn run_group_commit_typed(path: &PathBuf, threads: usize, total: usize, batch: usize) {
+    let mut db = fresh_db(path);
+    let h_id = db.attr_handle(":person/id").unwrap();
+    let h_first = db.attr_handle(":person/first-name").unwrap();
+    let h_last = db.attr_handle(":person/last-name").unwrap();
+    let h_age = db.attr_handle(":person/age").unwrap();
+    let gc = Arc::new(GroupCommitDb::new(db));
+    let per_thread = total / threads;
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(threads);
+    for tid in 0..threads {
+        let gc_w = Arc::clone(&gc);
+        handles.push(std::thread::spawn(move || {
+            let mut lats = Vec::with_capacity((per_thread + batch - 1) / batch);
+            let mut done = 0usize;
+            while done < per_thread {
+                let take = batch.min(per_thread - done);
+                let mut tb = TypedTxBatch::new_fresh(take * 4, take * 24);
+                for k in 0..take {
+                    let seq = ((tid * per_thread) + done + k + 1) as u64;
+                    let p = person_record(42, seq * 2, seq);
+                    let eid = seq + 10_000_000;
+                    tb.assert_str(eid, h_id, &p.id);
+                    tb.assert_str(eid, h_first, p.first);
+                    tb.assert_str(eid, h_last, p.last);
+                    tb.assert_i64(eid, h_age, p.age);
+                }
+                let bt0 = Instant::now();
+                gc_w.transact_typed(tb).unwrap();
+                lats.push(bt0.elapsed().as_secs_f64() * 1_000_000.0);
+                done += take;
+            }
+            lats
+        }));
+    }
+    let mut all_lats = Vec::new();
+    for h in handles {
+        all_lats.extend(h.join().unwrap());
+    }
+    let dt = t0.elapsed();
+    let actual_total = per_thread * threads;
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    all_lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p50 = all_lats[all_lats.len() / 2];
+    let p99 = all_lats[(all_lats.len() * 99) / 100];
+    let recs_s = (actual_total as f64) / dt.as_secs_f64();
+    let txs_s = (all_lats.len() as f64) / dt.as_secs_f64();
+    println!(
+        "gc-typed-{:<2}t batch={:<4} total={:<6} elapsed={:>7.1} ms  rec/s={:>9.1}  tx/s={:>8.1}  p50={:>7.0}us  p99={:>7.0}us  disk={:.2} MB",
+        threads,
+        batch,
+        actual_total,
+        dt.as_secs_f64() * 1000.0,
+        recs_s,
+        txs_s,
+        p50,
+        p99,
+        (file_bytes as f64) / (1024.0 * 1024.0),
+    );
+    drop(gc);
+    let _ = std::fs::remove_file(path);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let base_dir = PathBuf::from("/tmp/slate-write-bench");
@@ -287,4 +350,5 @@ fn main() {
     run_group_commit(&base_dir.join("gc_16t_b10.slate"), 16, total_b100, 10);
     run_group_commit(&base_dir.join("gc_16t_b100.slate"), 16, total_b1000, 100);
     run_group_commit(&base_dir.join("gc_32t_b100.slate"), 32, total_b1000 * 2, 100);
+    run_group_commit_typed(&base_dir.join("gc_typed_16t_b100.slate"), 16, total_b1000, 100);
 }

@@ -3,7 +3,7 @@ use slate::query_ast::{
     Bind, FindExpr, PredOp, Query, QueryVal, RuleDef, RuleSet, Term, Var, WhereClause,
 };
 use slate::schema::{AttrSchema, ValueType};
-use slate::{EntityArg, QueryScratch, SlateDb, TxBuilder, TxVal};
+use slate::{EntityArg, QueryScratch, SlateDb, TxBuilder, TxVal, TypedTxBatch};
 use strata::strata::StrataStore;
 
 struct Person {
@@ -174,6 +174,28 @@ fn main() {
         std::hint::black_box(db.commit_seq());
     });
     println!("add-all (TxBuilder, 100k datoms):        {}", fmt_ms(add_all_ms));
+
+    // add-all (TypedTxBatch, 100k datoms)
+    let add_all_typed_ms = bench_once_ms(5, || {
+        let mut db = SlateDb::open_in_memory().unwrap();
+        setup_schema(&mut db);
+        let h_name = db.attr_handle(":name").unwrap();
+        let h_last = db.attr_handle(":last-name").unwrap();
+        let h_sex = db.attr_handle(":sex").unwrap();
+        let h_age = db.attr_handle(":age").unwrap();
+        let h_sal = db.attr_handle(":salary").unwrap();
+        let mut batch = TypedTxBatch::new_fresh(people.len() * 5, people.len() * 24);
+        for p in &people {
+            batch.assert_str(p.id, h_name, p.name);
+            batch.assert_str(p.id, h_last, p.last_name);
+            batch.assert_str(p.id, h_sex, p.sex);
+            batch.assert_i64(p.id, h_age, p.age);
+            batch.assert_i64(p.id, h_sal, p.salary);
+        }
+        let rep = db.transact_typed(&batch).unwrap();
+        std::hint::black_box(rep.datoms_asserted);
+    });
+    println!("add-all (TypedTxBatch, 100k datoms):     {}", fmt_ms(add_all_typed_ms));
 
     // add-all-strata (zero-copy STRATA)
     let mut ext = StrataStore::new();

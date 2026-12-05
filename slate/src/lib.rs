@@ -24,4 +24,4 @@ pub use query_ast::{
 };
 pub use schema::{AttrSchema, Cardinality, UniqueMode, ValueType};
 pub use storage::{FaultySimStorage, FileStorage, MemStorage, Storage, StorageError};
-pub use tx::{EntityArg, TxBuilder, TxOp, TxReport, TxVal};
+pub use tx::{AttrHandle, EntityArg, TxBuilder, TxOp, TxReport, TxVal, TypedTxBatch};
