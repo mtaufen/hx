@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use strata::node::{header_kind, header_len, read_bytes_from_arena, resolve_rel_addr};
 use strata::strata::{StrataRef, StrataStore};
@@ -29,7 +28,7 @@ pub struct DbView<'a, S: Storage> {
     pub store: &'a StrataStore,
     pub schema: &'a SchemaRegistry,
     pub storage: &'a S,
-    pub cache: &'a RefCell<BlockCache>,
+    pub cache: &'a BlockCache,
 }
 
 impl<'a, S: Storage> DbView<'a, S> {
@@ -44,13 +43,11 @@ impl<'a, S: Storage> DbView<'a, S> {
     }
 
     pub fn scan_eav(&self, e: u64, a_opt: Option<u32>) -> Result<Vec<EavEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.eav.scan_entity(e, a_opt, self.storage, &mut cache)?)
+        Ok(self.manifest.eav.scan_entity(e, a_opt, self.storage, self.cache)?)
     }
 
     pub fn scan_all_eav(&self) -> Result<Vec<EavEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.eav.scan_all_live(self.storage, &mut cache)?)
+        Ok(self.manifest.eav.scan_all_live(self.storage, self.cache)?)
     }
 
     pub fn scan_ave_range(
@@ -59,18 +56,49 @@ impl<'a, S: Storage> DbView<'a, S> {
         lo_k: &CollationKey16,
         hi_k: &CollationKey16,
     ) -> Result<Vec<AveEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.ave.scan_range(a, lo_k, 0, hi_k, u64::MAX, self.storage, &mut cache)?)
+        Ok(self.manifest.ave.scan_range(a, lo_k, 0, hi_k, u64::MAX, self.storage, self.cache)?)
     }
 
     pub fn scan_ave_attr(&self, a: u32) -> Result<Vec<AveEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.ave.scan_attr(a, self.storage, &mut cache)?)
+        Ok(self.manifest.ave.scan_attr(a, self.storage, self.cache)?)
     }
 
     pub fn scan_vae(&self, v_ref: u64, a_opt: Option<u32>) -> Result<Vec<VaeEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.vae.scan_ref(v_ref, a_opt, self.storage, &mut cache)?)
+        Ok(self.manifest.vae.scan_ref(v_ref, a_opt, self.storage, self.cache)?)
+    }
+
+    pub fn visit_eav<F>(&self, e: u64, a_opt: Option<u32>, f: F) -> Result<(), SlateError>
+    where
+        F: FnMut(u64, u32, u64) -> bool,
+    {
+        Ok(self.manifest.eav.visit_entity_live(e, a_opt, self.storage, self.cache, f)?)
+    }
+
+    pub fn visit_ave_range<F>(
+        &self,
+        a: u32,
+        lo_k: &CollationKey16,
+        hi_k: &CollationKey16,
+        f: F,
+    ) -> Result<(), SlateError>
+    where
+        F: FnMut(u32, CollationKey16, u64, u64) -> bool,
+    {
+        Ok(self.manifest.ave.visit_range_live(a, lo_k, 0, hi_k, u64::MAX, self.storage, self.cache, f)?)
+    }
+
+    pub fn visit_ave_attr<F>(&self, a: u32, f: F) -> Result<(), SlateError>
+    where
+        F: FnMut(u32, CollationKey16, u64, u64) -> bool,
+    {
+        Ok(self.manifest.ave.visit_attr_live(a, self.storage, self.cache, f)?)
+    }
+
+    pub fn visit_vae<F>(&self, v_ref: u64, a_opt: Option<u32>, f: F) -> Result<(), SlateError>
+    where
+        F: FnMut(u64, u32, u64) -> bool,
+    {
+        Ok(self.manifest.vae.visit_ref_live(v_ref, a_opt, self.storage, self.cache, f)?)
     }
 
     pub fn encode_eid_raw(&self, eid: u64) -> Option<u64> {
@@ -100,33 +128,145 @@ impl<'a, S: Storage> DbView<'a, S> {
 #[derive(Clone, Debug)]
 pub struct Relation {
     pub vars: Vec<Var>,
-    pub rows: Vec<Vec<u64>>,
+    pub width: usize,
+    pub num_rows: usize,
+    pub data: Vec<u64>,
+    pub distinct: bool,
 }
 
 impl Relation {
     pub fn unit() -> Self {
-        Self { vars: Vec::new(), rows: vec![Vec::new()] }
+        Self {
+            vars: Vec::new(),
+            width: 0,
+            num_rows: 1,
+            data: Vec::new(),
+            distinct: true,
+        }
     }
 
     pub fn empty(vars: Vec<Var>) -> Self {
-        Self { vars, rows: Vec::new() }
+        let width = vars.len();
+        Self {
+            vars,
+            width,
+            num_rows: 0,
+            data: Vec::new(),
+            distinct: true,
+        }
+    }
+
+    pub fn from_parts(vars: Vec<Var>, data: Vec<u64>, distinct: bool) -> Self {
+        let width = vars.len();
+        let num_rows = if width == 0 {
+            if data.is_empty() { 0 } else { 1 }
+        } else {
+            data.len() / width
+        };
+        Self { vars, width, num_rows, data, distinct }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num_rows == 0
+    }
+
+    #[inline]
+    pub fn row(&self, idx: usize) -> &[u64] {
+        let start = idx * self.width;
+        &self.data[start..start + self.width]
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, idx: usize) -> &mut [u64] {
+        let start = idx * self.width;
+        &mut self.data[start..start + self.width]
+    }
+
+    #[inline]
+    pub fn push_row(&mut self, slice: &[u64]) {
+        debug_assert_eq!(slice.len(), self.width);
+        self.data.extend_from_slice(slice);
+        self.num_rows += 1;
     }
 
     pub fn var_index(&self, v: Var) -> Option<usize> {
         self.vars.iter().position(|x| *x == v)
     }
+
+    pub fn retain_rows<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&[u64]) -> bool,
+    {
+        if self.width == 0 {
+            if self.num_rows > 0 && !keep(&[]) {
+                self.num_rows = 0;
+            }
+            return;
+        }
+        let w = self.width;
+        let mut write = 0usize;
+        for r in 0..self.num_rows {
+            let s = r * w;
+            if keep(&self.data[s..s + w]) {
+                if write != r {
+                    self.data.copy_within(s..s + w, write * w);
+                }
+                write += 1;
+            }
+        }
+        self.data.truncate(write * w);
+        self.num_rows = write;
+    }
+}
+
+#[derive(Default)]
+pub struct FlatHashIndex {
+    pub heads: Vec<u32>,
+    pub next: Vec<u32>,
+    pub hashes: Vec<u64>,
+    pub mask: usize,
+}
+
+impl FlatHashIndex {
+    pub fn reset(&mut self, n: usize) {
+        let cap = (n.saturating_mul(2)).next_power_of_two().max(16);
+        if self.heads.len() < cap {
+            self.heads.resize(cap, u32::MAX);
+        }
+        self.heads[..cap].fill(u32::MAX);
+        self.next.clear();
+        self.next.reserve(n);
+        self.hashes.clear();
+        self.hashes.reserve(n);
+        self.mask = cap - 1;
+    }
+
+    #[inline]
+    pub fn insert(&mut self, row_idx: usize, h: u64) {
+        let b = (h as usize) & self.mask;
+        let prev = self.heads[b];
+        self.next.push(prev);
+        self.hashes.push(h);
+        self.heads[b] = row_idx as u32;
+    }
+
+    #[inline]
+    pub fn head(&self, h: u64) -> u32 {
+        self.heads[(h as usize) & self.mask]
+    }
 }
 
 #[derive(Default)]
 pub struct QueryScratch {
-    pub buckets: HashMap<u64, Vec<usize>>,
+    pub flat_hash: FlatHashIndex,
     pub temp_store: Option<StrataStore>,
 }
 
 impl QueryScratch {
     pub fn new() -> Self {
         Self {
-            buckets: HashMap::new(),
+            flat_hash: FlatHashIndex::default(),
             temp_store: None,
         }
     }
@@ -166,7 +306,7 @@ impl SlateSnapshot {
         query: &Query,
         binds: &[Bind],
     ) -> Result<(StrataStore, StrataRef), SlateError> {
-        let cache = RefCell::new(BlockCache::new());
+        let cache = BlockCache::new();
         let view = DbView {
             manifest: &self.manifest,
             store: &self.store,
@@ -424,22 +564,27 @@ fn build_initial_relation<S: Storage>(
     view: &DbView<'_, S>,
     binds: &[Bind],
     bind_store: &mut StrataStore,
+    flat_hash: &mut FlatHashIndex,
 ) -> Result<Relation, SlateError> {
     let mut rel = Relation::unit();
     for b in binds {
         match b {
             Bind::Scalar(var, qv) => {
                 let (val, in_tmp) = encode_qv_into_scratch(view, qv, bind_store)?;
-                // Note: if in_tmp, we encode strings/bins into view-compatible or query-local representation.
-                // To unify cleanly with DB values, intern/import into bind_store if needed, OR keep raw if inline.
                 let _ = in_tmp;
                 if let Some(col) = rel.var_index(*var) {
-                    rel.rows.retain(|r| r[col] == val.raw);
+                    rel.retain_rows(|r| r[col] == val.raw);
                 } else {
-                    rel.vars.push(*var);
-                    for row in &mut rel.rows {
-                        row.push(val.raw);
+                    let old_w = rel.width;
+                    let new_w = old_w + 1;
+                    let mut next_data = Vec::with_capacity(rel.num_rows * new_w);
+                    for r in 0..rel.num_rows {
+                        next_data.extend_from_slice(rel.row(r));
+                        next_data.push(val.raw);
                     }
+                    rel.vars.push(*var);
+                    rel.width = new_w;
+                    rel.data = next_data;
                 }
             }
             Bind::Coll(var, vals) => {
@@ -449,38 +594,42 @@ fn build_initial_relation<S: Storage>(
                     enc.push(v.raw);
                 }
                 if let Some(col) = rel.var_index(*var) {
-                    rel.rows.retain(|r| enc.contains(&r[col]));
+                    rel.retain_rows(|r| enc.contains(&r[col]));
                 } else {
-                    rel.vars.push(*var);
-                    let mut next_rows = Vec::with_capacity(rel.rows.len() * enc.len().max(1));
-                    for row in &rel.rows {
+                    let old_w = rel.width;
+                    let new_w = old_w + 1;
+                    let mut next_data = Vec::with_capacity(rel.num_rows * enc.len().max(1) * new_w);
+                    for r in 0..rel.num_rows {
+                        let row = rel.row(r);
                         for &val in &enc {
-                            let mut nr = row.clone();
-                            nr.push(val);
-                            next_rows.push(nr);
+                            next_data.extend_from_slice(row);
+                            next_data.push(val);
                         }
                     }
-                    rel.rows = next_rows;
+                    rel.vars.push(*var);
+                    rel.width = new_w;
+                    rel.data = next_data;
+                    rel.distinct = false;
                 }
             }
             Bind::Rel(vars, tuples) => {
                 let mut sub = Relation::empty(vars.clone());
+                sub.data.reserve(tuples.len() * vars.len());
                 for tup in tuples {
                     if tup.len() != vars.len() {
                         return Err(SlateError::InvalidQuery("Bind::Rel tuple width mismatch".into()));
                     }
-                    let mut row = Vec::with_capacity(vars.len());
                     for qv in tup {
                         let (v, _) = encode_qv_into_scratch(view, qv, bind_store)?;
-                        row.push(v.raw);
+                        sub.data.push(v.raw);
                     }
-                    sub.rows.push(row);
+                    sub.num_rows += 1;
                 }
-                rel = hash_join(view, rel, sub, &mut HashMap::new());
+                sub.distinct = false;
+                rel = hash_join(view, rel, sub, flat_hash);
             }
             Bind::Strata(var, _sref) => {
                 let _ = var;
-                // Handled if needed for passing external StrataRef vectors
                 return Err(SlateError::InvalidQuery("Bind::Strata not yet bound".into()));
             }
         }
@@ -574,7 +723,7 @@ fn execute_with_view<S: Storage>(
     let initial = if rel_binds.is_empty() {
         None
     } else {
-        Some(build_initial_relation(view, &rel_binds, &mut bind_store)?)
+        Some(build_initial_relation(view, &rel_binds, &mut bind_store, &mut scratch.flat_hash)?)
     };
 
     let derived = if query.rules.rules.is_empty() {
@@ -583,14 +732,22 @@ fn execute_with_view<S: Storage>(
         evaluate_rules(view, &query.rules, scratch)?
     };
 
+    let mut final_live: HashSet<Var> = HashSet::new();
+    let has_agg = collect_find_live_vars(&query.find, &mut final_live);
+    for ob in &query.order_by {
+        final_live.insert(ob.var);
+    }
+    let live_opt = if !has_agg { Some(&final_live) } else { None };
+
     let rel = if extra_clauses.is_empty() && scalar_map.is_empty() {
-        eval_planned_clauses(
+        eval_planned_clauses_inner(
             view,
             &query.where_clauses,
             plan,
             initial,
             &derived,
             None,
+            live_opt,
             scratch,
         )?
     } else {
@@ -601,18 +758,46 @@ fn execute_with_view<S: Storage>(
             .map(|r| r.vars.iter().copied().collect())
             .unwrap_or_default();
         let combined_plan = plan_clauses(&combined, &bound, view.manifest, view.store, view.schema);
-        eval_planned_clauses(
+        eval_planned_clauses_inner(
             view,
             &combined,
             &combined_plan,
             initial,
             &derived,
             None,
+            live_opt,
             scratch,
         )?
     };
 
-    project_and_export(view, query, &rel)
+    project_and_export(view, query, &rel, &mut scratch.flat_hash)
+}
+
+fn collect_find_live_vars(find: &FindSpec, out: &mut HashSet<Var>) -> bool {
+    let mut has_agg = false;
+    let mut add_expr = |e: &FindExpr| match e {
+        FindExpr::Var(v) => {
+            out.insert(*v);
+        }
+        FindExpr::Count(v)
+        | FindExpr::CountDistinct(v)
+        | FindExpr::Sum(v)
+        | FindExpr::Avg(v)
+        | FindExpr::Min(v)
+        | FindExpr::Max(v) => {
+            has_agg = true;
+            out.insert(*v);
+        }
+    };
+    match find {
+        FindSpec::Rel(es) | FindSpec::Tuple(es) => {
+            for e in es {
+                add_expr(e);
+            }
+        }
+        FindSpec::Coll(e) | FindSpec::Scalar(e) => add_expr(e),
+    }
+    has_agg
 }
 
 pub fn eval_clauses_with_rules<S: Storage>(
@@ -628,7 +813,7 @@ pub fn eval_clauses_with_rules<S: Storage>(
         .map(|r| r.vars.iter().copied().collect())
         .unwrap_or_default();
     let plan = plan_clauses(clauses, &bound, view.manifest, view.store, view.schema);
-    eval_planned_clauses(view, clauses, &plan, initial, derived, delta_override, scratch)
+    eval_planned_clauses_inner(view, clauses, &plan, initial, derived, delta_override, None, scratch)
 }
 
 pub fn eval_planned_clauses<S: Storage>(
@@ -640,13 +825,46 @@ pub fn eval_planned_clauses<S: Storage>(
     delta_override: Option<(usize, &[Vec<u64>])>,
     scratch: &mut QueryScratch,
 ) -> Result<Relation, SlateError> {
+    eval_planned_clauses_inner(view, clauses, plan, initial, derived, delta_override, None, scratch)
+}
+
+fn eval_planned_clauses_inner<S: Storage>(
+    view: &DbView<'_, S>,
+    clauses: &[WhereClause],
+    plan: &QueryPlan,
+    initial: Option<Relation>,
+    derived: &DerivedRelMap,
+    delta_override: Option<(usize, &[Vec<u64>])>,
+    final_live_vars: Option<&HashSet<Var>>,
+    scratch: &mut QueryScratch,
+) -> Result<Relation, SlateError> {
     let mut rel = initial.unwrap_or_else(Relation::unit);
-    if rel.rows.is_empty() {
+    if rel.is_empty() {
         return Ok(rel);
     }
 
-    for step in &plan.steps {
-        if rel.rows.is_empty() {
+    let n_steps = plan.steps.len();
+    let needed_after: Vec<HashSet<Var>> = if let Some(flive) = final_live_vars {
+        let mut v = vec![flive.clone(); n_steps];
+        if n_steps > 1 {
+            let mut acc = flive.clone();
+            for s in (0..n_steps - 1).rev() {
+                let next_c = &clauses[plan.steps[s + 1].clause_idx];
+                let mut cv = Vec::new();
+                collect_clause_vars(next_c, &mut cv);
+                for x in cv {
+                    acc.insert(x);
+                }
+                v[s] = acc.clone();
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+
+    for (s_idx, step) in plan.steps.iter().enumerate() {
+        if rel.is_empty() {
             break;
         }
         let c_idx = step.clause_idx;
@@ -661,7 +879,7 @@ pub fn eval_planned_clauses<S: Storage>(
                     v,
                     step.index_choice,
                     step.ave_range.as_ref(),
-                    &mut scratch.buckets,
+                    &mut scratch.flat_hash,
                 )?;
             }
             WhereClause::Pred { op, lhs, rhs } => {
@@ -679,24 +897,28 @@ pub fn eval_planned_clauses<S: Storage>(
                     }
                 }
                 if let Some(col) = rel.var_index(*var) {
-                    rel.rows.retain(|row| {
+                    rel.retain_rows(|row| {
                         enc.iter().any(|(_, _, qv)| vals_equal_with_const(view, row[col], qv).unwrap_or(false))
                     });
                 } else {
-                    // Only inline constants can populate raw Val64s cleanly without mutating DB store;
-                    // for strings/bins we import into an auxiliary lookup if needed, or match against DB.
-                    rel.vars.push(*var);
-                    let mut next_rows = Vec::new();
-                    for row in &rel.rows {
+                    let old_w = rel.width;
+                    let new_w = old_w + 1;
+                    let inline_cnt = enc.iter().filter(|(opt, _, _)| opt.is_none()).count();
+                    let mut next_data = Vec::with_capacity(rel.num_rows * inline_cnt.max(1) * new_w);
+                    for r in 0..rel.num_rows {
+                        let row = rel.row(r);
                         for (opt, raw, _) in &enc {
                             if opt.is_none() {
-                                let mut nr = row.clone();
-                                nr.push(*raw);
-                                next_rows.push(nr);
+                                next_data.extend_from_slice(row);
+                                next_data.push(*raw);
                             }
                         }
                     }
-                    rel.rows = next_rows;
+                    rel.vars.push(*var);
+                    rel.width = new_w;
+                    rel.num_rows = next_data.len() / new_w;
+                    rel.data = next_data;
+                    rel.distinct = false;
                 }
             }
             WhereClause::Or(branches) => {
@@ -716,11 +938,84 @@ pub fn eval_planned_clauses<S: Storage>(
                     Some((oi, slice)) if oi == c_idx => slice,
                     _ => derived.get(name).map(|v| v.as_slice()).unwrap_or(&[]),
                 };
-                rel = eval_rule_call(view, rel, args, tups_slice, &mut scratch.buckets)?;
+                rel = eval_rule_call(view, rel, args, tups_slice, &mut scratch.flat_hash)?;
+            }
+        }
+        if let Some(live_set) = needed_after.get(s_idx) {
+            if !rel.is_empty() && rel.vars.iter().any(|v| !live_set.contains(v)) {
+                rel = project_and_dedup(view, rel, live_set, &mut scratch.flat_hash);
             }
         }
     }
     Ok(rel)
+}
+
+fn project_and_dedup<S: Storage>(
+    view: &DbView<'_, S>,
+    rel: Relation,
+    live_set: &HashSet<Var>,
+    flat_hash: &mut FlatHashIndex,
+) -> Relation {
+    let mut keep_cols = Vec::with_capacity(rel.vars.len());
+    let mut out_vars = Vec::with_capacity(rel.vars.len());
+    for (i, &v) in rel.vars.iter().enumerate() {
+        if live_set.contains(&v) {
+            keep_cols.push(i);
+            out_vars.push(v);
+        }
+    }
+    let out_w = keep_cols.len();
+    if out_w == 0 {
+        return Relation {
+            vars: Vec::new(),
+            width: 0,
+            num_rows: if rel.is_empty() { 0 } else { 1 },
+            data: Vec::new(),
+            distinct: true,
+        };
+    }
+    if rel.is_empty() {
+        return Relation::empty(out_vars);
+    }
+
+    flat_hash.reset(rel.num_rows);
+    let mut out_data = Vec::with_capacity(rel.num_rows.min(1024) * out_w);
+    let mut out_rows = 0usize;
+
+    for r in 0..rel.num_rows {
+        let row = rel.row(r);
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        for &c in &keep_cols {
+            h = h.rotate_left(13) ^ hash_key_for_raw(view, row[c]);
+        }
+        let mut dup = false;
+        let mut cur = flat_hash.head(h);
+        while cur != u32::MAX {
+            let ci = cur as usize;
+            if flat_hash.hashes[ci] == h {
+                let prev = &out_data[ci * out_w..(ci + 1) * out_w];
+                if keep_cols.iter().enumerate().all(|(k, &c)| raw_vals_equal(view, prev[k], row[c])) {
+                    dup = true;
+                    break;
+                }
+            }
+            cur = flat_hash.next[ci];
+        }
+        if !dup {
+            for &c in &keep_cols {
+                out_data.push(row[c]);
+            }
+            flat_hash.insert(out_rows, h);
+            out_rows += 1;
+        }
+    }
+    Relation {
+        vars: out_vars,
+        width: out_w,
+        num_rows: out_rows,
+        data: out_data,
+        distinct: true,
+    }
 }
 
 fn eval_pattern_step<S: Storage>(
@@ -731,7 +1026,7 @@ fn eval_pattern_step<S: Storage>(
     v_term: &Term,
     choice: IndexChoice,
     ave_range: Option<&AveRangeHint>,
-    buckets: &mut HashMap<u64, Vec<usize>>,
+    flat_hash: &mut FlatHashIndex,
 ) -> Result<Relation, SlateError> {
     let e_col = match e_term { Term::Var(ev) => rel.var_index(*ev), _ => None };
     let v_col = match v_term { Term::Var(vv) => rel.var_index(*vv), _ => None };
@@ -761,7 +1056,7 @@ fn eval_pattern_step<S: Storage>(
         }
     }
 
-    // Build candidate relation from single index scan, then hash-join with `rel`
+    // Build candidate relation from single zero-alloc index visitor, then hash-join with `rel`
     let mut cand_vars: Vec<Var> = Vec::new();
     let e_var = match e_term { Term::Var(ev) => Some(*ev), _ => None };
     let a_var = match a_spec { AttrSpec::Var(av) => Some(*av), _ => None };
@@ -770,7 +1065,6 @@ fn eval_pattern_step<S: Storage>(
     if let Some(av) = a_var { if !cand_vars.contains(&av) { cand_vars.push(av); } }
     if let Some(vv) = v_var { if !cand_vars.contains(&vv) { cand_vars.push(vv); } }
 
-    let mut cand_rows: Vec<Vec<u64>> = Vec::new();
     let e_const_id: Option<u64> = match e_term {
         Term::Const(QueryVal::UInt(u)) => Some(*u),
         Term::Const(QueryVal::Int(i)) if *i >= 0 => Some(*i as u64),
@@ -784,88 +1078,111 @@ fn eval_pattern_step<S: Storage>(
         _ => None,
     };
 
-    let push_match = |e: u64, a: u32, v: u64, rows: &mut Vec<Vec<u64>>| -> Result<(), SlateError> {
+    let cand_w = cand_vars.len();
+    let mut cand_data: Vec<u64> = Vec::new();
+    let mut cand_rows_cnt = 0usize;
+    let same_ev = e_var.is_some() && e_var == v_var;
+    let same_av = a_var.is_some() && a_var == v_var;
+    let same_ea = e_var.is_some() && e_var == a_var;
+    // Map cand_vars positions (0..cand_w <= 3)
+    let mut pos_kind = [0u8; 3]; // 0=e, 1=a, 2=v
+    for (idx, &cv) in cand_vars.iter().enumerate() {
+        pos_kind[idx] = if Some(cv) == e_var { 0 } else if Some(cv) == a_var { 1 } else { 2 };
+    }
+
+    let mut push_match = |e: u64, a: u32, v: u64| {
         if let Some(ec) = e_const_id {
-            if e != ec { return Ok(()); }
+            if e != ec { return; }
         }
         if let Some(aid) = fixed_aid {
-            if a != aid { return Ok(()); }
+            if a != aid { return; }
         }
         if let Some(ref pre) = v_pre {
             if !pre.matches_db(&view.store.arena, v) {
-                return Ok(());
+                return;
             }
         }
         let eraw = view.encode_eid_raw(e).unwrap_or(0);
         let araw = encode_i48(a as i64).raw;
-        // Enforce self-join equality within pattern (e.g. (?x, a, ?x))
-        if let (Some(ev), Some(vv)) = (e_var, v_var) {
-            if ev == vv && eraw != v {
-                return Ok(());
-            }
+        if same_ev && eraw != v {
+            return;
         }
-        let mut row = Vec::with_capacity(cand_vars.len());
-        for &cv in &cand_vars {
-            if Some(cv) == e_var { row.push(eraw); }
-            else if Some(cv) == a_var { row.push(araw); }
-            else { row.push(v); }
+        if same_ea && eraw != araw {
+            return;
         }
-        rows.push(row);
-        Ok(())
+        if same_av && araw != v {
+            return;
+        }
+        for i in 0..cand_w {
+            let w = match pos_kind[i] {
+                0 => eraw,
+                1 => araw,
+                _ => v,
+            };
+            cand_data.push(w);
+        }
+        cand_rows_cnt += 1;
     };
 
     match choice {
         IndexChoice::EavPoint | IndexChoice::EavEntity => {
             if let Some(eid) = e_const_id {
-                for ent in view.scan_eav(eid, fixed_aid)? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
-                }
+                view.visit_eav(eid, fixed_aid, |e, a, v| {
+                    push_match(e, a, v);
+                    true
+                })?;
             } else {
                 for ent in view.scan_all_eav()? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
+                    push_match(ent.e, ent.a, ent.v);
                 }
             }
         }
         IndexChoice::AveExact => {
             if let (Some(aid), Term::Const(qv)) = (fixed_aid, v_term) {
                 if let Some(k) = query_val_to_key16(qv) {
-                    for ent in view.scan_ave_range(aid, &k, &k)? {
-                        push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
-                    }
+                    view.visit_ave_range(aid, &k, &k, |a, _k16, e, v| {
+                        push_match(e, a, v);
+                        true
+                    })?;
                 } else {
-                    for ent in view.scan_ave_attr(aid)? {
-                        push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
-                    }
+                    view.visit_ave_attr(aid, |a, _k16, e, v| {
+                        push_match(e, a, v);
+                        true
+                    })?;
                 }
             } else if let Some(aid) = fixed_aid {
-                for ent in view.scan_ave_attr(aid)? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
-                }
+                view.visit_ave_attr(aid, |a, _k16, e, v| {
+                    push_match(e, a, v);
+                    true
+                })?;
             } else {
                 for ent in view.scan_all_eav()? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
+                    push_match(ent.e, ent.a, ent.v);
                 }
             }
         }
         IndexChoice::AveRange => {
             if let (Some(aid), Some(rh)) = (fixed_aid, ave_range) {
-                for ent in view.scan_ave_range(aid, &rh.lo_k, &rh.hi_k)? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
-                }
+                view.visit_ave_range(aid, &rh.lo_k, &rh.hi_k, |a, _k16, e, v| {
+                    push_match(e, a, v);
+                    true
+                })?;
             } else if let Some(aid) = fixed_aid {
-                for ent in view.scan_ave_attr(aid)? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
-                }
+                view.visit_ave_attr(aid, |a, _k16, e, v| {
+                    push_match(e, a, v);
+                    true
+                })?;
             }
         }
         IndexChoice::AveAttr => {
             if let Some(aid) = fixed_aid {
-                for ent in view.scan_ave_attr(aid)? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
-                }
+                view.visit_ave_attr(aid, |a, _k16, e, v| {
+                    push_match(e, a, v);
+                    true
+                })?;
             } else {
                 for ent in view.scan_all_eav()? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
+                    push_match(ent.e, ent.a, ent.v);
                 }
             }
         }
@@ -877,29 +1194,36 @@ fn eval_pattern_step<S: Storage>(
                 _ => None,
             };
             if let Some(vr) = v_const_ref {
-                for vent in view.scan_vae(vr, fixed_aid)? {
-                    let vraw = view.encode_eid_raw(vent.v_ref).unwrap_or(0);
-                    push_match(vent.e, vent.a, vraw, &mut cand_rows)?;
-                }
+                view.visit_vae(vr, fixed_aid, |v_ref, a, e| {
+                    let vraw = view.encode_eid_raw(v_ref).unwrap_or(0);
+                    push_match(e, a, vraw);
+                    true
+                })?;
             } else {
                 for ent in view.scan_all_eav()? {
-                    push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
+                    push_match(ent.e, ent.a, ent.v);
                 }
             }
         }
         IndexChoice::FullScan => {
             for ent in view.scan_all_eav()? {
-                push_match(ent.e, ent.a, ent.v, &mut cand_rows)?;
+                push_match(ent.e, ent.a, ent.v);
             }
         }
     }
 
     let _ = a_col;
-    let cand = Relation { vars: cand_vars, rows: cand_rows };
-    if rel.vars.is_empty() && rel.rows.len() == 1 {
+    let cand = Relation {
+        vars: cand_vars,
+        width: cand_w,
+        num_rows: cand_rows_cnt,
+        data: cand_data,
+        distinct: true,
+    };
+    if rel.vars.is_empty() && rel.num_rows == 1 {
         return Ok(cand);
     }
-    Ok(hash_join(view, rel, cand, buckets))
+    Ok(hash_join(view, rel, cand, flat_hash))
 }
 
 fn index_nested_loop_e<S: Storage>(
@@ -929,53 +1253,86 @@ fn index_nested_loop_e<S: Storage>(
         _ => None,
     };
 
-    let mut out_rows = Vec::with_capacity(rel.rows.len());
+    let out_w = out_vars.len();
+    let mut out_data = Vec::with_capacity(rel.num_rows * out_w);
+    let mut out_rows = 0usize;
     let v_pre = match v_term {
         Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
         _ => None,
     };
-    // Cache EAV lookups per distinct entity in `rel`
-    let mut e_cache: HashMap<u64, Vec<EavEntry>> = HashMap::new();
+    let same_new_av = match (a_spec, v_term) {
+        (AttrSpec::Var(av), Term::Var(vv)) => av == vv && a_new.is_some(),
+        _ => false,
+    };
+    let semi_only = a_new.is_none() && v_new.is_none();
 
-    for row in &rel.rows {
+    // 1-slot consecutive entity cache avoids repeated scans when rows are grouped by eid
+    let mut last_eid: Option<u64> = None;
+    let mut last_ents: Vec<(u32, u64)> = Vec::new();
+
+    for r in 0..rel.num_rows {
+        let row = rel.row(r);
         let eraw = row[e_col];
         let eid = match view.decode_eid_raw(eraw) {
             Some(id) => id,
             None => continue,
         };
-        if !e_cache.contains_key(&eid) {
-            let ents = view.scan_eav(eid, fixed_aid)?;
-            e_cache.insert(eid, ents);
-        }
-        let ents = &e_cache[&eid];
-        for ent in ents {
-            if let Some(ac) = a_col {
-                let expected_a = encode_i48(ent.a as i64).raw;
-                if row[ac] != expected_a { continue; }
-            }
-            if let Some(vc) = v_col {
-                if !raw_vals_equal(view, row[vc], ent.v) { continue; }
-            }
-            if let Some(ref pre) = v_pre {
-                if !pre.matches_db(&view.store.arena, ent.v) { continue; }
-            }
-            let mut nr = row.clone();
-            if a_new.is_some() {
-                nr.push(encode_i48(ent.a as i64).raw);
-            }
-            if v_new.is_some() {
-                nr.push(ent.v);
-            }
-            // If `a` and `v` are the same newly bound variable
-            if let (AttrSpec::Var(av), Term::Var(vv)) = (a_spec, v_term) {
-                if av == vv && a_new.is_some() && !raw_vals_equal(view, encode_i48(ent.a as i64).raw, ent.v) {
+
+        if last_eid == Some(eid) {
+            for &(ea, ev) in &last_ents {
+                if let Some(ac) = a_col {
+                    if row[ac] != encode_i48(ea as i64).raw { continue; }
+                }
+                if let Some(vc) = v_col {
+                    if !raw_vals_equal(view, row[vc], ev) { continue; }
+                }
+                if let Some(ref pre) = v_pre {
+                    if !pre.matches_db(&view.store.arena, ev) { continue; }
+                }
+                if same_new_av && !raw_vals_equal(view, encode_i48(ea as i64).raw, ev) {
                     continue;
                 }
+                out_data.extend_from_slice(row);
+                if a_new.is_some() { out_data.push(encode_i48(ea as i64).raw); }
+                if v_new.is_some() { out_data.push(ev); }
+                out_rows += 1;
+                if semi_only {
+                    break;
+                }
             }
-            out_rows.push(nr);
+            continue;
         }
+
+        last_ents.clear();
+        last_eid = Some(eid);
+        view.visit_eav(eid, fixed_aid, |_, ea, ev| {
+            last_ents.push((ea, ev));
+            if let Some(ac) = a_col {
+                if row[ac] != encode_i48(ea as i64).raw { return true; }
+            }
+            if let Some(vc) = v_col {
+                if !raw_vals_equal(view, row[vc], ev) { return true; }
+            }
+            if let Some(ref pre) = v_pre {
+                if !pre.matches_db(&view.store.arena, ev) { return true; }
+            }
+            if same_new_av && !raw_vals_equal(view, encode_i48(ea as i64).raw, ev) {
+                return true;
+            }
+            out_data.extend_from_slice(row);
+            if a_new.is_some() { out_data.push(encode_i48(ea as i64).raw); }
+            if v_new.is_some() { out_data.push(ev); }
+            out_rows += 1;
+            true
+        })?;
     }
-    Ok(Relation { vars: out_vars, rows: out_rows })
+    Ok(Relation {
+        vars: out_vars,
+        width: out_w,
+        num_rows: out_rows,
+        data: out_data,
+        distinct: rel.distinct,
+    })
 }
 
 fn index_nested_loop_v<S: Storage>(
@@ -1005,30 +1362,40 @@ fn index_nested_loop_v<S: Storage>(
         _ => None,
     };
 
-    let mut out_rows = Vec::with_capacity(rel.rows.len());
-    let mut lookup_cache: HashMap<u64, Vec<u64>> = HashMap::new();
+    let out_w = out_vars.len();
+    let mut out_data = Vec::with_capacity(rel.num_rows * out_w);
+    let mut out_rows = 0usize;
+    let mut cached_eids: Vec<u64> = Vec::new();
+    let mut lookup_cache: HashMap<u64, (usize, usize)> = HashMap::new();
 
-    for row in &rel.rows {
+    for r in 0..rel.num_rows {
+        let row = rel.row(r);
         let vraw = row[v_col];
-        if !lookup_cache.contains_key(&vraw) {
-            let mut eids = Vec::new();
+        let (start, len) = if let Some(&span) = lookup_cache.get(&vraw) {
+            span
+        } else {
+            let s = cached_eids.len();
             if is_ref {
                 if let Some(vr) = view.decode_eid_raw(vraw) {
-                    for vent in view.scan_vae(vr, Some(aid))? {
-                        eids.push(vent.e);
-                    }
+                    view.visit_vae(vr, Some(aid), |_, _, e| {
+                        cached_eids.push(e);
+                        true
+                    })?;
                 }
             } else if has_ave {
                 let k = val64_to_key16(&view.store.arena, 0, Val64 { raw: vraw });
-                for aent in view.scan_ave_range(aid, &k, &k)? {
-                    if raw_vals_equal(view, aent.v, vraw) {
-                        eids.push(aent.e);
+                view.visit_ave_range(aid, &k, &k, |_, _, e, v| {
+                    if raw_vals_equal(view, v, vraw) {
+                        cached_eids.push(e);
                     }
-                }
+                    true
+                })?;
             }
-            lookup_cache.insert(vraw, eids);
-        }
-        for &eid in &lookup_cache[&vraw] {
+            let span = (s, cached_eids.len() - s);
+            lookup_cache.insert(vraw, span);
+            span
+        };
+        for &eid in &cached_eids[start..start + len] {
             if let Some(ec) = e_const_id {
                 if eid != ec { continue; }
             }
@@ -1036,14 +1403,20 @@ fn index_nested_loop_v<S: Storage>(
             if let Some(ec) = e_col {
                 if row[ec] != eraw { continue; }
             }
-            let mut nr = row.clone();
+            out_data.extend_from_slice(row);
             if e_new.is_some() {
-                nr.push(eraw);
+                out_data.push(eraw);
             }
-            out_rows.push(nr);
+            out_rows += 1;
         }
     }
-    Ok(Relation { vars: out_vars, rows: out_rows })
+    Ok(Relation {
+        vars: out_vars,
+        width: out_w,
+        num_rows: out_rows,
+        data: out_data,
+        distinct: rel.distinct,
+    })
 }
 
 fn a_spec_var(a: &AttrSpec) -> Option<Var> {
@@ -1065,7 +1438,7 @@ fn hash_join<S: Storage>(
     view: &DbView<'_, S>,
     left: Relation,
     right: Relation,
-    buckets: &mut HashMap<u64, Vec<usize>>,
+    flat_hash: &mut FlatHashIndex,
 ) -> Relation {
     let mut shared: Vec<(usize, usize)> = Vec::new();
     let mut right_only: Vec<usize> = Vec::new();
@@ -1079,54 +1452,72 @@ fn hash_join<S: Storage>(
             right_only.push(ri);
         }
     }
+    let out_w = out_vars.len();
+    let distinct = left.distinct && right.distinct;
 
-    if left.rows.is_empty() || right.rows.is_empty() {
+    if left.is_empty() || right.is_empty() {
         return Relation::empty(out_vars);
     }
 
     if shared.is_empty() {
-        let mut out_rows = Vec::with_capacity(left.rows.len() * right.rows.len());
-        for lr in &left.rows {
-            for rr in &right.rows {
-                let mut nr = Vec::with_capacity(out_vars.len());
-                nr.extend_from_slice(lr);
+        let mut out_data = Vec::with_capacity(left.num_rows * right.num_rows * out_w);
+        for l_idx in 0..left.num_rows {
+            let lr = left.row(l_idx);
+            for r_idx in 0..right.num_rows {
+                let rr = right.row(r_idx);
+                out_data.extend_from_slice(lr);
                 for &ri in &right_only {
-                    nr.push(rr[ri]);
+                    out_data.push(rr[ri]);
                 }
-                out_rows.push(nr);
             }
         }
-        return Relation { vars: out_vars, rows: out_rows };
+        return Relation {
+            vars: out_vars,
+            width: out_w,
+            num_rows: left.num_rows * right.num_rows,
+            data: out_data,
+            distinct,
+        };
     }
 
-    // Build hash table on the smaller side (`right` vs `left` key0; hash key16 u64 summary for canonical equality)
     let (li0, ri0) = shared[0];
-    buckets.clear();
-    for (r_idx, rr) in right.rows.iter().enumerate() {
-        let key = hash_key_for_raw(view, rr[ri0]);
-        buckets.entry(key).or_default().push(r_idx);
+    flat_hash.reset(right.num_rows);
+    for r_idx in 0..right.num_rows {
+        let key = hash_key_for_raw(view, right.row(r_idx)[ri0]);
+        flat_hash.insert(r_idx, key);
     }
 
-    let mut out_rows = Vec::new();
-    for lr in &left.rows {
+    let mut out_data = Vec::new();
+    let mut out_rows = 0usize;
+    for l_idx in 0..left.num_rows {
+        let lr = left.row(l_idx);
         let key = hash_key_for_raw(view, lr[li0]);
-        if let Some(cands) = buckets.get(&key) {
-            for &r_idx in cands {
-                let rr = &right.rows[r_idx];
+        let mut cur = flat_hash.head(key);
+        while cur != u32::MAX {
+            let r_idx = cur as usize;
+            if flat_hash.hashes[r_idx] == key {
+                let rr = right.row(r_idx);
                 if shared.iter().all(|&(li, ri)| raw_vals_equal(view, lr[li], rr[ri])) {
-                    let mut nr = Vec::with_capacity(out_vars.len());
-                    nr.extend_from_slice(lr);
+                    out_data.extend_from_slice(lr);
                     for &ri in &right_only {
-                        nr.push(rr[ri]);
+                        out_data.push(rr[ri]);
                     }
-                    out_rows.push(nr);
+                    out_rows += 1;
                 }
             }
+            cur = flat_hash.next[r_idx];
         }
     }
-    Relation { vars: out_vars, rows: out_rows }
+    Relation {
+        vars: out_vars,
+        width: out_w,
+        num_rows: out_rows,
+        data: out_data,
+        distinct,
+    }
 }
 
+#[inline]
 fn hash_key_for_raw<S: Storage>(view: &DbView<'_, S>, raw: u64) -> u64 {
     let v = Val64 { raw };
     if val_tag(v) != ValTag::Ref44 {
@@ -1155,12 +1546,24 @@ fn eval_pred_filter<S: Storage>(
         Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
         _ => None,
     };
+    let l_col = match lhs {
+        Term::Var(v) => Some(rel.var_index(*v).ok_or_else(|| {
+            SlateError::InvalidQuery(format!("unbound variable {:?} in predicate", v))
+        })?),
+        _ => None,
+    };
+    let r_col = match rhs {
+        Term::Var(v) => Some(rel.var_index(*v).ok_or_else(|| {
+            SlateError::InvalidQuery(format!("unbound variable {:?} in predicate", v))
+        })?),
+        _ => None,
+    };
     let mut err: Option<SlateError> = None;
-    rel.rows.retain(|row| {
+    rel.retain_rows(|row| {
         if err.is_some() {
             return false;
         }
-        match eval_pred_row(view, &rel.vars, row, op, lhs, rhs, l_pre.as_ref(), r_pre.as_ref()) {
+        match eval_pred_row_cols(view, row, op, l_col, lhs, r_col, rhs, l_pre.as_ref(), r_pre.as_ref()) {
             Ok(b) => b,
             Err(e) => {
                 err = Some(e);
@@ -1174,28 +1577,19 @@ fn eval_pred_filter<S: Storage>(
     Ok(rel)
 }
 
-fn eval_pred_row<S: Storage>(
+fn eval_pred_row_cols<S: Storage>(
     view: &DbView<'_, S>,
-    vars: &[Var],
     row: &[u64],
     op: PredOp,
+    l_col: Option<usize>,
     lhs: &Term,
+    r_col: Option<usize>,
     rhs: &Term,
     l_pre: Option<&PreEncodedConst>,
     r_pre: Option<&PreEncodedConst>,
 ) -> Result<bool, SlateError> {
-    let l_raw = match lhs {
-        Term::Var(v) => Some(row[vars.iter().position(|x| x == v).ok_or_else(|| {
-            SlateError::InvalidQuery(format!("unbound variable {:?} in predicate", v))
-        })?]),
-        _ => None,
-    };
-    let r_raw = match rhs {
-        Term::Var(v) => Some(row[vars.iter().position(|x| x == v).ok_or_else(|| {
-            SlateError::InvalidQuery(format!("unbound variable {:?} in predicate", v))
-        })?]),
-        _ => None,
-    };
+    let l_raw = l_col.map(|c| row[c]);
+    let r_raw = r_col.map(|c| row[c]);
 
     match (l_raw, lhs, r_raw, rhs) {
         (Some(a), _, Some(b), _) => match op {
@@ -1298,19 +1692,21 @@ fn eval_or<S: Storage>(
         }
     };
 
-    let mut union_rows = Vec::new();
+    let mut final_vars = rel.vars.clone();
+    for &ov in &out_vars {
+        if !final_vars.contains(&ov) {
+            final_vars.push(ov);
+        }
+    }
+    let final_w = final_vars.len();
+    let mut union_data = Vec::new();
+    let mut union_rows = 0usize;
+
     for br in branches {
         let br_rel = eval_clauses_with_rules(view, br, Some(rel.clone()), derived, None, scratch)?;
-        // Project br_rel to union of `rel.vars` and `out_vars`
-        let mut target_vars = rel.vars.clone();
-        for &ov in &out_vars {
-            if !target_vars.contains(&ov) {
-                target_vars.push(ov);
-            }
-        }
-        let mut col_map = Vec::with_capacity(target_vars.len());
+        let mut col_map = Vec::with_capacity(final_w);
         let mut ok = true;
-        for tv in &target_vars {
+        for tv in &final_vars {
             if let Some(i) = br_rel.var_index(*tv) {
                 col_map.push(i);
             } else {
@@ -1321,36 +1717,34 @@ fn eval_or<S: Storage>(
         if !ok {
             continue;
         }
-        for r in &br_rel.rows {
-            let mut nr = Vec::with_capacity(col_map.len());
+        union_data.reserve(br_rel.num_rows * final_w);
+        for r in 0..br_rel.num_rows {
+            let row = br_rel.row(r);
             for &ci in &col_map {
-                nr.push(r[ci]);
+                union_data.push(row[ci]);
             }
-            union_rows.push(nr);
-        }
-        if union_rows.len() > 0 && target_vars != rel.vars {
-            // keep consistent target_vars across branches
+            union_rows += 1;
         }
     }
 
-    let mut final_vars = rel.vars.clone();
-    for &ov in &out_vars {
-        if !final_vars.contains(&ov) {
-            final_vars.push(ov);
-        }
-    }
-    Ok(Relation { vars: final_vars, rows: union_rows })
+    Ok(Relation {
+        vars: final_vars,
+        width: final_w,
+        num_rows: union_rows,
+        data: union_data,
+        distinct: false,
+    })
 }
 
 fn eval_not<S: Storage>(
     view: &DbView<'_, S>,
-    rel: Relation,
+    mut rel: Relation,
     inner: &[WhereClause],
     join_vars: Option<&[Var]>,
     derived: &DerivedRelMap,
     scratch: &mut QueryScratch,
 ) -> Result<Relation, SlateError> {
-    if rel.rows.is_empty() {
+    if rel.is_empty() {
         return Ok(rel);
     }
     let jvars: Vec<Var> = match join_vars {
@@ -1366,13 +1760,39 @@ fn eval_not<S: Storage>(
 
     let j_cols: Vec<usize> = jvars.iter().filter_map(|v| rel.var_index(*v)).collect();
     let j_rel_vars: Vec<Var> = j_cols.iter().map(|&c| rel.vars[c]).collect();
+    let j_w = j_rel_vars.len();
 
-    // Evaluate inner clauses with projected `j_rel_vars`
     let mut sub_init = Relation::empty(j_rel_vars.clone());
-    for row in &rel.rows {
-        let proj: Vec<u64> = j_cols.iter().map(|&c| row[c]).collect();
-        if !sub_init.rows.contains(&proj) {
-            sub_init.rows.push(proj);
+    if j_w == 0 {
+        sub_init.num_rows = 1;
+    } else {
+        scratch.flat_hash.reset(rel.num_rows);
+        for r in 0..rel.num_rows {
+            let row = rel.row(r);
+            let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+            for &c in &j_cols {
+                h = h.rotate_left(13) ^ hash_key_for_raw(view, row[c]);
+            }
+            let mut dup = false;
+            let mut cur = scratch.flat_hash.head(h);
+            while cur != u32::MAX {
+                let ci = cur as usize;
+                if scratch.flat_hash.hashes[ci] == h {
+                    let prev = sub_init.row(ci);
+                    if j_cols.iter().enumerate().all(|(k, &c)| raw_vals_equal(view, prev[k], row[c])) {
+                        dup = true;
+                        break;
+                    }
+                }
+                cur = scratch.flat_hash.next[ci];
+            }
+            if !dup {
+                for &c in &j_cols {
+                    sub_init.data.push(row[c]);
+                }
+                scratch.flat_hash.insert(sub_init.num_rows, h);
+                sub_init.num_rows += 1;
+            }
         }
     }
 
@@ -1385,19 +1805,50 @@ fn eval_not<S: Storage>(
         return Ok(rel);
     }
 
-    let mut out_rows = Vec::with_capacity(rel.rows.len());
-    for row in rel.rows {
-        let is_matched = matched.rows.iter().any(|mr| {
-            j_cols
-                .iter()
-                .zip(match_cols.iter())
-                .all(|(&lc, &mc)| raw_vals_equal(view, row[lc], mr[mc]))
-        });
-        if !is_matched {
-            out_rows.push(row);
-        }
+    if matched.is_empty() {
+        return Ok(rel);
     }
-    Ok(Relation { vars: rel.vars, rows: out_rows })
+
+    if j_w == 0 {
+        rel.data.clear();
+        rel.num_rows = 0;
+        return Ok(rel);
+    }
+
+    scratch.flat_hash.reset(matched.num_rows);
+    for r in 0..matched.num_rows {
+        let mr = matched.row(r);
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        for &mc in &match_cols {
+            h = h.rotate_left(13) ^ hash_key_for_raw(view, mr[mc]);
+        }
+        scratch.flat_hash.insert(r, h);
+    }
+
+    let flat_hash = &scratch.flat_hash;
+    rel.retain_rows(|row| {
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        for &lc in &j_cols {
+            h = h.rotate_left(13) ^ hash_key_for_raw(view, row[lc]);
+        }
+        let mut cur = flat_hash.head(h);
+        while cur != u32::MAX {
+            let mi = cur as usize;
+            if flat_hash.hashes[mi] == h {
+                let mr = matched.row(mi);
+                if j_cols
+                    .iter()
+                    .zip(match_cols.iter())
+                    .all(|(&lc, &mc)| raw_vals_equal(view, row[lc], mr[mc]))
+                {
+                    return false;
+                }
+            }
+            cur = flat_hash.next[mi];
+        }
+        true
+    });
+    Ok(rel)
 }
 
 fn eval_rule_call<S: Storage>(
@@ -1405,7 +1856,7 @@ fn eval_rule_call<S: Storage>(
     rel: Relation,
     args: &[Term],
     tuples: &[Vec<u64>],
-    buckets: &mut HashMap<u64, Vec<usize>>,
+    flat_hash: &mut FlatHashIndex,
 ) -> Result<Relation, SlateError> {
     let mut cand_vars: Vec<Var> = Vec::new();
     let mut arg_var_pos: Vec<(usize, usize)> = Vec::new();
@@ -1420,8 +1871,12 @@ fn eval_rule_call<S: Storage>(
             }
         }
     }
+    let cand_w = cand_vars.len();
+    let mut cand_data = Vec::new();
+    let mut cand_rows = 0usize;
+    let mut tmp_row = vec![0u64; cand_w];
+    let mut seen = vec![false; cand_w];
 
-    let mut cand_rows = Vec::new();
     for tup in tuples {
         if tup.len() != args.len() {
             continue;
@@ -1438,23 +1893,29 @@ fn eval_rule_call<S: Storage>(
         if !ok {
             continue;
         }
-        let mut row = vec![0u64; cand_vars.len()];
-        let mut seen = vec![false; cand_vars.len()];
+        seen.fill(false);
         for &(ai, pos) in &arg_var_pos {
-            if seen[pos] && !raw_vals_equal(view, row[pos], tup[ai]) {
+            if seen[pos] && !raw_vals_equal(view, tmp_row[pos], tup[ai]) {
                 ok = false;
                 break;
             }
-            row[pos] = tup[ai];
+            tmp_row[pos] = tup[ai];
             seen[pos] = true;
         }
         if ok {
-            cand_rows.push(row);
+            cand_data.extend_from_slice(&tmp_row);
+            cand_rows += 1;
         }
     }
 
-    let cand = Relation { vars: cand_vars, rows: cand_rows };
-    Ok(hash_join(view, rel, cand, buckets))
+    let cand = Relation {
+        vars: cand_vars,
+        width: cand_w,
+        num_rows: cand_rows,
+        data: cand_data,
+        distinct: false,
+    };
+    Ok(hash_join(view, rel, cand, flat_hash))
 }
 
 fn extract_numeric_f64<S: Storage>(view: &DbView<'_, S>, raw: u64) -> Option<f64> {
@@ -1476,16 +1937,154 @@ fn extract_numeric_i64<S: Storage>(view: &DbView<'_, S>, raw: u64) -> Option<i64
     }
 }
 
+#[inline]
+fn export_cached<S: Storage>(
+    view: &DbView<'_, S>,
+    raw: u64,
+    out_store: &mut StrataStore,
+    cache: &mut HashMap<u64, StrataRef>,
+) -> Result<StrataRef, SlateError> {
+    let v = Val64 { raw };
+    if val_tag(v) != ValTag::Ref44 {
+        return Ok(StrataRef { slot_base: 0, val: v });
+    }
+    if let Some(&r) = cache.get(&raw) {
+        return Ok(r);
+    }
+    let r = export_val_from_db(view.store, v, out_store).ok_or(SlateError::ArenaFull)?;
+    cache.insert(raw, r);
+    Ok(r)
+}
+
+enum AggState {
+    Count(i64),
+    CountDistinct(Vec<u64>),
+    Sum { isum: i128, fsum: f64, is_float: bool },
+    Avg { sum: f64, cnt: usize },
+    Min(Option<u64>),
+    Max(Option<u64>),
+}
+
+impl AggState {
+    fn new(expr: &FindExpr) -> Self {
+        match expr {
+            FindExpr::Count(_) => AggState::Count(0),
+            FindExpr::CountDistinct(_) => AggState::CountDistinct(Vec::new()),
+            FindExpr::Sum(_) => AggState::Sum { isum: 0, fsum: 0.0, is_float: false },
+            FindExpr::Avg(_) => AggState::Avg { sum: 0.0, cnt: 0 },
+            FindExpr::Min(_) => AggState::Min(None),
+            FindExpr::Max(_) => AggState::Max(None),
+            FindExpr::Var(_) => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn update<S: Storage>(&mut self, view: &DbView<'_, S>, raw: u64) {
+        match self {
+            AggState::Count(c) => *c += 1,
+            AggState::CountDistinct(uniq) => {
+                if !uniq.iter().any(|&u| raw_vals_equal(view, u, raw)) {
+                    uniq.push(raw);
+                }
+            }
+            AggState::Sum { isum, fsum, is_float } => {
+                if val_tag(Val64 { raw }) == ValTag::F64 {
+                    if !*is_float {
+                        *fsum = *isum as f64;
+                        *is_float = true;
+                    }
+                    *fsum += extract_numeric_f64(view, raw).unwrap_or(0.0);
+                } else if *is_float {
+                    *fsum += extract_numeric_f64(view, raw).unwrap_or(0.0);
+                } else {
+                    *isum += extract_numeric_i64(view, raw).unwrap_or(0) as i128;
+                }
+            }
+            AggState::Avg { sum, cnt } => {
+                if let Some(f) = extract_numeric_f64(view, raw) {
+                    *sum += f;
+                }
+                *cnt += 1;
+            }
+            AggState::Min(best) => {
+                *best = match *best {
+                    None => Some(raw),
+                    Some(b) => {
+                        let vc = Val64 { raw };
+                        let vb = Val64 { raw: b };
+                        let kc = val64_to_key16(&view.store.arena, 0, vc);
+                        let kb = val64_to_key16(&view.store.arena, 0, vb);
+                        if cmp_val64_exact(&view.store.arena, 0, vc, &kc, 0, vb, &kb) < 0 {
+                            Some(raw)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                };
+            }
+            AggState::Max(best) => {
+                *best = match *best {
+                    None => Some(raw),
+                    Some(b) => {
+                        let vc = Val64 { raw };
+                        let vb = Val64 { raw: b };
+                        let kc = val64_to_key16(&view.store.arena, 0, vc);
+                        let kb = val64_to_key16(&view.store.arena, 0, vb);
+                        if cmp_val64_exact(&view.store.arena, 0, vc, &kc, 0, vb, &kb) > 0 {
+                            Some(raw)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                };
+            }
+        }
+    }
+
+    fn finish<S: Storage>(
+        &self,
+        view: &DbView<'_, S>,
+        out_store: &mut StrataStore,
+        export_cache: &mut HashMap<u64, StrataRef>,
+    ) -> Result<StrataRef, SlateError> {
+        match self {
+            AggState::Count(c) => out_store.int(*c).ok_or(SlateError::ArenaFull),
+            AggState::CountDistinct(uniq) => out_store.int(uniq.len() as i64).ok_or(SlateError::ArenaFull),
+            AggState::Sum { isum, fsum, is_float } => {
+                if *is_float {
+                    Ok(StrataStore::f64(*fsum))
+                } else {
+                    out_store.int(*isum as i64).ok_or(SlateError::ArenaFull)
+                }
+            }
+            AggState::Avg { sum, cnt } => {
+                if *cnt == 0 {
+                    Ok(StrataStore::nil())
+                } else {
+                    Ok(StrataStore::f64(*sum / (*cnt as f64)))
+                }
+            }
+            AggState::Min(best) | AggState::Max(best) => match *best {
+                Some(raw) => export_cached(view, raw, out_store, export_cache),
+                None => Ok(StrataStore::nil()),
+            },
+        }
+    }
+}
+
 fn eval_find_exprs<S: Storage>(
     view: &DbView<'_, S>,
     exprs: &[FindExpr],
     rel: &Relation,
     out_store: &mut StrataStore,
-) -> Result<Vec<Vec<StrataRef>>, SlateError> {
+    flat_hash: &mut FlatHashIndex,
+) -> Result<(usize, usize, Vec<StrataRef>), SlateError> {
     let has_agg = exprs.iter().any(|e| !matches!(e, FindExpr::Var(_)));
+    let out_w = exprs.len();
+    let mut export_cache: HashMap<u64, StrataRef> = HashMap::new();
     if !has_agg {
-        if rel.rows.is_empty() {
-            return Ok(Vec::new());
+        if rel.is_empty() {
+            return Ok((out_w, 0, Vec::new()));
         }
         let cols: Vec<usize> = exprs
             .iter()
@@ -1495,192 +2094,184 @@ fn eval_find_exprs<S: Storage>(
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Deduplicate relation rows cleanly (set semantics) without per-row Vec allocations
-        let mut seen_keys: HashMap<u64, Vec<usize>> = HashMap::with_capacity(rel.rows.len());
-        let mut out_rows = Vec::with_capacity(rel.rows.len());
-        for (r_idx, row) in rel.rows.iter().enumerate() {
-            let mut hk = 0u64;
+        let mut covers_all = rel.distinct && cols.len() >= rel.vars.len();
+        if covers_all {
+            for vi in 0..rel.vars.len() {
+                if !cols.contains(&vi) {
+                    covers_all = false;
+                    break;
+                }
+            }
+        }
+
+        if covers_all {
+            let mut out_refs = Vec::with_capacity(rel.num_rows * out_w);
+            for r_idx in 0..rel.num_rows {
+                let row = rel.row(r_idx);
+                for &c in &cols {
+                    out_refs.push(export_cached(view, row[c], out_store, &mut export_cache)?);
+                }
+            }
+            return Ok((out_w, rel.num_rows, out_refs));
+        }
+
+        flat_hash.reset(rel.num_rows);
+        let mut kept_rows: Vec<usize> = Vec::with_capacity(rel.num_rows);
+        let mut out_refs = Vec::with_capacity(rel.num_rows * out_w);
+        for r_idx in 0..rel.num_rows {
+            let row = rel.row(r_idx);
+            let mut hk = 0x9E37_79B9_7F4A_7C15u64;
             for &c in &cols {
                 hk = hk.rotate_left(13) ^ hash_key_for_raw(view, row[c]);
             }
-            let bucket = seen_keys.entry(hk).or_default();
-            let dup = bucket.iter().any(|&prev_idx| {
-                let prev = &rel.rows[prev_idx];
-                cols.iter().all(|&c| raw_vals_equal(view, prev[c], row[c]))
-            });
-            if !dup {
-                bucket.push(r_idx);
-                let mut refs = Vec::with_capacity(cols.len());
-                for &c in &cols {
-                    let r = export_val_from_db(view.store, Val64 { raw: row[c] }, out_store)
-                        .ok_or(SlateError::ArenaFull)?;
-                    refs.push(r);
+            let mut dup = false;
+            let mut cur = flat_hash.head(hk);
+            while cur != u32::MAX {
+                let ci = cur as usize;
+                if flat_hash.hashes[ci] == hk {
+                    let prev = rel.row(kept_rows[ci]);
+                    if cols.iter().all(|&c| raw_vals_equal(view, prev[c], row[c])) {
+                        dup = true;
+                        break;
+                    }
                 }
-                out_rows.push(refs);
+                cur = flat_hash.next[ci];
+            }
+            if !dup {
+                let k_idx = kept_rows.len();
+                kept_rows.push(r_idx);
+                flat_hash.insert(k_idx, hk);
+                for &c in &cols {
+                    out_refs.push(export_cached(view, row[c], out_store, &mut export_cache)?);
+                }
             }
         }
-        return Ok(out_rows);
+        return Ok((out_w, kept_rows.len(), out_refs));
     }
 
-    // Grouped aggregation by all `FindExpr::Var` positions
-    let group_cols: Vec<usize> = exprs
-        .iter()
-        .filter_map(|e| if let FindExpr::Var(v) = e { rel.var_index(*v) } else { None })
-        .collect();
-
-    let mut groups: Vec<(Vec<u64>, Vec<usize>)> = Vec::new();
-    for (r_idx, row) in rel.rows.iter().enumerate() {
-        let gkey: Vec<u64> = group_cols.iter().map(|&c| row[c]).collect();
-        if let Some((_, idxs)) = groups.iter_mut().find(|(k, _)| {
-            k.iter().zip(gkey.iter()).all(|(&a, &b)| raw_vals_equal(view, a, b))
-        }) {
-            idxs.push(r_idx);
-        } else {
-            groups.push((gkey, vec![r_idx]));
+    // Resolve group-by columns & aggregate slot descriptors once
+    let mut group_cols: Vec<usize> = Vec::new();
+    let mut agg_cols: Vec<usize> = Vec::new();
+    let mut expr_map: Vec<(bool, usize)> = Vec::with_capacity(out_w); // (is_group, idx)
+    for expr in exprs {
+        match expr {
+            FindExpr::Var(v) => {
+                let c = rel.var_index(*v).ok_or_else(|| SlateError::InvalidQuery(format!("unbound var {:?}", v)))?;
+                let gi = group_cols.len();
+                group_cols.push(c);
+                expr_map.push((true, gi));
+            }
+            FindExpr::Count(v)
+            | FindExpr::CountDistinct(v)
+            | FindExpr::Sum(v)
+            | FindExpr::Avg(v)
+            | FindExpr::Min(v)
+            | FindExpr::Max(v) => {
+                let c = rel.var_index(*v).ok_or_else(|| SlateError::InvalidQuery("unbound agg var".into()))?;
+                let ai = agg_cols.len();
+                agg_cols.push(c);
+                expr_map.push((false, ai));
+            }
         }
     }
-    // Empty relation with no group keys still returns 1 aggregate row (count=0)
-    if groups.is_empty() && group_cols.is_empty() {
-        groups.push((Vec::new(), Vec::new()));
+
+    let n_aggs = agg_cols.len();
+    let agg_exprs: Vec<&FindExpr> = exprs.iter().filter(|e| !matches!(e, FindExpr::Var(_))).collect();
+
+    // Fast path: ungrouped aggregation (1 output row, zero hashing)
+    if group_cols.is_empty() {
+        let mut states: Vec<AggState> = agg_exprs.iter().map(|e| AggState::new(e)).collect();
+        for r_idx in 0..rel.num_rows {
+            let row = rel.row(r_idx);
+            for ai in 0..n_aggs {
+                states[ai].update(view, row[agg_cols[ai]]);
+            }
+        }
+        let mut out_refs = Vec::with_capacity(out_w);
+        for &(_, ai) in &expr_map {
+            out_refs.push(states[ai].finish(view, out_store, &mut export_cache)?);
+        }
+        return Ok((out_w, 1, out_refs));
     }
 
-    let mut out_rows = Vec::with_capacity(groups.len());
-    for (gkey, r_idxs) in groups {
-        let mut refs = Vec::with_capacity(exprs.len());
-        let mut g_pos = 0usize;
-        for expr in exprs {
-            let sref = match expr {
-                FindExpr::Var(_) => {
-                    let raw = gkey[g_pos];
-                    g_pos += 1;
-                    export_val_from_db(view.store, Val64 { raw }, out_store)
-                        .ok_or(SlateError::ArenaFull)?
-                }
-                FindExpr::Count(_) => {
-                    out_store.int(r_idxs.len() as i64).ok_or(SlateError::ArenaFull)?
-                }
-                FindExpr::CountDistinct(v) => {
-                    let c = rel.var_index(*v).ok_or_else(|| SlateError::InvalidQuery("unbound agg var".into()))?;
-                    let mut uniq: Vec<u64> = Vec::new();
-                    for &ri in &r_idxs {
-                        let rv = rel.rows[ri][c];
-                        if !uniq.iter().any(|&u| raw_vals_equal(view, u, rv)) {
-                            uniq.push(rv);
-                        }
-                    }
-                    out_store.int(uniq.len() as i64).ok_or(SlateError::ArenaFull)?
-                }
-                FindExpr::Sum(v) => {
-                    let c = rel.var_index(*v).ok_or_else(|| SlateError::InvalidQuery("unbound agg var".into()))?;
-                    let mut is_float = false;
-                    let mut isum: i128 = 0;
-                    let mut fsum: f64 = 0.0;
-                    for &ri in &r_idxs {
-                        let raw = rel.rows[ri][c];
-                        if val_tag(Val64 { raw }) == ValTag::F64 {
-                            if !is_float {
-                                fsum = isum as f64;
-                                is_float = true;
-                            }
-                            fsum += extract_numeric_f64(view, raw).unwrap_or(0.0);
-                        } else if is_float {
-                            fsum += extract_numeric_f64(view, raw).unwrap_or(0.0);
-                        } else {
-                            isum += extract_numeric_i64(view, raw).unwrap_or(0) as i128;
-                        }
-                    }
-                    if is_float {
-                        StrataStore::f64(fsum)
-                    } else {
-                        out_store.int(isum as i64).ok_or(SlateError::ArenaFull)?
-                    }
-                }
-                FindExpr::Avg(v) => {
-                    let c = rel.var_index(*v).ok_or_else(|| SlateError::InvalidQuery("unbound agg var".into()))?;
-                    if r_idxs.is_empty() {
-                        StrataStore::nil()
-                    } else {
-                        let sum: f64 = r_idxs
-                            .iter()
-                            .filter_map(|&ri| extract_numeric_f64(view, rel.rows[ri][c]))
-                            .sum();
-                        StrataStore::f64(sum / (r_idxs.len() as f64))
-                    }
-                }
-                FindExpr::Min(v) => {
-                    let c = rel.var_index(*v).ok_or_else(|| SlateError::InvalidQuery("unbound agg var".into()))?;
-                    let mut best: Option<u64> = None;
-                    for &ri in &r_idxs {
-                        let cand = rel.rows[ri][c];
-                        best = match best {
-                            None => Some(cand),
-                            Some(b) => {
-                                let vc = Val64 { raw: cand };
-                                let vb = Val64 { raw: b };
-                                let kc = val64_to_key16(&view.store.arena, 0, vc);
-                                let kb = val64_to_key16(&view.store.arena, 0, vb);
-                                if cmp_val64_exact(&view.store.arena, 0, vc, &kc, 0, vb, &kb) < 0 {
-                                    Some(cand)
-                                } else {
-                                    Some(b)
-                                }
-                            }
-                        };
-                    }
-                    match best {
-                        Some(raw) => export_val_from_db(view.store, Val64 { raw }, out_store)
-                            .ok_or(SlateError::ArenaFull)?,
-                        None => StrataStore::nil(),
-                    }
-                }
-                FindExpr::Max(v) => {
-                    let c = rel.var_index(*v).ok_or_else(|| SlateError::InvalidQuery("unbound agg var".into()))?;
-                    let mut best: Option<u64> = None;
-                    for &ri in &r_idxs {
-                        let cand = rel.rows[ri][c];
-                        best = match best {
-                            None => Some(cand),
-                            Some(b) => {
-                                let vc = Val64 { raw: cand };
-                                let vb = Val64 { raw: b };
-                                let kc = val64_to_key16(&view.store.arena, 0, vc);
-                                let kb = val64_to_key16(&view.store.arena, 0, vb);
-                                if cmp_val64_exact(&view.store.arena, 0, vc, &kc, 0, vb, &kb) > 0 {
-                                    Some(cand)
-                                } else {
-                                    Some(b)
-                                }
-                            }
-                        };
-                    }
-                    match best {
-                        Some(raw) => export_val_from_db(view.store, Val64 { raw }, out_store)
-                            .ok_or(SlateError::ArenaFull)?,
-                        None => StrataStore::nil(),
-                    }
-                }
-            };
-            refs.push(sref);
+    // O(N) hash-grouped aggregation
+    let gw = group_cols.len();
+    flat_hash.reset(rel.num_rows.max(16));
+    let mut gkeys: Vec<u64> = Vec::new();
+    let mut gstates: Vec<AggState> = Vec::new();
+    let mut num_groups = 0usize;
+
+    for r_idx in 0..rel.num_rows {
+        let row = rel.row(r_idx);
+        let mut hk = 0x9E37_79B9_7F4A_7C15u64;
+        for &gc in &group_cols {
+            hk = hk.rotate_left(13) ^ hash_key_for_raw(view, row[gc]);
         }
-        out_rows.push(refs);
+        let mut found_g: Option<usize> = None;
+        let mut cur = flat_hash.head(hk);
+        while cur != u32::MAX {
+            let gi = cur as usize;
+            if flat_hash.hashes[gi] == hk {
+                let prev = &gkeys[gi * gw..(gi + 1) * gw];
+                if group_cols.iter().enumerate().all(|(k, &gc)| raw_vals_equal(view, prev[k], row[gc])) {
+                    found_g = Some(gi);
+                    break;
+                }
+            }
+            cur = flat_hash.next[gi];
+        }
+        let gi = match found_g {
+            Some(gi) => gi,
+            None => {
+                let gi = num_groups;
+                num_groups += 1;
+                for &gc in &group_cols {
+                    gkeys.push(row[gc]);
+                }
+                for e in &agg_exprs {
+                    gstates.push(AggState::new(e));
+                }
+                flat_hash.insert(gi, hk);
+                gi
+            }
+        };
+        let base = gi * n_aggs;
+        for ai in 0..n_aggs {
+            gstates[base + ai].update(view, row[agg_cols[ai]]);
+        }
     }
-    Ok(out_rows)
+
+    let mut out_refs = Vec::with_capacity(num_groups * out_w);
+    for gi in 0..num_groups {
+        for &(is_group, idx) in &expr_map {
+            if is_group {
+                let raw = gkeys[gi * gw + idx];
+                out_refs.push(export_cached(view, raw, out_store, &mut export_cache)?);
+            } else {
+                out_refs.push(gstates[gi * n_aggs + idx].finish(view, out_store, &mut export_cache)?);
+            }
+        }
+    }
+    Ok((out_w, num_groups, out_refs))
 }
 
 fn project_and_export<S: Storage>(
     view: &DbView<'_, S>,
     query: &Query,
     rel: &Relation,
+    flat_hash: &mut FlatHashIndex,
 ) -> Result<(StrataStore, StrataRef), SlateError> {
     let mut sorted_opt: Option<Relation> = None;
-    if !query.order_by.is_empty() && !rel.rows.is_empty() {
-        let mut srel = rel.clone();
+    if !query.order_by.is_empty() && !rel.is_empty() {
         let ord_cols: Vec<(usize, OrderDir)> = query
             .order_by
             .iter()
-            .filter_map(|o| srel.var_index(o.var).map(|c| (c, o.dir)))
+            .filter_map(|o| rel.var_index(o.var).map(|c| (c, o.dir)))
             .collect();
-        srel.rows.sort_by(|ra, rb| {
+        let mut perm: Vec<usize> = (0..rel.num_rows).collect();
+        perm.sort_by(|&ia, &ib| {
+            let ra = rel.row(ia);
+            let rb = rel.row(ib);
             for &(c, dir) in &ord_cols {
                 let va = Val64 { raw: ra[c] };
                 let vb = Val64 { raw: rb[c] };
@@ -1694,27 +2285,33 @@ fn project_and_export<S: Storage>(
             }
             std::cmp::Ordering::Equal
         });
-        sorted_opt = Some(srel);
+        let mut sdata = Vec::with_capacity(rel.data.len());
+        for idx in perm {
+            sdata.extend_from_slice(rel.row(idx));
+        }
+        sorted_opt = Some(Relation {
+            vars: rel.vars.clone(),
+            width: rel.width,
+            num_rows: rel.num_rows,
+            data: sdata,
+            distinct: rel.distinct,
+        });
     }
     let rel_ref = sorted_opt.as_ref().unwrap_or(rel);
 
     let mut out_store = StrataStore::new();
     match &query.find {
         FindSpec::Rel(exprs) => {
-            let mut rows = eval_find_exprs(view, exprs, rel_ref, &mut out_store)?;
-            if query.offset > 0 {
-                if query.offset >= rows.len() {
-                    rows.clear();
-                } else {
-                    rows.drain(0..query.offset);
-                }
-            }
-            if let Some(lim) = query.limit {
-                rows.truncate(lim);
-            }
-            let mut vec_elems = Vec::with_capacity(rows.len());
-            for row in rows {
-                let tup = out_store.vec_from_slice(&row).ok_or(SlateError::ArenaFull)?;
+            let (w, n, flat_refs) = eval_find_exprs(view, exprs, rel_ref, &mut out_store, flat_hash)?;
+            let start = query.offset.min(n);
+            let end = match query.limit {
+                Some(lim) => start.saturating_add(lim).min(n),
+                None => n,
+            };
+            let mut vec_elems = Vec::with_capacity(end - start);
+            for r in start..end {
+                let slice = &flat_refs[r * w..(r + 1) * w];
+                let tup = out_store.vec_from_slice(slice).ok_or(SlateError::ArenaFull)?;
                 vec_elems.push(tup);
             }
             let root = out_store.vec_from_slice(&vec_elems).ok_or(SlateError::ArenaFull)?;
@@ -1722,26 +2319,20 @@ fn project_and_export<S: Storage>(
             Ok((out_store, root))
         }
         FindSpec::Coll(expr) => {
-            let mut rows = eval_find_exprs(view, std::slice::from_ref(expr), rel_ref, &mut out_store)?;
-            if query.offset > 0 {
-                if query.offset >= rows.len() {
-                    rows.clear();
-                } else {
-                    rows.drain(0..query.offset);
-                }
-            }
-            if let Some(lim) = query.limit {
-                rows.truncate(lim);
-            }
-            let elems: Vec<StrataRef> = rows.into_iter().map(|r| r[0]).collect();
-            let root = out_store.vec_from_slice(&elems).ok_or(SlateError::ArenaFull)?;
+            let (_w, n, flat_refs) = eval_find_exprs(view, std::slice::from_ref(expr), rel_ref, &mut out_store, flat_hash)?;
+            let start = query.offset.min(n);
+            let end = match query.limit {
+                Some(lim) => start.saturating_add(lim).min(n),
+                None => n,
+            };
+            let root = out_store.vec_from_slice(&flat_refs[start..end]).ok_or(SlateError::ArenaFull)?;
             out_store.freeze();
             Ok((out_store, root))
         }
         FindSpec::Tuple(exprs) => {
-            let rows = eval_find_exprs(view, exprs, rel_ref, &mut out_store)?;
-            let root = if let Some(first) = rows.first() {
-                out_store.vec_from_slice(first).ok_or(SlateError::ArenaFull)?
+            let (w, n, flat_refs) = eval_find_exprs(view, exprs, rel_ref, &mut out_store, flat_hash)?;
+            let root = if n > 0 {
+                out_store.vec_from_slice(&flat_refs[..w]).ok_or(SlateError::ArenaFull)?
             } else {
                 StrataStore::nil()
             };
@@ -1749,12 +2340,8 @@ fn project_and_export<S: Storage>(
             Ok((out_store, root))
         }
         FindSpec::Scalar(expr) => {
-            let rows = eval_find_exprs(view, std::slice::from_ref(expr), rel_ref, &mut out_store)?;
-            let root = if let Some(first) = rows.first() {
-                first[0]
-            } else {
-                StrataStore::nil()
-            };
+            let (_w, n, flat_refs) = eval_find_exprs(view, std::slice::from_ref(expr), rel_ref, &mut out_store, flat_hash)?;
+            let root = if n > 0 { flat_refs[0] } else { StrataStore::nil() };
             out_store.freeze();
             Ok((out_store, root))
         }

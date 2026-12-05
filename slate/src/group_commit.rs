@@ -342,7 +342,7 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
             db.superblock.prev_commit_hash = r.prev_commit_hash;
             db.superblock.root_merkle = r.root_merkle;
             if !r.dead_pages.is_empty() {
-                db.cache.borrow_mut().evict_pages(&r.dead_pages);
+                db.cache.evict_pages(&r.dead_pages);
             }
         }
         Ok(())

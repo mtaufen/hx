@@ -104,7 +104,7 @@ fn count_rule_calls(clauses: &[WhereClause], target_names: &HashSet<String>) -> 
 }
 
 fn project_head_tuples(rule: &RuleDef, rel: &Relation) -> Vec<Vec<u64>> {
-    let mut out = Vec::with_capacity(rel.rows.len());
+    let mut out = Vec::with_capacity(rel.num_rows);
     let mut idxs = Vec::with_capacity(rule.head_vars.len());
     for hv in &rule.head_vars {
         match rel.var_index(*hv) {
@@ -112,7 +112,8 @@ fn project_head_tuples(rule: &RuleDef, rel: &Relation) -> Vec<Vec<u64>> {
             None => return Vec::new(),
         }
     }
-    for row in &rel.rows {
+    for r in 0..rel.num_rows {
+        let row = rel.row(r);
         let mut tup = Vec::with_capacity(idxs.len());
         for &i in &idxs {
             tup.push(row[i]);

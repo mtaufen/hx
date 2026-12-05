@@ -590,7 +590,7 @@ fn test_long_string_collation_or_join_binds_pull_wildcard_and_bit_rot() {
     sim_db.flush_and_commit().unwrap();
     let eav_page = sim_db.manifest.eav.l0[0][0].page_id;
     assert!(sim_db.storage.inject_bit_rot(eav_page, 128));
-    sim_db.cache.borrow_mut().eav.clear();
+    sim_db.cache.clear();
     assert!(matches!(
         sim_db.verify_all_checksums(),
         Err(SlateError::Storage(slate::StorageError::ChecksumMismatch))

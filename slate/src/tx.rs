@@ -316,8 +316,7 @@ impl<S: Storage> SlateDb<S> {
                         let hit_eid = if let Some(&cached) = unique_disk_cache.get(&(aid, db_val.raw)) {
                             cached
                         } else {
-                            let hits = self.scan_ave_exact(aid, db_val)?;
-                            let first = hits.first().map(|h| h.e);
+                            let first = self.find_first_ave_exact(aid, db_val)?;
                             unique_disk_cache.insert((aid, db_val.raw), first);
                             first
                         };
@@ -372,8 +371,21 @@ impl<S: Storage> SlateDb<S> {
                                     });
                                 }
                             }
+                        } else if fresh_eids.contains(&e) {
+                            if let Some(other_e) = self.find_first_ave_exact(aid, db_val)? {
+                                unique_disk_cache.insert((aid, db_val.raw), Some(other_e));
+                                if other_e != e {
+                                    return Err(SlateError::UniqueConflict {
+                                        attr: attr.clone(),
+                                        existing: other_e,
+                                    });
+                                }
+                            } else {
+                                unique_disk_cache.insert((aid, db_val.raw), None);
+                            }
                         } else {
                             let hits = self.scan_ave_exact(aid, db_val)?;
+                            unique_disk_cache.insert((aid, db_val.raw), hits.first().map(|h| h.e));
                             for h in hits {
                                 if h.e != e {
                                     return Err(SlateError::UniqueConflict {

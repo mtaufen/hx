@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use strata::hash::blake3_hash;
 use strata::node::{header_kind, header_len, resolve_rel_addr};
@@ -52,7 +51,7 @@ pub struct SlateDb<S: Storage> {
     pub manifest: Manifest,
     pub store: StrataStore,
     pub schema: SchemaRegistry,
-    pub cache: RefCell<BlockCache>,
+    pub cache: BlockCache,
     pub live_seq: u64,
     pub wal_cursor: u64,
     pub wal_seq: u64,
@@ -113,7 +112,7 @@ impl<S: Storage> SlateDb<S> {
                 manifest,
                 store,
                 schema,
-                cache: RefCell::new(BlockCache::new()),
+                cache: BlockCache::new(),
                 live_seq: 0,
                 wal_cursor: 0,
                 wal_seq: 0,
@@ -186,7 +185,7 @@ impl<S: Storage> SlateDb<S> {
             manifest,
             store,
             schema,
-            cache: RefCell::new(BlockCache::new()),
+            cache: BlockCache::new(),
             live_seq,
             wal_cursor: replay.wal_cursor,
             wal_seq: replay.wal_seq,
@@ -277,13 +276,11 @@ impl<S: Storage> SlateDb<S> {
     }
 
     pub fn scan_eav(&self, e: u64, a_opt: Option<u32>) -> Result<Vec<EavEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.eav.scan_entity(e, a_opt, &self.storage, &mut cache)?)
+        Ok(self.manifest.eav.scan_entity(e, a_opt, &self.storage, &self.cache)?)
     }
 
     pub fn scan_all_eav(&self) -> Result<Vec<EavEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.eav.scan_all_live(&self.storage, &mut cache)?)
+        Ok(self.manifest.eav.scan_all_live(&self.storage, &self.cache)?)
     }
 
     pub fn scan_ave_range(
@@ -292,31 +289,42 @@ impl<S: Storage> SlateDb<S> {
         lo_k: &CollationKey16,
         hi_k: &CollationKey16,
     ) -> Result<Vec<AveEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.ave.scan_range(a, lo_k, 0, hi_k, u64::MAX, &self.storage, &mut cache)?)
+        Ok(self.manifest.ave.scan_range(a, lo_k, 0, hi_k, u64::MAX, &self.storage, &self.cache)?)
     }
 
     pub fn scan_ave_exact(&self, a: u32, val: Val64) -> Result<Vec<AveEntry>, SlateError> {
         let k = val64_to_key16(&self.store.arena, 0, val);
-        let cands = self.scan_ave_range(a, &k, &k)?;
         let mut out = Vec::new();
-        for ent in cands {
-            let ev = Val64 { raw: ent.v };
-            if cmp_val64_exact(&self.store.arena, 0, ev, &ent.key16, 0, val, &k) == 0 {
-                out.push(ent);
+        self.manifest.ave.visit_range_live(a, &k, 0, &k, u64::MAX, &self.storage, &self.cache, |_, key16, e, v| {
+            let ev = Val64 { raw: v };
+            if cmp_val64_exact(&self.store.arena, 0, ev, &key16, 0, val, &k) == 0 {
+                out.push(AveEntry { a, key16, e, v, op: crate::block::OP_ASSERT });
             }
-        }
+            true
+        })?;
         Ok(out)
     }
 
+    pub fn find_first_ave_exact(&self, a: u32, val: Val64) -> Result<Option<u64>, SlateError> {
+        let k = val64_to_key16(&self.store.arena, 0, val);
+        let mut hit = None;
+        self.manifest.ave.visit_range_live(a, &k, 0, &k, u64::MAX, &self.storage, &self.cache, |_, key16, e, v| {
+            let ev = Val64 { raw: v };
+            if cmp_val64_exact(&self.store.arena, 0, ev, &key16, 0, val, &k) == 0 {
+                hit = Some(e);
+                return false;
+            }
+            true
+        })?;
+        Ok(hit)
+    }
+
     pub fn scan_ave_attr(&self, a: u32) -> Result<Vec<AveEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.ave.scan_attr(a, &self.storage, &mut cache)?)
+        Ok(self.manifest.ave.scan_attr(a, &self.storage, &self.cache)?)
     }
 
     pub fn scan_vae(&self, v_ref: u64, a_opt: Option<u32>) -> Result<Vec<VaeEntry>, SlateError> {
-        let mut cache = self.cache.borrow_mut();
-        Ok(self.manifest.vae.scan_ref(v_ref, a_opt, &self.storage, &mut cache)?)
+        Ok(self.manifest.vae.scan_ref(v_ref, a_opt, &self.storage, &self.cache)?)
     }
 
     /// Persist memtables, trigger incremental compaction, write incremental Arena chunk +
@@ -325,7 +333,6 @@ impl<S: Storage> SlateDb<S> {
     pub fn flush_and_commit(&mut self) -> Result<(), SlateError> {
         self.store.freeze();
         let min_data = self.superblock.first_data_page();
-        let mut cache = self.cache.borrow_mut();
         // Allocate ONLY from `free_extents` (freed in <= N-2), preserving N-1 pages on crash.
         let mut alloc = PageAlloc::new(
             self.superblock.next_page,
@@ -334,14 +341,13 @@ impl<S: Storage> SlateDb<S> {
         );
         let old_quarantine = std::mem::take(&mut self.manifest.quarantine_extents);
 
-        self.manifest.eav.flush_mem(&mut alloc, &mut self.storage, &mut cache)?;
-        self.manifest.ave.flush_mem(&mut alloc, &mut self.storage, &mut cache)?;
-        self.manifest.vae.flush_mem(&mut alloc, &mut self.storage, &mut cache)?;
+        self.manifest.eav.flush_mem(&mut alloc, &mut self.storage, &self.cache)?;
+        self.manifest.ave.flush_mem(&mut alloc, &mut self.storage, &self.cache)?;
+        self.manifest.vae.flush_mem(&mut alloc, &mut self.storage, &self.cache)?;
 
-        let dead_eav = self.manifest.eav.maybe_compact(&mut alloc, &mut self.storage, &mut cache, false)?;
-        let dead_ave = self.manifest.ave.maybe_compact(&mut alloc, &mut self.storage, &mut cache, false)?;
-        let dead_vae = self.manifest.vae.maybe_compact(&mut alloc, &mut self.storage, &mut cache, false)?;
-        drop(cache);
+        let dead_eav = self.manifest.eav.maybe_compact(&mut alloc, &mut self.storage, &self.cache, false)?;
+        let dead_ave = self.manifest.ave.maybe_compact(&mut alloc, &mut self.storage, &self.cache, false)?;
+        let dead_vae = self.manifest.vae.maybe_compact(&mut alloc, &mut self.storage, &self.cache, false)?;
 
         // Incremental Arena chunk for words appended since the last checkpoint.
         if self.store.arena.words.len() > self.ckpt_arena_watermark {
@@ -436,19 +442,18 @@ impl<S: Storage> SlateDb<S> {
         let mut pages_to_wipe: Vec<(u64, u64)> = Vec::new();
         pages_to_wipe.extend_from_slice(&old_quarantine);
 
-        let mut cache = self.cache.borrow_mut();
-        for p in self.manifest.eav.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+        for p in self.manifest.eav.compact_all(&mut alloc, &mut self.storage, &self.cache, false)? {
             pages_to_wipe.push((p, 1));
         }
-        for p in self.manifest.ave.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+        for p in self.manifest.ave.compact_all(&mut alloc, &mut self.storage, &self.cache, false)? {
             pages_to_wipe.push((p, 1));
         }
-        for p in self.manifest.vae.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+        for p in self.manifest.vae.compact_all(&mut alloc, &mut self.storage, &self.cache, false)? {
             pages_to_wipe.push((p, 1));
         }
 
         // Collect all live EAV entries and vacuum the STRATA Arena
-        let live_eav = self.manifest.eav.scan_all_live(&self.storage, &mut cache)?;
+        let live_eav = self.manifest.eav.scan_all_live(&self.storage, &self.cache)?;
         let live_vals: Vec<u64> = live_eav.iter().map(|ent| ent.v).collect();
         let (new_store, remap) = vacuum_store_and_scrub(&mut self.store, &self.schema, &live_vals)
             .ok_or(SlateError::ArenaFull)?;
@@ -476,26 +481,25 @@ impl<S: Storage> SlateDb<S> {
                     }
                 }
                 for m in &self.manifest.eav.l2 {
-                    cache.eav.remove(&m.page_id);
+                    self.cache.remove_eav(m.page_id);
                     pages_to_wipe.push((m.page_id, 1));
                 }
                 for m in &self.manifest.ave.l2 {
-                    cache.ave.remove(&m.page_id);
+                    self.cache.remove_ave(m.page_id);
                     pages_to_wipe.push((m.page_id, 1));
                 }
                 self.manifest.eav.l2.clear();
                 self.manifest.ave.l2.clear();
                 self.manifest.eav.apply_batch(new_eav);
                 self.manifest.ave.apply_batch(new_ave);
-                for p in self.manifest.eav.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+                for p in self.manifest.eav.compact_all(&mut alloc, &mut self.storage, &self.cache, false)? {
                     pages_to_wipe.push((p, 1));
                 }
-                for p in self.manifest.ave.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+                for p in self.manifest.ave.compact_all(&mut alloc, &mut self.storage, &self.cache, false)? {
                     pages_to_wipe.push((p, 1));
                 }
             }
         }
-        drop(cache);
 
         // Old arena chunks + old manifest + old sym_schema will be wiped after Superblock flip.
         for c in std::mem::take(&mut self.manifest.arena_chunks) {
@@ -592,22 +596,21 @@ impl<S: Storage> SlateDb<S> {
         }
         let (wal_start, wal_cap) = wal_half_bounds(self.superblock.wal_pages, self.superblock.wal_epoch);
         verify_wal_frames(&self.storage, wal_start, wal_cap, self.superblock.wal_epoch, self.wal_seq)?;
-        let mut cache = self.cache.borrow_mut();
         for run in &self.manifest.eav.l0 {
-            for m in run { cache.get_eav(&self.storage, m.page_id)?; }
+            for m in run { self.cache.get_eav(&self.storage, m.page_id)?; }
         }
-        for m in &self.manifest.eav.l1 { cache.get_eav(&self.storage, m.page_id)?; }
-        for m in &self.manifest.eav.l2 { cache.get_eav(&self.storage, m.page_id)?; }
+        for m in &self.manifest.eav.l1 { self.cache.get_eav(&self.storage, m.page_id)?; }
+        for m in &self.manifest.eav.l2 { self.cache.get_eav(&self.storage, m.page_id)?; }
         for run in &self.manifest.ave.l0 {
-            for m in run { cache.get_ave(&self.storage, m.page_id)?; }
+            for m in run { self.cache.get_ave(&self.storage, m.page_id)?; }
         }
-        for m in &self.manifest.ave.l1 { cache.get_ave(&self.storage, m.page_id)?; }
-        for m in &self.manifest.ave.l2 { cache.get_ave(&self.storage, m.page_id)?; }
+        for m in &self.manifest.ave.l1 { self.cache.get_ave(&self.storage, m.page_id)?; }
+        for m in &self.manifest.ave.l2 { self.cache.get_ave(&self.storage, m.page_id)?; }
         for run in &self.manifest.vae.l0 {
-            for m in run { cache.get_vae(&self.storage, m.page_id)?; }
+            for m in run { self.cache.get_vae(&self.storage, m.page_id)?; }
         }
-        for m in &self.manifest.vae.l1 { cache.get_vae(&self.storage, m.page_id)?; }
-        for m in &self.manifest.vae.l2 { cache.get_vae(&self.storage, m.page_id)?; }
+        for m in &self.manifest.vae.l1 { self.cache.get_vae(&self.storage, m.page_id)?; }
+        for m in &self.manifest.vae.l2 { self.cache.get_vae(&self.storage, m.page_id)?; }
         Ok(())
     }
 

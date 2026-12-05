@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use strata::strata::{StrataRef, StrataStore};
 use strata::val64::Val64;
@@ -301,7 +300,7 @@ impl SlateSnapshot {
         eid: u64,
         spec: &PullSpec,
     ) -> Result<(StrataStore, StrataRef), SlateError> {
-        let cache = RefCell::new(BlockCache::new());
+        let cache = BlockCache::new();
         let view = DbView {
             manifest: &self.manifest,
             store: &self.store,

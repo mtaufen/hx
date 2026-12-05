@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use crate::block::{
     AveBlock, AveEntry, CAP_AVE, CAP_EAV, CAP_VAE, EavBlock, EavEntry, OP_ASSERT, OP_RETRACT,
     PAGE_SIZE, VaeBlock, VaeEntry, cmp_ave_key, cmp_eav_key, cmp_vae_key, decode_ave_block,
@@ -122,58 +122,121 @@ pub struct VaeBlockMeta {
 }
 
 #[derive(Default)]
+struct BlockCacheShard {
+    eav: HashMap<u64, Arc<EavBlock>>,
+    ave: HashMap<u64, Arc<AveBlock>>,
+    vae: HashMap<u64, Arc<VaeBlock>>,
+}
+
+const CACHE_SHARDS: usize = 16;
+
+/// Thread-safe, 16-way sharded zero-copy `Arc<Block>` cache.
 pub struct BlockCache {
-    pub eav: HashMap<u64, Arc<EavBlock>>,
-    pub ave: HashMap<u64, Arc<AveBlock>>,
-    pub vae: HashMap<u64, Arc<VaeBlock>>,
+    shards: [Mutex<BlockCacheShard>; CACHE_SHARDS],
+}
+
+impl Default for BlockCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BlockCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(BlockCacheShard::default())),
+        }
     }
 
-    pub fn get_eav(&mut self, storage: &dyn Storage, page_id: u64) -> Result<Arc<EavBlock>, StorageError> {
-        if let Some(b) = self.eav.get(&page_id) {
-            return Ok(Arc::clone(b));
+    pub fn clear(&self) {
+        for s in &self.shards {
+            let mut g = s.lock().unwrap();
+            g.eav.clear();
+            g.ave.clear();
+            g.vae.clear();
+        }
+    }
+
+    #[inline]
+    fn shard(&self, page_id: u64) -> &Mutex<BlockCacheShard> {
+        let h = (page_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize;
+        &self.shards[h & (CACHE_SHARDS - 1)]
+    }
+
+    pub fn get_eav(&self, storage: &dyn Storage, page_id: u64) -> Result<Arc<EavBlock>, StorageError> {
+        {
+            let guard = self.shard(page_id).lock().unwrap();
+            if let Some(b) = guard.eav.get(&page_id) {
+                return Ok(Arc::clone(b));
+            }
         }
         let mut page = [0u8; PAGE_SIZE];
         storage.read_page(page_id, &mut page)?;
         let blk = decode_eav_block(&page).ok_or(StorageError::ChecksumMismatch)?;
         let arc = Arc::new(blk);
-        self.eav.insert(page_id, Arc::clone(&arc));
-        Ok(arc)
+        let mut guard = self.shard(page_id).lock().unwrap();
+        let entry = guard.eav.entry(page_id).or_insert_with(|| Arc::clone(&arc));
+        Ok(Arc::clone(entry))
     }
 
-    pub fn get_ave(&mut self, storage: &dyn Storage, page_id: u64) -> Result<Arc<AveBlock>, StorageError> {
-        if let Some(b) = self.ave.get(&page_id) {
-            return Ok(Arc::clone(b));
+    pub fn get_ave(&self, storage: &dyn Storage, page_id: u64) -> Result<Arc<AveBlock>, StorageError> {
+        {
+            let guard = self.shard(page_id).lock().unwrap();
+            if let Some(b) = guard.ave.get(&page_id) {
+                return Ok(Arc::clone(b));
+            }
         }
         let mut page = [0u8; PAGE_SIZE];
         storage.read_page(page_id, &mut page)?;
         let blk = decode_ave_block(&page).ok_or(StorageError::ChecksumMismatch)?;
         let arc = Arc::new(blk);
-        self.ave.insert(page_id, Arc::clone(&arc));
-        Ok(arc)
+        let mut guard = self.shard(page_id).lock().unwrap();
+        let entry = guard.ave.entry(page_id).or_insert_with(|| Arc::clone(&arc));
+        Ok(Arc::clone(entry))
     }
 
-    pub fn get_vae(&mut self, storage: &dyn Storage, page_id: u64) -> Result<Arc<VaeBlock>, StorageError> {
-        if let Some(b) = self.vae.get(&page_id) {
-            return Ok(Arc::clone(b));
+    pub fn get_vae(&self, storage: &dyn Storage, page_id: u64) -> Result<Arc<VaeBlock>, StorageError> {
+        {
+            let guard = self.shard(page_id).lock().unwrap();
+            if let Some(b) = guard.vae.get(&page_id) {
+                return Ok(Arc::clone(b));
+            }
         }
         let mut page = [0u8; PAGE_SIZE];
         storage.read_page(page_id, &mut page)?;
         let blk = decode_vae_block(&page).ok_or(StorageError::ChecksumMismatch)?;
         let arc = Arc::new(blk);
-        self.vae.insert(page_id, Arc::clone(&arc));
-        Ok(arc)
+        let mut guard = self.shard(page_id).lock().unwrap();
+        let entry = guard.vae.entry(page_id).or_insert_with(|| Arc::clone(&arc));
+        Ok(Arc::clone(entry))
     }
 
-    pub fn evict_pages(&mut self, pages: &[u64]) {
-        for p in pages {
-            self.eav.remove(p);
-            self.ave.remove(p);
-            self.vae.remove(p);
+    pub fn put_eav(&self, page_id: u64, blk: Arc<EavBlock>) {
+        self.shard(page_id).lock().unwrap().eav.insert(page_id, blk);
+    }
+
+    pub fn put_ave(&self, page_id: u64, blk: Arc<AveBlock>) {
+        self.shard(page_id).lock().unwrap().ave.insert(page_id, blk);
+    }
+
+    pub fn put_vae(&self, page_id: u64, blk: Arc<VaeBlock>) {
+        self.shard(page_id).lock().unwrap().vae.insert(page_id, blk);
+    }
+
+    pub fn remove_eav(&self, page_id: u64) {
+        self.shard(page_id).lock().unwrap().eav.remove(&page_id);
+    }
+
+    pub fn remove_ave(&self, page_id: u64) {
+        self.shard(page_id).lock().unwrap().ave.remove(&page_id);
+    }
+
+    pub fn evict_pages(&self, pages: &[u64]) {
+        for &p in pages {
+            let mut guard = self.shard(p).lock().unwrap();
+            guard.eav.remove(&p);
+            guard.ave.remove(&p);
+            guard.vae.remove(&p);
         }
     }
 }
@@ -241,7 +304,7 @@ fn flush_eav_entries(
     level: u8,
     alloc: &mut PageAlloc,
     storage: &mut dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<EavBlockMeta>, StorageError> {
     let mut metas = Vec::new();
     let mut off = 0usize;
@@ -263,7 +326,7 @@ fn flush_eav_entries(
         let pid = alloc.alloc_pages(1);
         let page = encode_eav_block(&blk);
         storage.write_page(pid, &page)?;
-        cache.eav.insert(pid, Arc::new(blk));
+        cache.put_eav(pid, Arc::new(blk));
         let first = chunk[0];
         let last = chunk[chunk.len() - 1];
         metas.push(EavBlockMeta {
@@ -292,7 +355,7 @@ fn read_eav_run_range(
     hi_a: u32,
     hi_v: u64,
     storage: &dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<EavEntry>, StorageError> {
     let mut out = Vec::new();
     let first = metas.partition_point(|m| cmp_eav_key(m.max_e, m.max_a, m.max_v, lo_e, lo_a, lo_v) < 0);
@@ -321,7 +384,7 @@ fn read_eav_run_range(
 fn read_all_eav_blocks(
     metas: &[EavBlockMeta],
     storage: &dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<EavEntry>, StorageError> {
     let mut out = Vec::new();
     for m in metas {
@@ -350,7 +413,7 @@ impl EavGroove {
         map: &BTreeMap<(u64, u32, u64), u8>,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<(), StorageError> {
         if map.is_empty() {
             return Ok(());
@@ -370,7 +433,7 @@ impl EavGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<(), StorageError> {
         if self.mem.is_empty() {
             return Ok(());
@@ -390,7 +453,7 @@ impl EavGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
         secure_scrub: bool,
     ) -> Result<Vec<u64>, StorageError> {
         let mut dead_pages = Vec::new();
@@ -441,7 +504,7 @@ impl EavGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
         secure_scrub: bool,
     ) -> Result<Vec<u64>, StorageError> {
         let mut dead_pages = Vec::new();
@@ -492,7 +555,7 @@ impl EavGroove {
         hi_a: u32,
         hi_v: u64,
         storage: &dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<Vec<EavEntry>, StorageError> {
         let mut runs = Vec::new();
         // mem (newest)
@@ -539,7 +602,7 @@ impl EavGroove {
         e: u64,
         a_opt: Option<u32>,
         storage: &dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<Vec<EavEntry>, StorageError> {
         match a_opt {
             Some(a) => self.scan_range(e, a, 0, e, a, u64::MAX, storage, cache),
@@ -550,9 +613,109 @@ impl EavGroove {
     pub fn scan_all_live(
         &self,
         storage: &dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<Vec<EavEntry>, StorageError> {
         self.scan_range(0, 0, 0, u64::MAX, u32::MAX, u64::MAX, storage, cache)
+    }
+
+    /// Zero-allocation streaming visitor for `[lo..=hi]` live assertions.
+    /// Uses direct memtable or L2 `Arc<EavBlock>` cursors when no other level overlaps.
+    pub fn visit_range_live<F>(
+        &self,
+        lo_e: u64,
+        lo_a: u32,
+        lo_v: u64,
+        hi_e: u64,
+        hi_a: u32,
+        hi_v: u64,
+        storage: &dyn Storage,
+        cache: &BlockCache,
+        mut f: F,
+    ) -> Result<(), StorageError>
+    where
+        F: FnMut(u64, u32, u64) -> bool,
+    {
+        if (lo_e, lo_a, lo_v) > (hi_e, hi_a, hi_v) {
+            return Ok(());
+        }
+        if self.flushing.is_none() && self.l0.is_empty() && self.l1.is_empty() && self.l2.is_empty() {
+            for (&(e, a, v), &op) in self.mem.range((lo_e, lo_a, lo_v)..=(hi_e, hi_a, hi_v)) {
+                if op == OP_ASSERT && !f(e, a, v) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let has_mem = !self.mem.is_empty()
+            && self.mem.range((lo_e, lo_a, lo_v)..=(hi_e, hi_a, hi_v)).next().is_some();
+        let has_fl = self.flushing.as_ref().map_or(false, |fl| {
+            !fl.is_empty() && fl.range((lo_e, lo_a, lo_v)..=(hi_e, hi_a, hi_v)).next().is_some()
+        });
+        let has_l0 = self.l0.iter().any(|run| eav_run_overlaps(run, lo_e, lo_a, lo_v, hi_e, hi_a, hi_v));
+        let has_l1 = eav_run_overlaps(&self.l1, lo_e, lo_a, lo_v, hi_e, hi_a, hi_v);
+        let has_l2 = eav_run_overlaps(&self.l2, lo_e, lo_a, lo_v, hi_e, hi_a, hi_v);
+
+        if has_mem && !has_fl && !has_l0 && !has_l1 && !has_l2 {
+            for (&(e, a, v), &op) in self.mem.range((lo_e, lo_a, lo_v)..=(hi_e, hi_a, hi_v)) {
+                if op == OP_ASSERT && !f(e, a, v) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if !has_mem && !has_fl && !has_l0 && !has_l1 {
+            if !has_l2 {
+                return Ok(());
+            }
+            let first = self
+                .l2
+                .partition_point(|m| cmp_eav_key(m.max_e, m.max_a, m.max_v, lo_e, lo_a, lo_v) < 0);
+            for m in &self.l2[first..] {
+                if cmp_eav_key(m.min_e, m.min_a, m.min_v, hi_e, hi_a, hi_v) > 0 {
+                    break;
+                }
+                let blk = cache.get_eav(storage, m.page_id)?;
+                let start = blk.lower_bound(lo_e, lo_a, lo_v);
+                let n = blk.count as usize;
+                for idx in start..n {
+                    let e = blk.e[idx];
+                    let a = blk.a[idx];
+                    let v = blk.v[idx];
+                    if cmp_eav_key(e, a, v, hi_e, hi_a, hi_v) > 0 {
+                        return Ok(());
+                    }
+                    if blk.op[idx] == OP_ASSERT && !f(e, a, v) {
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let merged = self.scan_range(lo_e, lo_a, lo_v, hi_e, hi_a, hi_v, storage, cache)?;
+        for ent in merged {
+            if !f(ent.e, ent.a, ent.v) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visit_entity_live<F>(
+        &self,
+        e: u64,
+        a_opt: Option<u32>,
+        storage: &dyn Storage,
+        cache: &BlockCache,
+        f: F,
+    ) -> Result<(), StorageError>
+    where
+        F: FnMut(u64, u32, u64) -> bool,
+    {
+        match a_opt {
+            Some(a) => self.visit_range_live(e, a, 0, e, a, u64::MAX, storage, cache, f),
+            None => self.visit_range_live(e, 0, 0, e, u32::MAX, u64::MAX, storage, cache, f),
+        }
     }
 
     pub fn estimate_entity(&self, e: u64, a_opt: Option<u32>) -> u64 {
@@ -686,7 +849,7 @@ fn flush_ave_entries(
     level: u8,
     alloc: &mut PageAlloc,
     storage: &mut dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<AveBlockMeta>, StorageError> {
     let mut metas = Vec::new();
     let mut off = 0usize;
@@ -709,7 +872,7 @@ fn flush_ave_entries(
         let pid = alloc.alloc_pages(1);
         let page = encode_ave_block(&blk);
         storage.write_page(pid, &page)?;
-        cache.ave.insert(pid, Arc::new(blk));
+        cache.put_ave(pid, Arc::new(blk));
         let first = chunk[0];
         let last = chunk[chunk.len() - 1];
         metas.push(AveBlockMeta {
@@ -739,7 +902,7 @@ fn read_ave_run_range(
     hi_k: &CollationKey16,
     hi_e: u64,
     storage: &dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<AveEntry>, StorageError> {
     let mut out = Vec::new();
     let first = metas.partition_point(|m| cmp_ave_key(m.max_a, &m.max_k, m.max_e, m.max_v, a, lo_k, lo_e, 0) < 0);
@@ -769,7 +932,7 @@ fn read_ave_run_range(
 fn read_all_ave_blocks(
     metas: &[AveBlockMeta],
     storage: &dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<AveEntry>, StorageError> {
     let mut out = Vec::new();
     for m in metas {
@@ -799,7 +962,7 @@ impl AveGroove {
         map: &BTreeMap<(u32, [u8; 16], u64, u64), u8>,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<(), StorageError> {
         if map.is_empty() {
             return Ok(());
@@ -825,7 +988,7 @@ impl AveGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<(), StorageError> {
         if self.mem.is_empty() {
             return Ok(());
@@ -851,7 +1014,7 @@ impl AveGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
         secure_scrub: bool,
     ) -> Result<Vec<u64>, StorageError> {
         let mut dead_pages = Vec::new();
@@ -902,7 +1065,7 @@ impl AveGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
         secure_scrub: bool,
     ) -> Result<Vec<u64>, StorageError> {
         let mut dead_pages = Vec::new();
@@ -958,7 +1121,7 @@ impl AveGroove {
         hi_k: &CollationKey16,
         hi_e: u64,
         storage: &dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<Vec<AveEntry>, StorageError> {
         let mut runs = Vec::new();
         if !self.mem.is_empty() && (a, lo_k.bytes, lo_e, 0u64) <= (a, hi_k.bytes, hi_e, u64::MAX) {
@@ -1015,11 +1178,120 @@ impl AveGroove {
         &self,
         a: u32,
         storage: &dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<Vec<AveEntry>, StorageError> {
         let lo = CollationKey16 { bytes: [0u8; 16] };
         let hi = CollationKey16 { bytes: [0xFFu8; 16] };
         self.scan_range(a, &lo, 0, &hi, u64::MAX, storage, cache)
+    }
+
+    /// Zero-allocation streaming visitor for `[lo..=hi]` live AVE assertions.
+    pub fn visit_range_live<F>(
+        &self,
+        a: u32,
+        lo_k: &CollationKey16,
+        lo_e: u64,
+        hi_k: &CollationKey16,
+        hi_e: u64,
+        storage: &dyn Storage,
+        cache: &BlockCache,
+        mut f: F,
+    ) -> Result<(), StorageError>
+    where
+        F: FnMut(u32, CollationKey16, u64, u64) -> bool,
+    {
+        if (a, lo_k.bytes, lo_e, 0u64) > (a, hi_k.bytes, hi_e, u64::MAX) {
+            return Ok(());
+        }
+        if self.flushing.is_none() && self.l0.is_empty() && self.l1.is_empty() && self.l2.is_empty() {
+            for (&(aa, bytes, e, v), &op) in
+                self.mem.range((a, lo_k.bytes, lo_e, 0u64)..=(a, hi_k.bytes, hi_e, u64::MAX))
+            {
+                if op == OP_ASSERT && !f(aa, CollationKey16 { bytes }, e, v) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let has_mem = !self.mem.is_empty()
+            && self
+                .mem
+                .range((a, lo_k.bytes, lo_e, 0u64)..=(a, hi_k.bytes, hi_e, u64::MAX))
+                .next()
+                .is_some();
+        let has_fl = self.flushing.as_ref().map_or(false, |fl| {
+            !fl.is_empty()
+                && fl
+                    .range((a, lo_k.bytes, lo_e, 0u64)..=(a, hi_k.bytes, hi_e, u64::MAX))
+                    .next()
+                    .is_some()
+        });
+        let has_l0 = self.l0.iter().any(|run| ave_run_overlaps(run, a, lo_k, lo_e, hi_k, hi_e));
+        let has_l1 = ave_run_overlaps(&self.l1, a, lo_k, lo_e, hi_k, hi_e);
+        let has_l2 = ave_run_overlaps(&self.l2, a, lo_k, lo_e, hi_k, hi_e);
+
+        if has_mem && !has_fl && !has_l0 && !has_l1 && !has_l2 {
+            for (&(aa, bytes, e, v), &op) in
+                self.mem.range((a, lo_k.bytes, lo_e, 0u64)..=(a, hi_k.bytes, hi_e, u64::MAX))
+            {
+                if op == OP_ASSERT && !f(aa, CollationKey16 { bytes }, e, v) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if !has_mem && !has_fl && !has_l0 && !has_l1 {
+            if !has_l2 {
+                return Ok(());
+            }
+            let first = self
+                .l2
+                .partition_point(|m| cmp_ave_key(m.max_a, &m.max_k, m.max_e, m.max_v, a, lo_k, lo_e, 0) < 0);
+            for m in &self.l2[first..] {
+                if cmp_ave_key(m.min_a, &m.min_k, m.min_e, m.min_v, a, hi_k, hi_e, u64::MAX) > 0 {
+                    break;
+                }
+                let blk = cache.get_ave(storage, m.page_id)?;
+                let start = blk.lower_bound_ak(a, lo_k, lo_e);
+                let n = blk.count as usize;
+                for idx in start..n {
+                    let ba = blk.a[idx];
+                    let bk = blk.key16[idx];
+                    let be = blk.e[idx];
+                    let bv = blk.v[idx];
+                    if cmp_ave_key(ba, &bk, be, bv, a, hi_k, hi_e, u64::MAX) > 0 {
+                        return Ok(());
+                    }
+                    if blk.op[idx] == OP_ASSERT && !f(ba, bk, be, bv) {
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let merged = self.scan_range(a, lo_k, lo_e, hi_k, hi_e, storage, cache)?;
+        for ent in merged {
+            if !f(ent.a, ent.key16, ent.e, ent.v) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visit_attr_live<F>(
+        &self,
+        a: u32,
+        storage: &dyn Storage,
+        cache: &BlockCache,
+        f: F,
+    ) -> Result<(), StorageError>
+    where
+        F: FnMut(u32, CollationKey16, u64, u64) -> bool,
+    {
+        let lo = CollationKey16 { bytes: [0u8; 16] };
+        let hi = CollationKey16 { bytes: [0xFFu8; 16] };
+        self.visit_range_live(a, &lo, 0, &hi, u64::MAX, storage, cache, f)
     }
 
     pub fn estimate_range(&self, a: u32, lo_k: &CollationKey16, hi_k: &CollationKey16) -> u64 {
@@ -1122,7 +1394,7 @@ fn flush_vae_entries(
     level: u8,
     alloc: &mut PageAlloc,
     storage: &mut dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<VaeBlockMeta>, StorageError> {
     let mut metas = Vec::new();
     let mut off = 0usize;
@@ -1144,7 +1416,7 @@ fn flush_vae_entries(
         let pid = alloc.alloc_pages(1);
         let page = encode_vae_block(&blk);
         storage.write_page(pid, &page)?;
-        cache.vae.insert(pid, Arc::new(blk));
+        cache.put_vae(pid, Arc::new(blk));
         let first = chunk[0];
         let last = chunk[chunk.len() - 1];
         metas.push(VaeBlockMeta {
@@ -1173,7 +1445,7 @@ fn read_vae_run_range(
     a_hi: u32,
     e_hi: u64,
     storage: &dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<VaeEntry>, StorageError> {
     let mut out = Vec::new();
     let first = metas.partition_point(|m| cmp_vae_key(m.max_vr, m.max_a, m.max_e, vr_lo, a_lo, e_lo) < 0);
@@ -1202,7 +1474,7 @@ fn read_vae_run_range(
 fn read_all_vae_blocks(
     metas: &[VaeBlockMeta],
     storage: &dyn Storage,
-    cache: &mut BlockCache,
+    cache: &BlockCache,
 ) -> Result<Vec<VaeEntry>, StorageError> {
     let mut out = Vec::new();
     for m in metas {
@@ -1231,7 +1503,7 @@ impl VaeGroove {
         map: &BTreeMap<(u64, u32, u64), u8>,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<(), StorageError> {
         if map.is_empty() {
             return Ok(());
@@ -1251,7 +1523,7 @@ impl VaeGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<(), StorageError> {
         if self.mem.is_empty() {
             return Ok(());
@@ -1271,7 +1543,7 @@ impl VaeGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
         secure_scrub: bool,
     ) -> Result<Vec<u64>, StorageError> {
         let mut dead_pages = Vec::new();
@@ -1322,7 +1594,7 @@ impl VaeGroove {
         &mut self,
         alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
         secure_scrub: bool,
     ) -> Result<Vec<u64>, StorageError> {
         let mut dead_pages = Vec::new();
@@ -1369,7 +1641,7 @@ impl VaeGroove {
         v_ref: u64,
         a_opt: Option<u32>,
         storage: &dyn Storage,
-        cache: &mut BlockCache,
+        cache: &BlockCache,
     ) -> Result<Vec<VaeEntry>, StorageError> {
         let (a_lo, a_hi) = match a_opt {
             Some(a) => (a, a),
@@ -1412,6 +1684,86 @@ impl VaeGroove {
             runs.push(r2);
         }
         Ok(merge_vae_runs(runs, true))
+    }
+
+    pub fn visit_ref_live<F>(
+        &self,
+        v_ref: u64,
+        a_opt: Option<u32>,
+        storage: &dyn Storage,
+        cache: &BlockCache,
+        mut f: F,
+    ) -> Result<(), StorageError>
+    where
+        F: FnMut(u64, u32, u64) -> bool,
+    {
+        let (a_lo, a_hi) = match a_opt {
+            Some(a) => (a, a),
+            None => (0, u32::MAX),
+        };
+        if a_lo > a_hi {
+            return Ok(());
+        }
+        if self.flushing.is_none() && self.l0.is_empty() && self.l1.is_empty() && self.l2.is_empty() {
+            for (&(vr, a, e), &op) in self.mem.range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX)) {
+                if op == OP_ASSERT && !f(vr, a, e) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let has_mem = !self.mem.is_empty()
+            && self.mem.range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX)).next().is_some();
+        let has_fl = self.flushing.as_ref().map_or(false, |fl| {
+            !fl.is_empty() && fl.range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX)).next().is_some()
+        });
+        let has_l0 = self.l0.iter().any(|run| vae_run_overlaps(run, v_ref, a_lo, 0, a_hi, u64::MAX));
+        let has_l1 = vae_run_overlaps(&self.l1, v_ref, a_lo, 0, a_hi, u64::MAX);
+        let has_l2 = vae_run_overlaps(&self.l2, v_ref, a_lo, 0, a_hi, u64::MAX);
+
+        if has_mem && !has_fl && !has_l0 && !has_l1 && !has_l2 {
+            for (&(vr, a, e), &op) in self.mem.range((v_ref, a_lo, 0u64)..=(v_ref, a_hi, u64::MAX)) {
+                if op == OP_ASSERT && !f(vr, a, e) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if !has_mem && !has_fl && !has_l0 && !has_l1 {
+            if !has_l2 {
+                return Ok(());
+            }
+            let first = self
+                .l2
+                .partition_point(|m| cmp_vae_key(m.max_vr, m.max_a, m.max_e, v_ref, a_lo, 0) < 0);
+            for m in &self.l2[first..] {
+                if cmp_vae_key(m.min_vr, m.min_a, m.min_e, v_ref, a_hi, u64::MAX) > 0 {
+                    break;
+                }
+                let blk = cache.get_vae(storage, m.page_id)?;
+                let start = blk.lower_bound(v_ref, a_lo, 0);
+                let n = blk.count as usize;
+                for idx in start..n {
+                    let bvr = blk.v_ref[idx];
+                    let ba = blk.a[idx];
+                    let be = blk.e[idx];
+                    if cmp_vae_key(bvr, ba, be, v_ref, a_hi, u64::MAX) > 0 {
+                        return Ok(());
+                    }
+                    if blk.op[idx] == OP_ASSERT && !f(bvr, ba, be) {
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        for ent in self.scan_ref(v_ref, a_opt, storage, cache)? {
+            if !f(ent.v_ref, ent.a, ent.e) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn estimate_ref(&self, v_ref: u64, a_opt: Option<u32>) -> u64 {
@@ -1714,4 +2066,65 @@ impl Manifest {
         }
         Some(m)
     }
+}
+
+#[inline]
+fn eav_run_overlaps(
+    metas: &[EavBlockMeta],
+    lo_e: u64,
+    lo_a: u32,
+    lo_v: u64,
+    hi_e: u64,
+    hi_a: u32,
+    hi_v: u64,
+) -> bool {
+    if metas.is_empty() {
+        return false;
+    }
+    let idx = metas.partition_point(|m| cmp_eav_key(m.max_e, m.max_a, m.max_v, lo_e, lo_a, lo_v) < 0);
+    idx < metas.len()
+        && cmp_eav_key(metas[idx].min_e, metas[idx].min_a, metas[idx].min_v, hi_e, hi_a, hi_v) <= 0
+}
+
+#[inline]
+fn ave_run_overlaps(
+    metas: &[AveBlockMeta],
+    a: u32,
+    lo_k: &CollationKey16,
+    lo_e: u64,
+    hi_k: &CollationKey16,
+    hi_e: u64,
+) -> bool {
+    if metas.is_empty() {
+        return false;
+    }
+    let idx = metas.partition_point(|m| cmp_ave_key(m.max_a, &m.max_k, m.max_e, m.max_v, a, lo_k, lo_e, 0) < 0);
+    idx < metas.len()
+        && cmp_ave_key(
+            metas[idx].min_a,
+            &metas[idx].min_k,
+            metas[idx].min_e,
+            metas[idx].min_v,
+            a,
+            hi_k,
+            hi_e,
+            u64::MAX,
+        ) <= 0
+}
+
+#[inline]
+fn vae_run_overlaps(
+    metas: &[VaeBlockMeta],
+    v_ref: u64,
+    lo_a: u32,
+    lo_e: u64,
+    hi_a: u32,
+    hi_e: u64,
+) -> bool {
+    if metas.is_empty() {
+        return false;
+    }
+    let idx = metas.partition_point(|m| cmp_vae_key(m.max_vr, m.max_a, m.max_e, v_ref, lo_a, lo_e) < 0);
+    idx < metas.len()
+        && cmp_vae_key(metas[idx].min_vr, metas[idx].min_a, metas[idx].min_e, v_ref, hi_a, hi_e) <= 0
 }
