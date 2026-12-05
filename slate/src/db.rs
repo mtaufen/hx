@@ -7,17 +7,18 @@ use strata::val64::{
     I48_MAX, I48_MIN, KIND_RECORD, Val64, ValTag, decode_i48, decode_ref44, encode_i48, val_tag,
 };
 use crate::arena_log::{
-    decode_arena_checkpoint, encode_arena_checkpoint, export_val_from_db, read_arena_checkpoint,
-    vacuum_store_and_scrub, write_arena_checkpoint,
+    decode_arena_checkpoint, decode_arena_chunk, decode_sym_schema, encode_arena_checkpoint,
+    encode_arena_chunk, encode_sym_schema, export_val_from_db, vacuum_store_and_scrub,
 };
 use crate::block::{AveEntry, EavEntry, OP_ASSERT, PAGE_SIZE, VaeEntry};
 use crate::collation::{CollationKey16, cmp_val64_exact, val64_to_key16};
-use crate::lsm::{BlockCache, Manifest};
+use crate::lsm::{ArenaChunkMeta, BlockCache, Manifest, PageAlloc, coalesce_extents};
 use crate::schema::{AttrSchema, SchemaRegistry};
 use crate::storage::{
-    FIRST_DATA_PAGE, MemStorage, Storage, StorageError, Superblock, encode_superblock,
-    select_best_superblock,
+    FIRST_DATA_PAGE, MemStorage, Storage, StorageError, Superblock, WAL_PAGES, WAL_START_PAGE,
+    encode_superblock, select_best_superblock,
 };
+use crate::wal::{replay_wal, verify_wal_frames};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SlateError {
@@ -52,14 +53,24 @@ pub struct SlateDb<S: Storage> {
     pub store: StrataStore,
     pub schema: SchemaRegistry,
     pub cache: RefCell<BlockCache>,
-    /// Tracks obsolete manifest/arena pages to scrub on `compact_scrub`.
-    pub obsolete_pages: Vec<(u64, u64)>,
+    pub live_seq: u64,
+    pub wal_cursor: u64,
+    pub wal_seq: u64,
+    pub last_wal_hash: [u8; 32],
+    pub wal_arena_watermark: usize,
+    pub wal_sym_watermark: usize,
+    pub pending_wal_schemas: Vec<(u32, AttrSchema)>,
+    pub ckpt_arena_watermark: usize,
 }
 
 impl SlateDb<MemStorage> {
     pub fn open_in_memory() -> Result<Self, SlateError> {
         Self::open(MemStorage::new())
     }
+}
+
+fn page_span(byte_len: usize) -> u64 {
+    ((byte_len + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64
 }
 
 impl<S: Storage> SlateDb<S> {
@@ -71,20 +82,26 @@ impl<S: Storage> SlateDb<S> {
             let mut store = StrataStore::new();
             store.freeze();
             let schema = SchemaRegistry::new();
+            let mut alloc = PageAlloc::new(FIRST_DATA_PAGE, Vec::new());
+
+            let ss_bytes = encode_sym_schema(&store, &schema);
+            let ss_page = alloc.alloc_pages(page_span(ss_bytes.len()));
+            storage.write_pages_contiguous(ss_page, &ss_bytes)?;
+
             let m_bytes = manifest.encode_bytes();
-            let m_page = sb.next_page;
-            let m_pages = ((m_bytes.len() + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64;
+            let m_page = alloc.alloc_pages(page_span(m_bytes.len()));
             storage.write_pages_contiguous(m_page, &m_bytes)?;
-            sb.next_page += m_pages;
+
+            sb.next_page = alloc.next_page;
             sb.manifest_page = m_page;
             sb.manifest_len = m_bytes.len() as u32;
-
-            let (a_page, a_len) = write_arena_checkpoint(&store, &schema, &mut sb.next_page, &mut storage)?;
-            sb.arena_page = a_page;
-            sb.arena_len = a_len;
+            sb.arena_page = ss_page;
+            sb.arena_len = ss_bytes.len() as u32;
             sb.root_merkle = compute_root_merkle(&m_bytes, &store, &schema, sb.next_eid);
             let sb_page = encode_superblock(&sb);
-            storage.write_page(sb.slot_page(), &sb_page)?;
+            // Write redundant genesis superblock to both slot 0 and slot 1.
+            storage.write_page(0, &sb_page)?;
+            storage.write_page(1, &sb_page)?;
             storage.sync()?;
             return Ok(Self {
                 storage,
@@ -93,7 +110,14 @@ impl<S: Storage> SlateDb<S> {
                 store,
                 schema,
                 cache: RefCell::new(BlockCache::new()),
-                obsolete_pages: Vec::new(),
+                live_seq: 0,
+                wal_cursor: 0,
+                wal_seq: 0,
+                last_wal_hash: [0u8; 32],
+                wal_arena_watermark: 0,
+                wal_sym_watermark: 0,
+                pending_wal_schemas: Vec::new(),
+                ckpt_arena_watermark: 0,
             });
         }
 
@@ -110,13 +134,44 @@ impl<S: Storage> SlateDb<S> {
         if r1.is_err() {
             slot1 = [0u8; PAGE_SIZE];
         }
-        let sb = select_best_superblock(&slot0, &slot1)
+        let mut sb = select_best_superblock(&slot0, &slot1)
             .ok_or(SlateError::Storage(StorageError::CorruptSuperblock))?;
 
         let m_bytes = storage.read_pages_contiguous(sb.manifest_page, sb.manifest_len as usize)?;
-        let manifest = Manifest::decode_bytes(&m_bytes).ok_or(SlateError::Storage(StorageError::ChecksumMismatch))?;
-        let (mut store, schema) = read_arena_checkpoint(&storage, sb.arena_page, sb.arena_len)?;
+        let mut manifest =
+            Manifest::decode_bytes(&m_bytes).ok_or(SlateError::Storage(StorageError::ChecksumMismatch))?;
+
+        let ss_bytes = storage.read_pages_contiguous(sb.arena_page, sb.arena_len as usize)?;
+        let (syms, mut schema) =
+            decode_sym_schema(&ss_bytes).ok_or(SlateError::Storage(StorageError::ChecksumMismatch))?;
+
+        let mut store = StrataStore::new();
+        store.syms = syms;
+        for c in &manifest.arena_chunks {
+            let c_bytes = storage.read_pages_contiguous(c.page_id, c.byte_len as usize)?;
+            let words = decode_arena_chunk(&c_bytes, c.word_start)
+                .ok_or(SlateError::Storage(StorageError::ChecksumMismatch))?;
+            if words.len() as u64 != c.word_count {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+            store.arena.words.extend_from_slice(&words);
+        }
+        let ckpt_arena_watermark = store.arena.words.len();
+
+        let replay = replay_wal(
+            &storage,
+            sb.wal_epoch,
+            sb.next_eid,
+            &mut store,
+            &mut schema,
+            &mut manifest,
+        );
+        sb.next_eid = replay.next_eid;
         store.freeze();
+
+        let live_seq = sb.seq + replay.replayed_txs;
+        let wal_arena_watermark = store.arena.words.len();
+        let wal_sym_watermark = store.syms.symbols.len();
         Ok(Self {
             storage,
             superblock: sb,
@@ -124,12 +179,21 @@ impl<S: Storage> SlateDb<S> {
             store,
             schema,
             cache: RefCell::new(BlockCache::new()),
-            obsolete_pages: Vec::new(),
+            live_seq,
+            wal_cursor: replay.wal_cursor,
+            wal_seq: replay.wal_seq,
+            last_wal_hash: replay.last_wal_hash,
+            wal_arena_watermark,
+            wal_sym_watermark,
+            pending_wal_schemas: Vec::new(),
+            ckpt_arena_watermark,
         })
     }
 
     pub fn define_attr(&mut self, name: &str, schema: AttrSchema) -> Option<u32> {
-        self.schema.define(&mut self.store.syms, name, schema)
+        let sid = self.schema.define(&mut self.store.syms, name, schema)?;
+        self.pending_wal_schemas.push((sid, schema));
+        Some(sid)
     }
 
     pub fn attr_id(&self, name: &str) -> Option<u32> {
@@ -147,7 +211,7 @@ impl<S: Storage> SlateDb<S> {
     }
 
     pub fn commit_seq(&self) -> u64 {
-        self.superblock.seq
+        self.live_seq
     }
 
     pub fn snapshot(&mut self) -> SlateSnapshot {
@@ -246,68 +310,129 @@ impl<S: Storage> SlateDb<S> {
         Ok(self.manifest.vae.scan_ref(v_ref, a_opt, &self.storage, &mut cache)?)
     }
 
-    /// Persist memtables, trigger incremental compaction, write Manifest + Arena +
-    /// alternating hash-chained Superblock, and issue one durable `sync()`.
+    /// Persist memtables, trigger incremental compaction, write incremental Arena chunk +
+    /// Manifest (with two-generation free-page recycling) + alternating hash-chained
+    /// Superblock, and issue durable `sync()`.
     pub fn flush_and_commit(&mut self) -> Result<(), SlateError> {
         self.store.freeze();
         let mut cache = self.cache.borrow_mut();
-        let mut next_page = self.superblock.next_page.max(FIRST_DATA_PAGE);
+        // Allocate ONLY from `free_extents` (freed in <= N-2), preserving N-1 pages on crash.
+        let mut alloc = PageAlloc::new(
+            self.superblock.next_page,
+            std::mem::take(&mut self.manifest.free_extents),
+        );
+        let old_quarantine = std::mem::take(&mut self.manifest.quarantine_extents);
 
-        self.manifest.eav.flush_mem(&mut next_page, &mut self.storage, &mut cache)?;
-        self.manifest.ave.flush_mem(&mut next_page, &mut self.storage, &mut cache)?;
-        self.manifest.vae.flush_mem(&mut next_page, &mut self.storage, &mut cache)?;
+        self.manifest.eav.flush_mem(&mut alloc, &mut self.storage, &mut cache)?;
+        self.manifest.ave.flush_mem(&mut alloc, &mut self.storage, &mut cache)?;
+        self.manifest.vae.flush_mem(&mut alloc, &mut self.storage, &mut cache)?;
 
-        self.manifest.eav.maybe_compact(&mut next_page, &mut self.storage, &mut cache, false)?;
-        self.manifest.ave.maybe_compact(&mut next_page, &mut self.storage, &mut cache, false)?;
-        self.manifest.vae.maybe_compact(&mut next_page, &mut self.storage, &mut cache, false)?;
+        let dead_eav = self.manifest.eav.maybe_compact(&mut alloc, &mut self.storage, &mut cache, false)?;
+        let dead_ave = self.manifest.ave.maybe_compact(&mut alloc, &mut self.storage, &mut cache, false)?;
+        let dead_vae = self.manifest.vae.maybe_compact(&mut alloc, &mut self.storage, &mut cache, false)?;
+        drop(cache);
 
-        let old_m_page = self.superblock.manifest_page;
-        let old_m_pages = ((self.superblock.manifest_len as usize + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64;
-        if old_m_page >= FIRST_DATA_PAGE && self.superblock.manifest_len > 0 {
-            self.obsolete_pages.push((old_m_page, old_m_pages));
+        // Incremental Arena chunk for words appended since the last checkpoint.
+        if self.store.arena.words.len() > self.ckpt_arena_watermark {
+            let start = self.ckpt_arena_watermark;
+            let new_words = &self.store.arena.words[start..];
+            let c_bytes = encode_arena_chunk(start as u64, new_words);
+            let c_page = alloc.alloc_pages(page_span(c_bytes.len()));
+            self.storage.write_pages_contiguous(c_page, &c_bytes)?;
+            self.manifest.arena_chunks.push(ArenaChunkMeta {
+                page_id: c_page,
+                byte_len: c_bytes.len() as u32,
+                word_start: start as u64,
+                word_count: new_words.len() as u64,
+            });
         }
-        let old_a_page = self.superblock.arena_page;
-        let old_a_pages = ((self.superblock.arena_len as usize + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64;
-        if old_a_page >= FIRST_DATA_PAGE && self.superblock.arena_len > 0 {
-            self.obsolete_pages.push((old_a_page, old_a_pages));
-        }
 
+        let ss_bytes = encode_sym_schema(&self.store, &self.schema);
+        let ss_page = alloc.alloc_pages(page_span(ss_bytes.len()));
+        self.storage.write_pages_contiguous(ss_page, &ss_bytes)?;
+
+        // Quarantine pages superseded by this checkpoint for 1 checkpoint generation.
+        let mut new_quarantine: Vec<(u64, u64)> = Vec::new();
+        for p in dead_eav.into_iter().chain(dead_ave).chain(dead_vae) {
+            new_quarantine.push((p, 1));
+        }
+        if self.superblock.manifest_page >= FIRST_DATA_PAGE && self.superblock.manifest_len > 0 {
+            new_quarantine.push((self.superblock.manifest_page, page_span(self.superblock.manifest_len as usize)));
+        }
+        if self.superblock.arena_page >= FIRST_DATA_PAGE && self.superblock.arena_len > 0 {
+            new_quarantine.push((self.superblock.arena_page, page_span(self.superblock.arena_len as usize)));
+        }
+        coalesce_extents(&mut new_quarantine);
+
+        // Estimate Manifest page span before allocating `m_page`, then finalize `free_extents`.
+        self.manifest.free_extents = alloc.free_extents.clone();
+        self.manifest.free_extents.extend_from_slice(&old_quarantine);
+        coalesce_extents(&mut self.manifest.free_extents);
+        self.manifest.quarantine_extents = new_quarantine;
+        let est_bytes = self.manifest.encode_bytes();
+        let est_pages = page_span(est_bytes.len() + 64);
+        let mut m_page = alloc.alloc_pages(est_pages);
+
+        self.manifest.free_extents = alloc.free_extents;
+        self.manifest.free_extents.extend_from_slice(&old_quarantine);
+        coalesce_extents(&mut self.manifest.free_extents);
         let m_bytes = self.manifest.encode_bytes();
-        let m_page = next_page;
-        let m_pages = ((m_bytes.len() + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64;
+        if page_span(m_bytes.len()) > est_pages {
+            m_page = alloc.next_page.max(FIRST_DATA_PAGE);
+            alloc.next_page = m_page + page_span(m_bytes.len());
+        }
         self.storage.write_pages_contiguous(m_page, &m_bytes)?;
-        next_page += m_pages;
-
-        let (a_page, a_len) = write_arena_checkpoint(&self.store, &self.schema, &mut next_page, &mut self.storage)?;
+        self.storage.sync()?;
 
         let old_sb_bytes = encode_superblock(&self.superblock);
         let prev_commit_hash = blake3_hash(&old_sb_bytes);
         let root_merkle = compute_root_merkle(&m_bytes, &self.store, &self.schema, self.superblock.next_eid);
 
-        self.superblock.seq += 1;
-        self.superblock.next_page = next_page;
+        self.superblock.seq = self.live_seq;
+        self.superblock.wal_epoch += 1;
+        self.superblock.next_page = alloc.next_page;
         self.superblock.manifest_page = m_page;
         self.superblock.manifest_len = m_bytes.len() as u32;
-        self.superblock.arena_page = a_page;
-        self.superblock.arena_len = a_len;
+        self.superblock.arena_page = ss_page;
+        self.superblock.arena_len = ss_bytes.len() as u32;
         self.superblock.prev_commit_hash = prev_commit_hash;
         self.superblock.root_merkle = root_merkle;
 
         let sb_page = encode_superblock(&self.superblock);
         self.storage.write_page(self.superblock.slot_page(), &sb_page)?;
         self.storage.sync()?;
+
+        self.wal_cursor = 0;
+        self.wal_seq = 0;
+        self.last_wal_hash = [0u8; 32];
+        self.ckpt_arena_watermark = self.store.arena.words.len();
+        self.wal_arena_watermark = self.store.arena.words.len();
+        self.wal_sym_watermark = self.store.syms.symbols.len();
+        self.pending_wal_schemas.clear();
         Ok(())
     }
 
     /// Full compaction + cryptographic secure scrub of retracted datoms, dead LSM blocks,
-    /// unreachable arena words, and superseded manifest/arena pages.
+    /// unreachable arena words, superseded manifest/arena pages, and WAL pages.
     pub fn compact_scrub(&mut self) -> Result<(), SlateError> {
-        let mut next_page = self.superblock.next_page.max(FIRST_DATA_PAGE);
-        let mut cache = self.cache.borrow_mut();
+        let mut alloc = PageAlloc::new(
+            self.superblock.next_page,
+            std::mem::take(&mut self.manifest.free_extents),
+        );
+        let old_quarantine = std::mem::take(&mut self.manifest.quarantine_extents);
+        let mut pages_to_wipe: Vec<(u64, u64)> = Vec::new();
+        pages_to_wipe.extend_from_slice(&old_quarantine);
 
-        self.manifest.eav.compact_all(&mut next_page, &mut self.storage, &mut cache, true)?;
-        self.manifest.ave.compact_all(&mut next_page, &mut self.storage, &mut cache, true)?;
-        self.manifest.vae.compact_all(&mut next_page, &mut self.storage, &mut cache, true)?;
+        let mut cache = self.cache.borrow_mut();
+        for p in self.manifest.eav.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+            pages_to_wipe.push((p, 1));
+        }
+        for p in self.manifest.ave.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+            pages_to_wipe.push((p, 1));
+        }
+        for p in self.manifest.vae.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+            pages_to_wipe.push((p, 1));
+        }
 
         // Collect all live EAV entries and vacuum the STRATA Arena
         let live_eav = self.manifest.eav.scan_all_live(&self.storage, &mut cache)?;
@@ -326,7 +451,6 @@ impl<S: Storage> SlateDb<S> {
                 }
             }
             if changed {
-                // Rebuild compacted L2 blocks with updated Val64 addresses and scrub old L2
                 let mut new_eav = Vec::with_capacity(live_eav.len());
                 let mut new_ave = Vec::with_capacity(live_eav.len());
                 for ent in &live_eav {
@@ -338,48 +462,121 @@ impl<S: Storage> SlateDb<S> {
                         new_ave.push(AveEntry { a: ent.a, key16: k, e: ent.e, v: nv, op: OP_ASSERT });
                     }
                 }
-                // Wipe old EAV/AVE L2 blocks and rewrite clean L2
                 for m in &self.manifest.eav.l2 {
                     cache.eav.remove(&m.page_id);
-                    self.storage.secure_wipe_pages(m.page_id, 1)?;
+                    pages_to_wipe.push((m.page_id, 1));
                 }
                 for m in &self.manifest.ave.l2 {
                     cache.ave.remove(&m.page_id);
-                    self.storage.secure_wipe_pages(m.page_id, 1)?;
+                    pages_to_wipe.push((m.page_id, 1));
                 }
                 self.manifest.eav.l2.clear();
                 self.manifest.ave.l2.clear();
                 self.manifest.eav.apply_batch(new_eav);
                 self.manifest.ave.apply_batch(new_ave);
-                self.manifest.eav.compact_all(&mut next_page, &mut self.storage, &mut cache, true)?;
-                self.manifest.ave.compact_all(&mut next_page, &mut self.storage, &mut cache, true)?;
+                for p in self.manifest.eav.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+                    pages_to_wipe.push((p, 1));
+                }
+                for p in self.manifest.ave.compact_all(&mut alloc, &mut self.storage, &mut cache, false)? {
+                    pages_to_wipe.push((p, 1));
+                }
             }
         }
         drop(cache);
 
-        // Scrub all obsolete manifest/arena pages tracked so far
-        let old_m_page = self.superblock.manifest_page;
-        let old_m_pages = ((self.superblock.manifest_len as usize + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64;
-        if old_m_page >= FIRST_DATA_PAGE && self.superblock.manifest_len > 0 {
-            self.obsolete_pages.push((old_m_page, old_m_pages));
+        // Old arena chunks + old manifest + old sym_schema will be wiped after Superblock flip.
+        for c in std::mem::take(&mut self.manifest.arena_chunks) {
+            pages_to_wipe.push((c.page_id, page_span(c.byte_len as usize)));
         }
-        let old_a_page = self.superblock.arena_page;
-        let old_a_pages = ((self.superblock.arena_len as usize + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64;
-        if old_a_page >= FIRST_DATA_PAGE && self.superblock.arena_len > 0 {
-            self.obsolete_pages.push((old_a_page, old_a_pages));
+        if self.superblock.manifest_page >= FIRST_DATA_PAGE && self.superblock.manifest_len > 0 {
+            pages_to_wipe.push((self.superblock.manifest_page, page_span(self.superblock.manifest_len as usize)));
         }
-        let obs = std::mem::take(&mut self.obsolete_pages);
-        for (sp, cnt) in obs {
+        if self.superblock.arena_page >= FIRST_DATA_PAGE && self.superblock.arena_len > 0 {
+            pages_to_wipe.push((self.superblock.arena_page, page_span(self.superblock.arena_len as usize)));
+        }
+
+        // Write single clean vacuumed ArenaChunk
+        if !self.store.arena.words.is_empty() {
+            let c_bytes = encode_arena_chunk(0, &self.store.arena.words);
+            let c_page = alloc.alloc_pages(page_span(c_bytes.len()));
+            self.storage.write_pages_contiguous(c_page, &c_bytes)?;
+            self.manifest.arena_chunks.push(ArenaChunkMeta {
+                page_id: c_page,
+                byte_len: c_bytes.len() as u32,
+                word_start: 0,
+                word_count: self.store.arena.words.len() as u64,
+            });
+        }
+
+        let ss_bytes = encode_sym_schema(&self.store, &self.schema);
+        let ss_page = alloc.alloc_pages(page_span(ss_bytes.len()));
+        self.storage.write_pages_contiguous(ss_page, &ss_bytes)?;
+
+        // Also wipe any unused free_extents and include all wiped pages back into free_extents.
+        pages_to_wipe.extend_from_slice(&alloc.free_extents);
+        coalesce_extents(&mut pages_to_wipe);
+
+        self.manifest.free_extents.clear();
+        self.manifest.quarantine_extents = pages_to_wipe.clone();
+        let m_bytes = self.manifest.encode_bytes();
+        let m_page = alloc.alloc_pages(page_span(m_bytes.len()));
+        self.storage.write_pages_contiguous(m_page, &m_bytes)?;
+        self.storage.sync()?;
+
+        let old_sb_bytes = encode_superblock(&self.superblock);
+        let prev_commit_hash = blake3_hash(&old_sb_bytes);
+        let root_merkle = compute_root_merkle(&m_bytes, &self.store, &self.schema, self.superblock.next_eid);
+
+        self.superblock.seq = self.live_seq;
+        self.superblock.wal_epoch += 1;
+        self.superblock.next_page = alloc.next_page;
+        self.superblock.manifest_page = m_page;
+        self.superblock.manifest_len = m_bytes.len() as u32;
+        self.superblock.arena_page = ss_page;
+        self.superblock.arena_len = ss_bytes.len() as u32;
+        self.superblock.prev_commit_hash = prev_commit_hash;
+        self.superblock.root_merkle = root_merkle;
+
+        let sb_page = encode_superblock(&self.superblock);
+        self.storage.write_page(self.superblock.slot_page(), &sb_page)?;
+        self.storage.sync()?;
+
+        // Now that the new Superblock is durable, securely wipe all dead pages and the entire WAL ring!
+        for (sp, cnt) in pages_to_wipe {
             self.storage.secure_wipe_pages(sp, cnt)?;
         }
+        let wal_wipe = self.storage.page_count().saturating_sub(WAL_START_PAGE).min(WAL_PAGES);
+        if wal_wipe > 0 {
+            self.storage.secure_wipe_pages(WAL_START_PAGE, wal_wipe)?;
+        }
+        self.storage.sync()?;
 
-        self.superblock.next_page = next_page;
-        self.flush_and_commit()
+        self.wal_cursor = 0;
+        self.wal_seq = 0;
+        self.last_wal_hash = [0u8; 32];
+        self.ckpt_arena_watermark = self.store.arena.words.len();
+        self.wal_arena_watermark = self.store.arena.words.len();
+        self.wal_sym_watermark = self.store.syms.symbols.len();
+        self.pending_wal_schemas.clear();
+        Ok(())
     }
 
-    /// Deep integrity verification across superblock, manifest, arena checkpoint,
+    /// Deep integrity verification across superblock, manifest, arena chunks, sym/schema,
     /// and every reachable EAV/AVE/VAE block checksum.
     pub fn verify_all_checksums(&self) -> Result<(), SlateError> {
+        let ss_bytes = self
+            .storage
+            .read_pages_contiguous(self.superblock.arena_page, self.superblock.arena_len as usize)?;
+        if decode_sym_schema(&ss_bytes).is_none() {
+            return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+        }
+        for c in &self.manifest.arena_chunks {
+            let c_bytes = self.storage.read_pages_contiguous(c.page_id, c.byte_len as usize)?;
+            if decode_arena_chunk(&c_bytes, c.word_start).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
+        verify_wal_frames(&self.storage, self.superblock.wal_epoch, self.wal_seq)?;
         let mut cache = self.cache.borrow_mut();
         for run in &self.manifest.eav.l0 {
             for m in run { cache.get_eav(&self.storage, m.page_id)?; }

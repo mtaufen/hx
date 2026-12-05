@@ -11,6 +11,7 @@ pub mod rules;
 pub mod schema;
 pub mod storage;
 pub mod tx;
+pub mod wal;
 
 pub use db::{SlateDb, SlateError, SlateSnapshot};
 pub use pull::{PullAttr, PullSpec};

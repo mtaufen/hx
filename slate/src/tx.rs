@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use strata::node::{header_kind, make_rel_ref, resolve_rel_addr};
+use strata::shape::SymbolTable;
 use strata::strata::{StrataRef, StrataStore};
 use strata::val64::{
     KIND_I64, KIND_RECORD, KIND_SLICE_VIEW, KIND_U64, KIND_VEC, Val64, ValTag, decode_ref44,
@@ -13,7 +14,8 @@ use crate::db::{
     extract_strata_record_fields,
 };
 use crate::schema::{Cardinality, UniqueMode};
-use crate::storage::Storage;
+use crate::storage::{Storage, WAL_PAGES};
+use crate::wal::{WalDeltaRef, encode_wal_payload, pages_needed_for_payload, write_wal_frame};
 
 #[derive(Clone, Debug)]
 pub enum EntityArg {
@@ -145,6 +147,7 @@ fn encode_tx_val_to_db<S: Storage>(
     db: &mut SlateDb<S>,
     v: &TxVal,
     temp_map: &mut HashMap<i64, u64>,
+    fresh_eids: &mut HashSet<u64>,
 ) -> Result<Val64, SlateError> {
     match v {
         TxVal::Nil => Ok(strata::val64::val_nil()),
@@ -155,7 +158,7 @@ fn encode_tx_val_to_db<S: Storage>(
         TxVal::Str(s) => encode_tx_primitive(&mut db.store, TxPrimitive::Str(s.clone())),
         TxVal::Bin(b) => encode_tx_primitive(&mut db.store, TxPrimitive::Bin(b.clone())),
         TxVal::Ref(earg) => {
-            let eid = resolve_entity_arg(db, earg, temp_map, true)?;
+            let eid = resolve_entity_arg(db, earg, temp_map, fresh_eids, true)?;
             db.encode_eid_val(eid)
         }
     }
@@ -165,6 +168,7 @@ fn resolve_entity_arg<S: Storage>(
     db: &mut SlateDb<S>,
     arg: &EntityArg,
     temp_map: &mut HashMap<i64, u64>,
+    fresh_eids: &mut HashSet<u64>,
     alloc_if_missing: bool,
 ) -> Result<u64, SlateError> {
     match arg {
@@ -178,11 +182,12 @@ fn resolve_entity_arg<S: Storage>(
             }
             let eid = db.alloc_eid();
             temp_map.insert(*t, eid);
+            fresh_eids.insert(eid);
             Ok(eid)
         }
         EntityArg::Lookup { attr, val } => {
             let aid = db.attr_id(attr).ok_or_else(|| SlateError::MissingLookupRef { attr: attr.clone() })?;
-            let db_val = encode_tx_val_to_db(db, val, temp_map)?;
+            let db_val = encode_tx_val_to_db(db, val, temp_map, fresh_eids)?;
             let hits = db.scan_ave_exact(aid, db_val)?;
             if let Some(first) = hits.first() {
                 Ok(first.e)
@@ -193,20 +198,111 @@ fn resolve_entity_arg<S: Storage>(
     }
 }
 
+fn rollback_staged_allocs<S: Storage>(
+    db: &mut SlateDb<S>,
+    saved_next_eid: u64,
+    saved_arena_len: usize,
+    saved_sym_len: usize,
+) {
+    db.superblock.next_eid = saved_next_eid;
+    if db.store.arena.words.len() > saved_arena_len {
+        db.store.arena.words.truncate(saved_arena_len);
+    }
+    if db.store.syms.symbols.len() > saved_sym_len {
+        let kept: Vec<Vec<u8>> = db.store.syms.symbols[..saved_sym_len].to_vec();
+        let mut new_syms = SymbolTable::new();
+        for s in &kept {
+            let _ = new_syms.intern(s);
+        }
+        db.store.syms = new_syms;
+    }
+}
+
 impl<S: Storage> SlateDb<S> {
     pub fn transact(&mut self, tx: TxBuilder) -> Result<TxReport, SlateError> {
-        let report = self.transact_buffered(tx)?;
-        self.flush_and_commit()?;
+        let (report, eav_batch) = self.transact_staged(tx)?;
+        if report.scrubbed {
+            return Ok(TxReport {
+                commit_seq: self.live_seq,
+                ..report
+            });
+        }
+        self.commit_wal_or_checkpoint(&eav_batch)?;
         Ok(TxReport {
-            commit_seq: self.superblock.seq,
+            commit_seq: self.live_seq,
             ..report
         })
+    }
+
+    fn commit_wal_or_checkpoint(&mut self, eav_batch: &[EavEntry]) -> Result<(), SlateError> {
+        let new_words = &self.store.arena.words[self.wal_arena_watermark..];
+        let min_payload_bytes = 24
+            + new_words.len() * 8
+            + eav_batch.len() * 25;
+        let rem_wal_bytes = WAL_PAGES.saturating_sub(self.wal_cursor) as usize * 4096;
+        if min_payload_bytes + crate::storage::WAL_HEADER_SIZE > rem_wal_bytes {
+            self.live_seq += 1;
+            self.flush_and_commit()?;
+            return Ok(());
+        }
+        let delta = WalDeltaRef {
+            new_syms: &self.store.syms.symbols[self.wal_sym_watermark..],
+            new_schemas: &self.pending_wal_schemas,
+            word_start: self.wal_arena_watermark as u64,
+            new_words,
+            eav_entries: eav_batch,
+        };
+        let payload = encode_wal_payload(&delta);
+        let n_pages = pages_needed_for_payload(payload.len()) as u64;
+        if self.wal_cursor + n_pages <= WAL_PAGES {
+            let (written_pages, frame_hash) = write_wal_frame(
+                &mut self.storage,
+                self.wal_cursor,
+                self.superblock.wal_epoch,
+                self.wal_seq + 1,
+                self.last_wal_hash,
+                self.superblock.next_eid,
+                &payload,
+            )?;
+            self.wal_cursor += written_pages as u64;
+            self.wal_seq += 1;
+            self.live_seq += 1;
+            self.last_wal_hash = frame_hash;
+            self.wal_arena_watermark = self.store.arena.words.len();
+            self.wal_sym_watermark = self.store.syms.symbols.len();
+            self.pending_wal_schemas.clear();
+            self.store.freeze();
+        } else {
+            self.live_seq += 1;
+            self.flush_and_commit()?;
+        }
+        Ok(())
     }
 
     /// Stage a transaction batch into the sorted memtables without forcing an `fsync`.
     /// Call `flush_and_commit()` to persist and advance the superblock.
     pub fn transact_buffered(&mut self, tx: TxBuilder) -> Result<TxReport, SlateError> {
+        let (report, _) = self.transact_staged(tx)?;
+        Ok(report)
+    }
+
+    fn transact_staged(&mut self, tx: TxBuilder) -> Result<(TxReport, Vec<EavEntry>), SlateError> {
+        let saved_next_eid = self.superblock.next_eid;
+        let saved_arena_len = self.store.arena.words.len();
+        let saved_sym_len = self.store.syms.symbols.len();
+
+        let res = self.transact_staged_inner(tx);
+        if res.is_err() {
+            rollback_staged_allocs(self, saved_next_eid, saved_arena_len, saved_sym_len);
+        }
+        res
+    }
+
+    fn transact_staged_inner(&mut self, tx: TxBuilder) -> Result<(TxReport, Vec<EavEntry>), SlateError> {
         let mut temp_map: HashMap<i64, u64> = HashMap::new();
+        let mut fresh_eids: HashSet<u64> = HashSet::new();
+        // Cache disk/mem `scan_ave_exact` lookups from pre-pass so main pass doesn't re-scan.
+        let mut unique_disk_cache: HashMap<(u32, u64), Option<u64>> = HashMap::new();
 
         // Pre-pass: resolve `:db/unique :identity` tempids so assertions on the same tempid unify.
         for op in &tx.ops {
@@ -214,10 +310,17 @@ impl<S: Storage> SlateDb<S> {
                 if let Some(aid) = self.attr_id(attr) {
                     let sc = self.schema.get(aid);
                     if sc.unique == UniqueMode::Identity {
-                        let db_val = encode_tx_val_to_db(self, val, &mut temp_map)?;
-                        let hits = self.scan_ave_exact(aid, db_val)?;
-                        if let Some(h) = hits.first() {
-                            temp_map.insert(*tid, h.e);
+                        let db_val = encode_tx_val_to_db(self, val, &mut temp_map, &mut fresh_eids)?;
+                        let hit_eid = if let Some(&cached) = unique_disk_cache.get(&(aid, db_val.raw)) {
+                            cached
+                        } else {
+                            let hits = self.scan_ave_exact(aid, db_val)?;
+                            let first = hits.first().map(|h| h.e);
+                            unique_disk_cache.insert((aid, db_val.raw), first);
+                            first
+                        };
+                        if let Some(he) = hit_eid {
+                            temp_map.insert(*tid, he);
                         }
                     }
                 }
@@ -240,8 +343,8 @@ impl<S: Storage> SlateDb<S> {
                 TxOp::Assert { entity, attr, val } => {
                     let aid = ensure_attr_id(&mut self.store, attr)?;
                     let sc = self.schema.get(aid);
-                    let e = resolve_entity_arg(self, entity, &mut temp_map, true)?;
-                    let db_val = encode_tx_val_to_db(self, val, &mut temp_map)?;
+                    let e = resolve_entity_arg(self, entity, &mut temp_map, &mut fresh_eids, true)?;
+                    let db_val = encode_tx_val_to_db(self, val, &mut temp_map, &mut fresh_eids)?;
                     let k16 = val64_to_key16(&self.store.arena, 0, db_val);
 
                     // Enforce :db/unique
@@ -258,13 +361,24 @@ impl<S: Storage> SlateDb<S> {
                                 }
                             }
                         }
-                        let hits = self.scan_ave_exact(aid, db_val)?;
-                        for h in hits {
-                            if h.e != e {
-                                return Err(SlateError::UniqueConflict {
-                                    attr: attr.clone(),
-                                    existing: h.e,
-                                });
+                        if let Some(&cached_hit) = unique_disk_cache.get(&(aid, db_val.raw)) {
+                            if let Some(other_e) = cached_hit {
+                                if other_e != e {
+                                    return Err(SlateError::UniqueConflict {
+                                        attr: attr.clone(),
+                                        existing: other_e,
+                                    });
+                                }
+                            }
+                        } else {
+                            let hits = self.scan_ave_exact(aid, db_val)?;
+                            for h in hits {
+                                if h.e != e {
+                                    return Err(SlateError::UniqueConflict {
+                                        attr: attr.clone(),
+                                        existing: h.e,
+                                    });
+                                }
                             }
                         }
                         batch_unique.entry((aid, k16.bytes)).or_default().push((db_val, e));
@@ -289,7 +403,7 @@ impl<S: Storage> SlateDb<S> {
                                 }
                                 retracted += 1;
                             }
-                        } else {
+                        } else if !fresh_eids.contains(&e) {
                             let existing = self.scan_eav(e, Some(aid))?;
                             for old in existing {
                                 let pk16 = val64_to_key16(&self.store.arena, 0, Val64 { raw: old.v });
@@ -331,8 +445,8 @@ impl<S: Storage> SlateDb<S> {
                         None => continue,
                     };
                     let sc = self.schema.get(aid);
-                    let e = resolve_entity_arg(self, entity, &mut temp_map, false)?;
-                    let db_val = encode_tx_val_to_db(self, val, &mut temp_map)?;
+                    let e = resolve_entity_arg(self, entity, &mut temp_map, &mut fresh_eids, false)?;
+                    let db_val = encode_tx_val_to_db(self, val, &mut temp_map, &mut fresh_eids)?;
                     let k16 = val64_to_key16(&self.store.arena, 0, db_val);
                     eav_batch.push(EavEntry { e, a: aid, v: db_val.raw, op: OP_RETRACT });
                     if !sc.noindex {
@@ -351,7 +465,7 @@ impl<S: Storage> SlateDb<S> {
                         None => continue,
                     };
                     let sc = self.schema.get(aid);
-                    let e = resolve_entity_arg(self, entity, &mut temp_map, false)?;
+                    let e = resolve_entity_arg(self, entity, &mut temp_map, &mut fresh_eids, false)?;
                     let existing = self.scan_eav(e, Some(aid))?;
                     for ent in existing {
                         let k16 = val64_to_key16(&self.store.arena, 0, Val64 { raw: ent.v });
@@ -371,7 +485,7 @@ impl<S: Storage> SlateDb<S> {
                     if matches!(op, TxOp::RetractSecure { .. }) {
                         need_scrub = true;
                     }
-                    let e = resolve_entity_arg(self, entity, &mut temp_map, false)?;
+                    let e = resolve_entity_arg(self, entity, &mut temp_map, &mut fresh_eids, false)?;
                     let existing = self.scan_eav(e, None)?;
                     for ent in existing {
                         let sc = self.schema.get(ent.a);
@@ -404,18 +518,23 @@ impl<S: Storage> SlateDb<S> {
             }
         }
 
+        let wal_eav = if need_scrub { Vec::new() } else { eav_batch.clone() };
         self.stage_entries(eav_batch, ave_batch, vae_batch);
         if need_scrub {
+            self.live_seq += 1;
             self.compact_scrub()?;
         }
 
-        Ok(TxReport {
-            tempids: temp_map,
-            datoms_asserted: asserted,
-            datoms_retracted: retracted,
-            commit_seq: self.superblock.seq,
-            scrubbed: need_scrub,
-        })
+        Ok((
+            TxReport {
+                tempids: temp_map,
+                datoms_asserted: asserted,
+                datoms_retracted: retracted,
+                commit_seq: self.live_seq,
+                scrubbed: need_scrub,
+            },
+            wal_eav,
+        ))
     }
 
     /// Zero-copy STRATA ingestion: accepts a `KIND_RECORD` or `KIND_VEC`/`KIND_SLICE_VIEW`
@@ -485,15 +604,16 @@ impl<S: Storage> SlateDb<S> {
             }
         }
 
+        let wal_eav = eav_batch.clone();
         self.stage_entries(eav_batch, ave_batch, vae_batch);
-        self.flush_and_commit()?;
+        self.commit_wal_or_checkpoint(&wal_eav)?;
         Ok((
             entities,
             TxReport {
                 tempids: HashMap::new(),
                 datoms_asserted: asserted,
                 datoms_retracted: retracted,
-                commit_seq: self.superblock.seq,
+                commit_seq: self.live_seq,
                 scrubbed: false,
             },
         ))

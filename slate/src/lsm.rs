@@ -6,10 +6,74 @@ use crate::block::{
     decode_eav_block, decode_vae_block, encode_ave_block, encode_eav_block, encode_vae_block,
 };
 use crate::collation::{CollationKey16, cmp_key16};
-use crate::storage::{Storage, StorageError};
+use crate::storage::{FIRST_DATA_PAGE, Storage, StorageError};
 
 pub const L0_COMPACT_TRIGGER: usize = 4;
 pub const L1_MAX_BLOCKS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArenaChunkMeta {
+    pub page_id: u64,
+    pub byte_len: u32,
+    pub word_start: u64,
+    pub word_count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageAlloc {
+    pub next_page: u64,
+    pub free_extents: Vec<(u64, u64)>,
+}
+
+impl PageAlloc {
+    pub fn new(next_page: u64, free_extents: Vec<(u64, u64)>) -> Self {
+        let mut alloc = Self {
+            next_page: next_page.max(FIRST_DATA_PAGE),
+            free_extents,
+        };
+        coalesce_extents(&mut alloc.free_extents);
+        alloc
+    }
+
+    pub fn alloc_pages(&mut self, count: u64) -> u64 {
+        let need = count.max(1);
+        for i in 0..self.free_extents.len() {
+            let (s, l) = self.free_extents[i];
+            if l >= need {
+                if l == need {
+                    self.free_extents.remove(i);
+                } else {
+                    self.free_extents[i] = (s + need, l - need);
+                }
+                return s;
+            }
+        }
+        let p = self.next_page.max(FIRST_DATA_PAGE);
+        self.next_page = p + need;
+        p
+    }
+}
+
+pub fn coalesce_extents(extents: &mut Vec<(u64, u64)>) {
+    extents.retain(|&(s, l)| s >= FIRST_DATA_PAGE && l > 0);
+    if extents.len() <= 1 {
+        return;
+    }
+    extents.sort_unstable_by_key(|&(s, _)| s);
+    let mut write_idx = 0usize;
+    for i in 1..extents.len() {
+        let (cs, cl) = extents[write_idx];
+        let (ns, nl) = extents[i];
+        if cs + cl >= ns {
+            let end = (cs + cl).max(ns + nl);
+            extents[write_idx] = (cs, end - cs);
+        } else {
+            write_idx += 1;
+            extents[write_idx] = (ns, nl);
+        }
+    }
+    extents.truncate(write_idx + 1);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EavBlockMeta {
@@ -172,7 +236,7 @@ fn merge_eav_runs(mut runs: Vec<Vec<EavEntry>>, drop_tombstones: bool) -> Vec<Ea
 fn flush_eav_entries(
     entries: &[EavEntry],
     level: u8,
-    next_page: &mut u64,
+    alloc: &mut PageAlloc,
     storage: &mut dyn Storage,
     cache: &mut BlockCache,
 ) -> Result<Vec<EavBlockMeta>, StorageError> {
@@ -193,8 +257,7 @@ fn flush_eav_entries(
                 asserts += 1;
             }
         }
-        let pid = *next_page;
-        *next_page += 1;
+        let pid = alloc.alloc_pages(1);
         let page = encode_eav_block(&blk);
         storage.write_page(pid, &page)?;
         cache.eav.insert(pid, Arc::new(blk));
@@ -281,7 +344,7 @@ impl EavGroove {
 
     pub fn flush_mem(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
     ) -> Result<(), StorageError> {
@@ -292,7 +355,7 @@ impl EavGroove {
             .into_iter()
             .map(|((e, a, v), op)| EavEntry { e, a, v, op })
             .collect();
-        let metas = flush_eav_entries(&entries, 0, next_page, storage, cache)?;
+        let metas = flush_eav_entries(&entries, 0, alloc, storage, cache)?;
         if !metas.is_empty() {
             self.l0.push(metas);
         }
@@ -301,7 +364,7 @@ impl EavGroove {
 
     pub fn maybe_compact(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
         secure_scrub: bool,
@@ -323,7 +386,7 @@ impl EavGroove {
             runs.push(read_all_eav_blocks(&old_l1, storage, cache)?);
             let drop_tomb = self.l2.is_empty();
             let merged = merge_eav_runs(runs, drop_tomb);
-            self.l1 = flush_eav_entries(&merged, 1, next_page, storage, cache)?;
+            self.l1 = flush_eav_entries(&merged, 1, alloc, storage, cache)?;
         }
         if self.l1.len() > L1_MAX_BLOCKS {
             let old_l1 = std::mem::take(&mut self.l1);
@@ -337,7 +400,7 @@ impl EavGroove {
             let r1 = read_all_eav_blocks(&old_l1, storage, cache)?;
             let r2 = read_all_eav_blocks(&old_l2, storage, cache)?;
             let merged = merge_eav_runs(vec![r1, r2], true);
-            self.l2 = flush_eav_entries(&merged, 2, next_page, storage, cache)?;
+            self.l2 = flush_eav_entries(&merged, 2, alloc, storage, cache)?;
         }
         if !dead_pages.is_empty() {
             cache.evict_pages(&dead_pages);
@@ -352,7 +415,7 @@ impl EavGroove {
 
     pub fn compact_all(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
         secure_scrub: bool,
@@ -384,7 +447,7 @@ impl EavGroove {
         }
         runs.push(read_all_eav_blocks(&old_l2, storage, cache)?);
         let merged = merge_eav_runs(runs, true);
-        self.l2 = flush_eav_entries(&merged, 2, next_page, storage, cache)?;
+        self.l2 = flush_eav_entries(&merged, 2, alloc, storage, cache)?;
         if !dead_pages.is_empty() {
             cache.evict_pages(&dead_pages);
             if secure_scrub {
@@ -577,7 +640,7 @@ fn merge_ave_runs(mut runs: Vec<Vec<AveEntry>>, drop_tombstones: bool) -> Vec<Av
 fn flush_ave_entries(
     entries: &[AveEntry],
     level: u8,
-    next_page: &mut u64,
+    alloc: &mut PageAlloc,
     storage: &mut dyn Storage,
     cache: &mut BlockCache,
 ) -> Result<Vec<AveBlockMeta>, StorageError> {
@@ -599,8 +662,7 @@ fn flush_ave_entries(
                 asserts += 1;
             }
         }
-        let pid = *next_page;
-        *next_page += 1;
+        let pid = alloc.alloc_pages(1);
         let page = encode_ave_block(&blk);
         storage.write_page(pid, &page)?;
         cache.ave.insert(pid, Arc::new(blk));
@@ -690,7 +752,7 @@ impl AveGroove {
 
     pub fn flush_mem(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
     ) -> Result<(), StorageError> {
@@ -707,7 +769,7 @@ impl AveGroove {
                 op,
             })
             .collect();
-        let metas = flush_ave_entries(&entries, 0, next_page, storage, cache)?;
+        let metas = flush_ave_entries(&entries, 0, alloc, storage, cache)?;
         if !metas.is_empty() {
             self.l0.push(metas);
         }
@@ -716,7 +778,7 @@ impl AveGroove {
 
     pub fn maybe_compact(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
         secure_scrub: bool,
@@ -738,7 +800,7 @@ impl AveGroove {
             runs.push(read_all_ave_blocks(&old_l1, storage, cache)?);
             let drop_tomb = self.l2.is_empty();
             let merged = merge_ave_runs(runs, drop_tomb);
-            self.l1 = flush_ave_entries(&merged, 1, next_page, storage, cache)?;
+            self.l1 = flush_ave_entries(&merged, 1, alloc, storage, cache)?;
         }
         if self.l1.len() > L1_MAX_BLOCKS {
             let old_l1 = std::mem::take(&mut self.l1);
@@ -752,7 +814,7 @@ impl AveGroove {
             let r1 = read_all_ave_blocks(&old_l1, storage, cache)?;
             let r2 = read_all_ave_blocks(&old_l2, storage, cache)?;
             let merged = merge_ave_runs(vec![r1, r2], true);
-            self.l2 = flush_ave_entries(&merged, 2, next_page, storage, cache)?;
+            self.l2 = flush_ave_entries(&merged, 2, alloc, storage, cache)?;
         }
         if !dead_pages.is_empty() {
             cache.evict_pages(&dead_pages);
@@ -767,7 +829,7 @@ impl AveGroove {
 
     pub fn compact_all(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
         secure_scrub: bool,
@@ -805,7 +867,7 @@ impl AveGroove {
         }
         runs.push(read_all_ave_blocks(&old_l2, storage, cache)?);
         let merged = merge_ave_runs(runs, true);
-        self.l2 = flush_ave_entries(&merged, 2, next_page, storage, cache)?;
+        self.l2 = flush_ave_entries(&merged, 2, alloc, storage, cache)?;
         if !dead_pages.is_empty() {
             cache.evict_pages(&dead_pages);
             if secure_scrub {
@@ -961,7 +1023,7 @@ fn merge_vae_runs(mut runs: Vec<Vec<VaeEntry>>, drop_tombstones: bool) -> Vec<Va
 fn flush_vae_entries(
     entries: &[VaeEntry],
     level: u8,
-    next_page: &mut u64,
+    alloc: &mut PageAlloc,
     storage: &mut dyn Storage,
     cache: &mut BlockCache,
 ) -> Result<Vec<VaeBlockMeta>, StorageError> {
@@ -982,8 +1044,7 @@ fn flush_vae_entries(
                 asserts += 1;
             }
         }
-        let pid = *next_page;
-        *next_page += 1;
+        let pid = alloc.alloc_pages(1);
         let page = encode_vae_block(&blk);
         storage.write_page(pid, &page)?;
         cache.vae.insert(pid, Arc::new(blk));
@@ -1070,7 +1131,7 @@ impl VaeGroove {
 
     pub fn flush_mem(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
     ) -> Result<(), StorageError> {
@@ -1081,7 +1142,7 @@ impl VaeGroove {
             .into_iter()
             .map(|((v_ref, a, e), op)| VaeEntry { v_ref, a, e, op })
             .collect();
-        let metas = flush_vae_entries(&entries, 0, next_page, storage, cache)?;
+        let metas = flush_vae_entries(&entries, 0, alloc, storage, cache)?;
         if !metas.is_empty() {
             self.l0.push(metas);
         }
@@ -1090,7 +1151,7 @@ impl VaeGroove {
 
     pub fn maybe_compact(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
         secure_scrub: bool,
@@ -1112,7 +1173,7 @@ impl VaeGroove {
             runs.push(read_all_vae_blocks(&old_l1, storage, cache)?);
             let drop_tomb = self.l2.is_empty();
             let merged = merge_vae_runs(runs, drop_tomb);
-            self.l1 = flush_vae_entries(&merged, 1, next_page, storage, cache)?;
+            self.l1 = flush_vae_entries(&merged, 1, alloc, storage, cache)?;
         }
         if self.l1.len() > L1_MAX_BLOCKS {
             let old_l1 = std::mem::take(&mut self.l1);
@@ -1126,7 +1187,7 @@ impl VaeGroove {
             let r1 = read_all_vae_blocks(&old_l1, storage, cache)?;
             let r2 = read_all_vae_blocks(&old_l2, storage, cache)?;
             let merged = merge_vae_runs(vec![r1, r2], true);
-            self.l2 = flush_vae_entries(&merged, 2, next_page, storage, cache)?;
+            self.l2 = flush_vae_entries(&merged, 2, alloc, storage, cache)?;
         }
         if !dead_pages.is_empty() {
             cache.evict_pages(&dead_pages);
@@ -1141,7 +1202,7 @@ impl VaeGroove {
 
     pub fn compact_all(
         &mut self,
-        next_page: &mut u64,
+        alloc: &mut PageAlloc,
         storage: &mut dyn Storage,
         cache: &mut BlockCache,
         secure_scrub: bool,
@@ -1173,7 +1234,7 @@ impl VaeGroove {
         }
         runs.push(read_all_vae_blocks(&old_l2, storage, cache)?);
         let merged = merge_vae_runs(runs, true);
-        self.l2 = flush_vae_entries(&merged, 2, next_page, storage, cache)?;
+        self.l2 = flush_vae_entries(&merged, 2, alloc, storage, cache)?;
         if !dead_pages.is_empty() {
             cache.evict_pages(&dead_pages);
             if secure_scrub {
@@ -1268,6 +1329,9 @@ pub struct Manifest {
     pub eav: EavGroove,
     pub ave: AveGroove,
     pub vae: VaeGroove,
+    pub arena_chunks: Vec<ArenaChunkMeta>,
+    pub free_extents: Vec<(u64, u64)>,
+    pub quarantine_extents: Vec<(u64, u64)>,
 }
 
 fn push_eav_meta(out: &mut Vec<u8>, m: &EavBlockMeta) {
@@ -1404,6 +1468,24 @@ impl Manifest {
         for m in &self.vae.l1 { push_vae_meta(&mut out, m); }
         out.extend_from_slice(&(self.vae.l2.len() as u32).to_le_bytes());
         for m in &self.vae.l2 { push_vae_meta(&mut out, m); }
+        // Arena chunks + Free extents + Quarantine extents
+        out.extend_from_slice(&(self.arena_chunks.len() as u32).to_le_bytes());
+        for c in &self.arena_chunks {
+            out.extend_from_slice(&c.page_id.to_le_bytes());
+            out.extend_from_slice(&c.byte_len.to_le_bytes());
+            out.extend_from_slice(&c.word_start.to_le_bytes());
+            out.extend_from_slice(&c.word_count.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.free_extents.len() as u32).to_le_bytes());
+        for &(s, l) in &self.free_extents {
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&l.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.quarantine_extents.len() as u32).to_le_bytes());
+        for &(s, l) in &self.quarantine_extents {
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&l.to_le_bytes());
+        }
         // Append 32-byte BLAKE3 checksum
         let digest = strata::hash::blake3_hash(&out);
         out.extend_from_slice(&digest);
@@ -1424,6 +1506,12 @@ impl Manifest {
             if *off + 4 > payload.len() { return None; }
             let v = u32::from_le_bytes(payload[*off..*off + 4].try_into().ok()?);
             *off += 4;
+            Some(v)
+        };
+        let read_u64 = |off: &mut usize| -> Option<u64> {
+            if *off + 8 > payload.len() { return None; }
+            let v = u64::from_le_bytes(payload[*off..*off + 8].try_into().ok()?);
+            *off += 8;
             Some(v)
         };
         let mut m = Manifest::default();
@@ -1462,6 +1550,27 @@ impl Manifest {
         for _ in 0..vae_l1_n { m.vae.l1.push(read_vae_meta(payload, &mut off)?); }
         let vae_l2_n = read_u32(&mut off)? as usize;
         for _ in 0..vae_l2_n { m.vae.l2.push(read_vae_meta(payload, &mut off)?); }
+
+        let chunks_n = read_u32(&mut off)? as usize;
+        for _ in 0..chunks_n {
+            let page_id = read_u64(&mut off)?;
+            let byte_len = read_u32(&mut off)?;
+            let word_start = read_u64(&mut off)?;
+            let word_count = read_u64(&mut off)?;
+            m.arena_chunks.push(ArenaChunkMeta { page_id, byte_len, word_start, word_count });
+        }
+        let free_n = read_u32(&mut off)? as usize;
+        for _ in 0..free_n {
+            let s = read_u64(&mut off)?;
+            let l = read_u64(&mut off)?;
+            m.free_extents.push((s, l));
+        }
+        let quar_n = read_u32(&mut off)? as usize;
+        for _ in 0..quar_n {
+            let s = read_u64(&mut off)?;
+            let l = read_u64(&mut off)?;
+            m.quarantine_extents.push((s, l));
+        }
 
         if off != payload.len() {
             return None;

@@ -1,7 +1,7 @@
 use strata::arena::Arena;
 use strata::hash::blake3_hash;
 use strata::node::rebase_val64;
-use strata::shape::ShapeCache;
+use strata::shape::{ShapeCache, SymbolTable};
 use strata::strata::{StrataRef, StrataStore};
 use strata::val64::{Val64, ValTag, val_tag};
 use strata::wire::canonical_clone_val;
@@ -161,6 +161,67 @@ pub fn read_arena_checkpoint(
     }
     let bytes = storage.read_pages_contiguous(start_page, byte_len as usize)?;
     decode_arena_checkpoint(&bytes).ok_or(StorageError::ChecksumMismatch)
+}
+
+/// Encode just `SymbolTable` + `SchemaRegistry` (~hundreds of bytes) with BLAKE3 integrity.
+pub fn encode_sym_schema(store: &StrataStore, schema: &SchemaRegistry) -> Vec<u8> {
+    let sc_bytes = schema.encode_bytes(&store.syms);
+    let mut out = Vec::with_capacity(4 + sc_bytes.len() + 32);
+    out.extend_from_slice(&(sc_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sc_bytes);
+    let digest = blake3_hash(&out);
+    out.extend_from_slice(&digest);
+    out
+}
+
+pub fn decode_sym_schema(data: &[u8]) -> Option<(SymbolTable, SchemaRegistry)> {
+    if data.len() < 4 + 32 {
+        return None;
+    }
+    let payload = &data[..data.len() - 32];
+    if blake3_hash(payload) != data[data.len() - 32..] {
+        return None;
+    }
+    let sc_len = u32::from_le_bytes(payload[0..4].try_into().ok()?) as usize;
+    if 4 + sc_len != payload.len() {
+        return None;
+    }
+    SchemaRegistry::decode_bytes(&payload[4..])
+}
+
+/// Encode an incremental slice of arena words `[word_start .. word_start + words.len()]`
+/// with BLAKE3 integrity.
+pub fn encode_arena_chunk(word_start: u64, words: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + words.len() * 8 + 32);
+    out.extend_from_slice(&word_start.to_le_bytes());
+    out.extend_from_slice(&(words.len() as u64).to_le_bytes());
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    let digest = blake3_hash(&out);
+    out.extend_from_slice(&digest);
+    out
+}
+
+pub fn decode_arena_chunk(data: &[u8], expected_start: u64) -> Option<Vec<u64>> {
+    if data.len() < 16 + 32 {
+        return None;
+    }
+    let payload = &data[..data.len() - 32];
+    if blake3_hash(payload) != data[data.len() - 32..] {
+        return None;
+    }
+    let word_start = u64::from_le_bytes(payload[0..8].try_into().ok()?);
+    let word_count = u64::from_le_bytes(payload[8..16].try_into().ok()?) as usize;
+    if word_start != expected_start || 16 + word_count * 8 != payload.len() {
+        return None;
+    }
+    let mut words = Vec::with_capacity(word_count);
+    for i in 0..word_count {
+        let p = 16 + i * 8;
+        words.push(u64::from_le_bytes(payload[p..p + 8].try_into().ok()?));
+    }
+    Some(words)
 }
 
 /// Vacuum & cryptographically scrub unreachable arena words and obsolete arena pages.

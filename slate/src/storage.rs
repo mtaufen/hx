@@ -4,12 +4,17 @@ use crate::block::{PAGE_SIZE, stamp_page_checksum, verify_page_checksum};
 verus! {
 
 pub const SUPERBLOCK_MAGIC: u32 = 0x534C_5342u32; // "SLSB"
-pub const SUPERBLOCK_VERSION: u32 = 1u32;
-pub const FIRST_DATA_PAGE: u64 = 2u64;
+pub const SUPERBLOCK_VERSION: u32 = 2u32;
+pub const WAL_MAGIC: u32 = 0x534C_574Cu32; // "SLWL"
+pub const WAL_START_PAGE: u64 = 2u64;
+pub const WAL_PAGES: u64 = 256u64;
+pub const FIRST_DATA_PAGE: u64 = WAL_START_PAGE + WAL_PAGES;
+pub const WAL_HEADER_SIZE: usize = 104usize;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Superblock {
     pub seq: u64,
+    pub wal_epoch: u64,
     pub next_eid: u64,
     pub next_page: u64,
     pub manifest_page: u64,
@@ -24,6 +29,7 @@ impl Superblock {
     pub fn genesis() -> (s: Self) {
         Superblock {
             seq: 0u64,
+            wal_epoch: 0u64,
             next_eid: 1u64,
             next_page: FIRST_DATA_PAGE,
             manifest_page: 0u64,
@@ -38,8 +44,18 @@ impl Superblock {
     pub fn slot_page(&self) -> (p: u64)
         ensures p == 0u64 || p == 1u64,
     {
-        self.seq % 2u64
+        self.wal_epoch % 2u64
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WalHeader {
+    pub wal_epoch: u64,
+    pub wal_seq: u64,
+    pub n_pages: u32,
+    pub payload_len: u32,
+    pub prev_hash: [u8; 32],
+    pub next_eid: u64,
 }
 
 fn sb_write_u32_le(buf: &mut [u8], off: usize, v: u32)
@@ -109,6 +125,7 @@ pub fn encode_superblock(sb: &Superblock) -> (page: [u8; 4096]) {
         page[128 + i] = sb.root_merkle[i];
         i = i + 1;
     }
+    sb_write_u64_le(&mut page, 160, sb.wal_epoch);
     stamp_page_checksum(&mut page);
     page
 }
@@ -147,8 +164,10 @@ pub fn decode_superblock(page: &[u8; 4096]) -> (res: Option<Superblock>)
         root_merkle[i] = page[128 + i];
         i = i + 1;
     }
+    let wal_epoch = sb_read_u64_le(page, 160);
     Some(Superblock {
         seq,
+        wal_epoch,
         next_eid,
         next_page,
         manifest_page,
@@ -157,6 +176,92 @@ pub fn decode_superblock(page: &[u8; 4096]) -> (res: Option<Superblock>)
         arena_len,
         prev_commit_hash,
         root_merkle,
+    })
+}
+
+/// Verified WAL frame header encoder (checksum is stamped over the full frame outside).
+pub fn write_wal_header_fields(first_page: &mut [u8], hdr: &WalHeader)
+    requires
+        old(first_page)@.len() == 4096,
+        hdr.n_pages >= 1u32,
+    ensures
+        final(first_page)@.len() == 4096,
+{
+    sb_write_u32_le(first_page, 0, WAL_MAGIC);
+    sb_write_u32_le(first_page, 4, 0u32);
+    sb_write_u64_le(first_page, 8, hdr.wal_epoch);
+    sb_write_u64_le(first_page, 16, hdr.wal_seq);
+    sb_write_u32_le(first_page, 24, hdr.n_pages);
+    sb_write_u32_le(first_page, 28, hdr.payload_len);
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            first_page@.len() == 4096,
+        decreases 32 - i,
+    {
+        first_page[32 + i] = 0u8;
+        first_page[64 + i] = hdr.prev_hash[i];
+        i = i + 1;
+    }
+    sb_write_u64_le(first_page, 96, hdr.next_eid);
+}
+
+/// Verified WAL frame header parser checking magic, epoch, seq, page bounds, and payload length.
+pub fn parse_wal_header_fields(
+    first_page: &[u8; 4096],
+    expected_epoch: u64,
+    expected_seq: u64,
+    remaining_wal_pages: u64,
+) -> (res: Option<WalHeader>)
+    ensures
+        match res {
+            Some(h) =>
+                h.wal_epoch == expected_epoch
+                    && h.wal_seq == expected_seq
+                    && h.n_pages >= 1u32
+                    && (h.n_pages as u64) <= remaining_wal_pages
+                    && (h.payload_len as usize) + WAL_HEADER_SIZE <= (h.n_pages as usize) * 4096,
+            None => true,
+        },
+{
+    if sb_read_u32_le(first_page, 0) != WAL_MAGIC || sb_read_u32_le(first_page, 4) != 0u32 {
+        return None;
+    }
+    let wal_epoch = sb_read_u64_le(first_page, 8);
+    if wal_epoch != expected_epoch {
+        return None;
+    }
+    let wal_seq = sb_read_u64_le(first_page, 16);
+    if wal_seq != expected_seq {
+        return None;
+    }
+    let n_pages = sb_read_u32_le(first_page, 24);
+    if n_pages == 0u32 || (n_pages as u64) > remaining_wal_pages || (n_pages as u64) > WAL_PAGES {
+        return None;
+    }
+    let payload_len = sb_read_u32_le(first_page, 28);
+    let max_cap = (n_pages as usize) * 4096usize;
+    if max_cap < WAL_HEADER_SIZE || (payload_len as usize) > max_cap - WAL_HEADER_SIZE {
+        return None;
+    }
+    let mut prev_hash = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant 0 <= i <= 32,
+        decreases 32 - i,
+    {
+        prev_hash[i] = first_page[64 + i];
+        i = i + 1;
+    }
+    let next_eid = sb_read_u64_le(first_page, 96);
+    Some(WalHeader {
+        wal_epoch,
+        wal_seq,
+        n_pages,
+        payload_len,
+        prev_hash,
+        next_eid,
     })
 }
 
@@ -173,7 +278,11 @@ pub fn select_best_superblock(slot0: &[u8; 4096], slot1: &[u8; 4096]) -> (res: O
     let b = decode_superblock(slot1);
     match (a, b) {
         (Some(sa), Some(sb)) => {
-            if sa.seq >= sb.seq { Some(sa) } else { Some(sb) }
+            if sa.wal_epoch > sb.wal_epoch || (sa.wal_epoch == sb.wal_epoch && sa.seq >= sb.seq) {
+                Some(sa)
+            } else {
+                Some(sb)
+            }
         }
         (Some(sa), None) => Some(sa),
         (None, Some(sb)) => Some(sb),
@@ -325,6 +434,39 @@ impl Storage for FileStorage {
 
     fn sync(&mut self) -> Result<(), StorageError> {
         self.file.sync_data().map_err(|e| StorageError::Io(e.to_string()))
+    }
+
+    fn write_pages_contiguous(&mut self, start_page: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        use std::os::unix::fs::FileExt;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let n_pages = (bytes.len() + PAGE_SIZE - 1) / PAGE_SIZE;
+        let padded_len = n_pages * PAGE_SIZE;
+        let off = start_page.checked_mul(PAGE_SIZE as u64).ok_or(StorageError::OutOfBounds)?;
+        if bytes.len() == padded_len {
+            self.file.write_all_at(bytes, off).map_err(|e| StorageError::Io(e.to_string()))?;
+        } else {
+            let mut buf = vec![0u8; padded_len];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            self.file.write_all_at(&buf, off).map_err(|e| StorageError::Io(e.to_string()))?;
+        }
+        let end_page = start_page + (n_pages as u64);
+        if end_page > self.pages {
+            self.pages = end_page;
+        }
+        Ok(())
+    }
+
+    fn read_pages_contiguous(&self, start_page: u64, total_bytes: usize) -> Result<Vec<u8>, StorageError> {
+        use std::os::unix::fs::FileExt;
+        if total_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let off = start_page.checked_mul(PAGE_SIZE as u64).ok_or(StorageError::OutOfBounds)?;
+        let mut out = vec![0u8; total_bytes];
+        self.file.read_exact_at(&mut out, off).map_err(|e| StorageError::Io(e.to_string()))?;
+        Ok(out)
     }
 }
 

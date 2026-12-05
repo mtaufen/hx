@@ -570,12 +570,24 @@ fn test_long_string_collation_or_join_binds_pull_wildcard_and_bit_rot() {
         .unwrap();
     assert_eq!(spb.vec_len(rpb), Some(2)); // scores 20 and 30
 
-    // Bit-rot injection on EAV data block caught by verify_all_checksums()
+    // Bit-rot injection on WAL frame + EAV data block caught by verify_all_checksums()
     let mut sim_db = SlateDb::open(FaultySimStorage::new(99)).unwrap();
     sim_db.define_attr(":x/v", AttrSchema::new(ValueType::Int));
     sim_db
         .transact(TxBuilder::new().assert(EntityArg::Temp(-1), ":x/v", 42))
         .unwrap();
+    sim_db.verify_all_checksums().unwrap();
+    // Corrupt WAL page, verify caught, then restore and checkpoint to test EAV L0 block bit-rot
+    let mut saved_wal = [0u8; PAGE_SIZE];
+    sim_db.storage.read_page(slate::storage::WAL_START_PAGE, &mut saved_wal).unwrap();
+    assert!(sim_db.storage.inject_bit_rot(slate::storage::WAL_START_PAGE, 110));
+    assert!(matches!(
+        sim_db.verify_all_checksums(),
+        Err(SlateError::Storage(slate::StorageError::ChecksumMismatch))
+    ));
+    sim_db.storage.write_page(slate::storage::WAL_START_PAGE, &saved_wal).unwrap();
+    sim_db.storage.sync().unwrap();
+    sim_db.flush_and_commit().unwrap();
     let eav_page = sim_db.manifest.eav.l0[0][0].page_id;
     assert!(sim_db.storage.inject_bit_rot(eav_page, 128));
     sim_db.cache.borrow_mut().eav.clear();
@@ -583,4 +595,87 @@ fn test_long_string_collation_or_join_binds_pull_wildcard_and_bit_rot() {
         sim_db.verify_all_checksums(),
         Err(SlateError::Storage(slate::StorageError::ChecksumMismatch))
     ));
+}
+
+#[test]
+fn test_wal_crash_recovery_checkpoint_recycling_and_tx_rollback() {
+    // 1. Transaction error rollback leaves zero orphan state in arena / next_eid
+    let mut db = SlateDb::open_in_memory().unwrap();
+    db.define_attr(
+        ":u/id",
+        AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+    );
+    db.define_attr(":u/name", AttrSchema::new(ValueType::Str));
+    db.transact(
+        TxBuilder::new()
+            .assert(EntityArg::Temp(-1), ":u/id", "unique_key_long_string_12345")
+            .assert(EntityArg::Temp(-1), ":u/name", "Alice"),
+    )
+    .unwrap();
+    let eid_before = db.superblock.next_eid;
+    let arena_before = db.store.arena.words.len();
+    let err = db.transact(
+        TxBuilder::new()
+            .assert(EntityArg::Temp(-1), ":u/name", "LongOrphanStringShouldRollback_0123456789")
+            .assert(EntityArg::Temp(-1), ":u/id", "shared_conflict_key_long_0123456789")
+            .assert(EntityArg::Temp(-2), ":u/id", "shared_conflict_key_long_0123456789"),
+    );
+    assert!(matches!(err, Err(SlateError::UniqueConflict { .. })));
+    assert_eq!(db.superblock.next_eid, eid_before);
+    assert_eq!(db.store.arena.words.len(), arena_before);
+
+    // 2. Torn WAL frame on crash rolls back cleanly while keeping prior WAL commits
+    let mut sim = FaultySimStorage::new(777);
+    {
+        let mut sdb = SlateDb::open(sim).unwrap();
+        sdb.define_attr(
+            ":p/id",
+            AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+        );
+        sdb.define_attr(":p/val", AttrSchema::new(ValueType::Int));
+        for i in 0..5u64 {
+            sdb.transact(
+                TxBuilder::new()
+                    .assert(EntityArg::Temp(-1), ":p/id", format!("person-uuid-{:016}", i))
+                    .assert(EntityArg::Temp(-1), ":p/val", i as i64),
+            )
+            .unwrap();
+        }
+        // Write a torn unsynced WAL frame at wal_cursor and crash!
+        let mut bad_wal = [0u8; PAGE_SIZE];
+        bad_wal[0..4].copy_from_slice(&slate::storage::WAL_MAGIC.to_le_bytes());
+        sdb.storage
+            .write_page(slate::storage::WAL_START_PAGE + sdb.wal_cursor, &bad_wal)
+            .unwrap();
+        sdb.storage.crash_and_recover();
+        sim = sdb.storage;
+    }
+    let mut sdb2 = SlateDb::open(sim).unwrap();
+    assert_eq!(sdb2.commit_seq(), 5);
+    sdb2.verify_all_checksums().unwrap();
+
+    // 3. Multiple checkpoints + two-generation free-page recycling keep next_page bounded
+    for batch_idx in 0..6u64 {
+        for j in 0..260u64 {
+            let k = (batch_idx * 10 + (j % 50)) as u64;
+            sdb2.transact(
+                TxBuilder::new()
+                    .assert(EntityArg::Temp(-1), ":p/id", format!("person-uuid-{:016}", k))
+                    .assert(EntityArg::Temp(-1), ":p/val", (batch_idx * 1000 + j) as i64),
+            )
+            .unwrap();
+        }
+    }
+    sdb2.flush_and_commit().unwrap();
+    sdb2.verify_all_checksums().unwrap();
+    assert!(
+        !sdb2.manifest.free_extents.is_empty() || !sdb2.manifest.quarantine_extents.is_empty(),
+        "expected free-page tracking to be populated across checkpoints"
+    );
+    let total_pages_used = sdb2.superblock.next_page;
+    assert!(
+        total_pages_used < 600,
+        "expected bounded page growth via WAL + free-page recycling, got next_page={}",
+        total_pages_used
+    );
 }
