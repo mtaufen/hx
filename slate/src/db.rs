@@ -569,9 +569,15 @@ impl<S: Storage> SlateDb<S> {
             }
         }
 
-        // Old arena chunks + old manifest + old sym_schema will be wiped after Superblock flip.
+        // Old arena chunks + columnar segments + wide chunks + old manifest + old sym_schema will be wiped after Superblock flip.
         for c in std::mem::take(&mut self.manifest.arena_chunks) {
             pages_to_wipe.push((c.page_id, page_span(c.byte_len as usize)));
+        }
+        for seg in std::mem::take(&mut self.manifest.columnar_segments) {
+            pages_to_wipe.push((seg.page_id, page_span(seg.byte_len as usize)));
+        }
+        for wc in std::mem::take(&mut self.manifest.wide_chunks) {
+            pages_to_wipe.push((wc.page_id, page_span(wc.byte_len as usize)));
         }
         let min_data = self.superblock.first_data_page();
         if self.superblock.manifest_page >= min_data && self.superblock.manifest_len > 0 {
@@ -664,21 +670,67 @@ impl<S: Storage> SlateDb<S> {
         }
         let (wal_start, wal_cap) = wal_half_bounds(self.superblock.wal_pages, self.superblock.wal_epoch);
         verify_wal_frames(&self.storage, wal_start, wal_cap, self.superblock.wal_epoch, self.wal_seq)?;
+        let mut page = [0u8; PAGE_SIZE];
         for run in &self.manifest.eav.l0 {
-            for m in run { self.cache.get_eav(&self.storage, m.page_id)?; }
+            for m in run {
+                self.storage.read_page(m.page_id, &mut page)?;
+                if crate::block::decode_eav_block(&page).is_none() {
+                    return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+                }
+            }
         }
-        for m in &self.manifest.eav.l1 { self.cache.get_eav(&self.storage, m.page_id)?; }
-        for m in &self.manifest.eav.l2 { self.cache.get_eav(&self.storage, m.page_id)?; }
+        for m in &self.manifest.eav.l1 {
+            self.storage.read_page(m.page_id, &mut page)?;
+            if crate::block::decode_eav_block(&page).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
+        for m in &self.manifest.eav.l2 {
+            self.storage.read_page(m.page_id, &mut page)?;
+            if crate::block::decode_eav_block(&page).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
         for run in &self.manifest.ave.l0 {
-            for m in run { self.cache.get_ave(&self.storage, m.page_id)?; }
+            for m in run {
+                self.storage.read_page(m.page_id, &mut page)?;
+                if crate::block::decode_ave_block(&page).is_none() {
+                    return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+                }
+            }
         }
-        for m in &self.manifest.ave.l1 { self.cache.get_ave(&self.storage, m.page_id)?; }
-        for m in &self.manifest.ave.l2 { self.cache.get_ave(&self.storage, m.page_id)?; }
+        for m in &self.manifest.ave.l1 {
+            self.storage.read_page(m.page_id, &mut page)?;
+            if crate::block::decode_ave_block(&page).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
+        for m in &self.manifest.ave.l2 {
+            self.storage.read_page(m.page_id, &mut page)?;
+            if crate::block::decode_ave_block(&page).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
         for run in &self.manifest.vae.l0 {
-            for m in run { self.cache.get_vae(&self.storage, m.page_id)?; }
+            for m in run {
+                self.storage.read_page(m.page_id, &mut page)?;
+                if crate::block::decode_vae_block(&page).is_none() {
+                    return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+                }
+            }
         }
-        for m in &self.manifest.vae.l1 { self.cache.get_vae(&self.storage, m.page_id)?; }
-        for m in &self.manifest.vae.l2 { self.cache.get_vae(&self.storage, m.page_id)?; }
+        for m in &self.manifest.vae.l1 {
+            self.storage.read_page(m.page_id, &mut page)?;
+            if crate::block::decode_vae_block(&page).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
+        for m in &self.manifest.vae.l2 {
+            self.storage.read_page(m.page_id, &mut page)?;
+            if crate::block::decode_vae_block(&page).is_none() {
+                return Err(SlateError::Storage(StorageError::ChecksumMismatch));
+            }
+        }
         for seg in &self.manifest.columnar_segments {
             let bytes = self.storage.read_pages_contiguous(seg.page_id, seg.byte_len as usize)?;
             if decode_columnar_segment(&bytes).is_none() {
