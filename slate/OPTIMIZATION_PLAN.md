@@ -129,3 +129,117 @@ To preserve SLATE's zero-`assume`/zero-`admit` verification guarantees as perfor
 - **Verified in Verus**: Page/extent allocators & two-generation quarantine disjointness, WAL frame/group-commit framing & hash chaining, alternating Superblock invariants, compressed column codec bounds (`decode_*` panic/OOB freedom), and `BlobRef` refcount / extent-boundary safety.
 - **Verified via Deterministic Simulation (`FaultySimStorage` / VOPR) + Differential Testing**: `io_uring`/thread-pool scheduling, background compaction coordination, lock-free cache eviction, cost-based planner heuristics, and vectorized SIMD kernels (paired with verified pure-Rust scalar reference specs, following `strata/src/hash.rs`).
 
+
+---
+
+## Conflicts & Architectural Resolutions
+
+There are **six real architectural tensions** across Phases P1–P6. Each tension is resolved cleanly via explicit two-tier boundaries:
+
+1. **64–256 KB Compressed Extents (P3/P4) vs. Random OLTP Point Reads & Checksums (`mixed-50/50`)**
+   - *Conflict:* Reading, BLAKE3-verifying, and decompressing a 256 KB chunk just to look up 1 entity adds 10×–64× read/CPU amplification to OLTP point lookups.
+   - *Resolution:* Use **two-tier block framing**: L0 (hot/recent data) stays in fast uncompressed **4 KB** SoA blocks; L1/L2 pack **64–256 KB physical extents** subdivided into **4 KB seekable/checksummed sub-blocks** (with an inline mini-index at the extent footer). Sequential OLAP scans read & SIMD-verify the full 256 KB extent in one `pread`, while OLTP point reads seek to and verify just one 4 KB sub-block.
+
+2. **Columnar / Wide-Sample Chunks (P4) vs. Random OLTP Updates & Retractions**
+   - *Conflict:* Wide-sample columnar chunks (`ts[]`, `cpu[]`, `mem[]` packed together) achieve TimescaleDB/Parquet density only when immutable. Updating 1 attribute of 1 entity inside a compressed 64 KB wide chunk would force rewriting the whole chunk.
+   - *Resolution:* Keep **L0 row/EAV-oriented** so arbitrary updates, upserts, and retractions append cheaply as deltas/tombstones in memory + L0. Only transform dense, cold attribute groups into **compressed wide chunks during L1→L2 background compaction**.
+
+3. **Flat Append-Only Write Slabs (P3) vs. Instant Read-Your-Own-Writes & `:unique` Checks**
+   - *Conflict:* Unsorted append-only slabs maximize raw `datoms/s`, whereas `:unique/identity` checks and OLTP `mixed-50/50` need instant $O(1)$ lookups on uncommitted/memtable data *before* flush.
+   - *Resolution:* Pair the flat append-only slab with a **lightweight open-addressed hash table** (`(e, a) -> slab_slot` and `(a, key_hash) -> e`) for in-memtable lookups, and bulk-sort the flat slab once at freeze time.
+
+4. **Time-Epoch Partitioning (P4) vs. `EAV` Entity Locality (`pull(eid)`)**
+   - *Conflict:* If an entity is created in January and updated in December, strict time-chunk partitioning scatters that single entity's attributes across 12 chunks, slowing down `pull(eid)`.
+   - *Resolution:* Use **time-epoch partitioning for event/time-series entities** (where `eid` or a partition key naturally scopes the entity to a time window) and keep long-lived mutable entities in the standard `EavGroove`—with `(min_ts, max_ts)` + `(min_e, max_e)` zone maps on chunks so `pull(eid)` only visits chunks whose `e` range overlaps `eid`.
+
+5. **64–256 MiB Pre-Allocated WAL (P1) vs. Fast Crash Recovery (`SlateDb::open`) & Bounded RAM**
+   - *Conflict:* Letting 256 MiB of uncheckpointed WAL pile up eliminates compaction stalls during writes, **but** forces `SlateDb::open()` to replay 256 MiB on crash and bloats memtables in RAM.
+   - *Resolution:* Separate the **soft checkpoint watermark** (e.g., trigger async background flush every 4–8 MiB) from the **hard WAL ring capacity** (64–256 MiB). Normal recovery replays at most ~4–8 MiB (~10–20 ms), while the large WAL acts as an elastic shock absorber during bursty writes so foreground `transact()` never stalls.
+
+6. **Out-of-Line `BlobRef` Streaming (P6) vs. Synchronous `retract_secure` / `compact_scrub`**
+   - *Conflict:* Zero-wiping multi-GB blob extents synchronously inside an OLTP transaction or checkpoint would stall write `p99` by seconds.
+   - *Resolution:* On `retract_secure`, synchronously wipe/unlink only the small `BlobRef` metadata (or per-blob encryption key) in the WAL, and let the background two-generation quarantine sweeper zero-fill freed blob extents asynchronously.
+
+---
+
+## Stage 2: Self-Driving & Automatic Performance Optimization
+
+Roughly **85%–90% of peak specialized performance** can be achieved **automatically without users specifying workload hints upfront**, split into two automatic tiers plus a narrow ~10% explicit semantic boundary:
+
+### A. Always-On Zero-Config Engine Mechanics
+- **Automatic Group Commit & Coalescing (M1):** 1 caller = immediate `fdatasync`; $N$ concurrent callers = coalesced automatically into 1 WAL write + 1 `fdatasync`.
+- **Automatic Soft-Watermark Background Checkpoints & Compaction (M1):** Driven by WAL byte watermark + L0 run count without blocking writers.
+- **Flat Memtable + Hash Overlay + Reusable WAL Scratch + 64 KB Seekable L1/L2 Extents (M3).**
+- **Vectorized `ColumnarBatch` + Late Materialization + Zero-Copy Cursors + WCOJ/Hash Switching + Morsel Parallelism + Concurrent Block Cache (M2 + M5):** `planner.rs` uses automatically maintained HyperLogLog/cardinality sketches and histograms updated during flush/compaction.
+- **Automatic Size-Based Blob Tiering (`ValTag::BlobRef`, M6):** Any `Str`/`Bin` value exceeding a built-in threshold (e.g., `> 4 KB`) is **automatically** routed to the out-of-line CAS Blob Extent Store while smaller values stay inline/`StrataArena`.
+
+### B. Runtime Workload-Adaptive ("Self-Driving") Tuning
+SLATE inspects live data distributions and query telemetry during flushes, compactions, and scans to specialize *per attribute and per chunk*:
+1. **Automatic Columnar Codec Selection (M4):** During L1→L2 compaction, SLATE samples each sorted attribute run and picks the winning codec automatically:
+   - Monotonic integers/timestamps → **Delta-of-Delta + Bitpacking**
+   - Smooth/clustered `f64` → **Gorilla/Chimp XOR**
+   - Small integer ranges → **Frame-of-Reference**
+   - Low cardinality (`distinct < N / 8`) → **Dictionary + RLE + automatic Roaring bitmap index**
+   - High-entropy UUIDs/hashes → **Raw/uncompressed** (skips wasted compression CPU)
+2. **Automatic Wide-Chunk Co-Location (M4):** If compaction observes that >90% of entities in an `eid` range share the same attribute set, it packs them into an aligned co-located columnar chunk automatically; sparse/heterogeneous entities stay in standard EAV blocks.
+3. **Automatic Insertion-Time Zone Maps (M4):** Because monotonic `eid`s correlate with insertion order, L1/L2 chunks naturally preserve time-window locality and automatically record `(min_v, max_v)` zone maps per attribute for range pruning.
+4. **Self-Driving Adaptive `AVE` & Split-Block Bloom Filters (M3):**
+   - Tracks per-attribute `ave_queries` vs. `ave_writes` telemetry. Write-heavy attributes with zero `AVE` lookups across $K$ compaction cycles can demote/skip eager `AVE` writes (rebuilding lazily from `EAV` if queried later!).
+   - Automatically generates **Split-Block Bloom Filters** on L1/L2 blocks only for attributes that actually receive point-equality queries.
+
+### C. Explicit User Boundary (~10% Semantic & Day-1 Hints)
+Only four inputs cannot be safely guessed without user intent:
+1. **Semantic correctness constraints:** `:unique/identity`, `:unique/value`, `:cardinality/many`, and `secure_scrub`.
+2. **Out-of-order event-time partitioning:** If historical time-series events arrive out of order and require $O(1)$ `drop_older_than(event_ts)`, declaring the partition timestamp attribute lets compaction bucket by event time rather than `eid`.
+3. **Day-1 `noindex` on huge write-only payloads:** Avoids writing `AVE` during initial warmup before adaptive tracking notices zero `AVE` reads.
+4. **Durability mode per call:** Choosing strict `fdatasync` (`transact`), async buffered (`transact_buffered`), or group-commit latency target.
+
+---
+
+## Full Implementation Plan (Milestones M1–M6)
+
+Each milestone keeps `cargo verus verify` (zero `assume`/`admit`), `cargo test`, and `FaultySimStorage` crash tests passing before moving to the next.
+
+### Milestone M1 — Elastic Pre-Allocated WAL, Group Commit, & Async Checkpoint (`storage.rs`, `wal.rs`, `db.rs`, `tx.rs`)
+- **M1.1 Reusable WAL scratch & configurable WAL capacity**:
+  - Support configurable `wal_pages` persisted in `Superblock` (`FIRST_DATA_PAGE = WAL_START_PAGE + wal_pages`, default `4096` pages = 16 MiB for `FileStorage`, smaller optional for tiny tests).
+  - Pre-extend `FileStorage` up to WAL + extent slack so `fdatasync` skips inode size updates.
+  - Reuse a `wal_scratch: Vec<u8>` buffer on `SlateDb` to eliminate per-tx WAL buffer allocations.
+- **M1.2 Concurrent Group Commit Engine (`GroupCommitDb<S>`)**:
+  - Thread-safe coordinator accepting concurrent `transact()` requests over a shared mutex/condvar queue, coalescing all queued transactions into one atomic WAL frame batch + single `sync()`, and waking all waiters with their `TxReport`s.
+- **M1.3 Soft-Watermark Background Checkpoints & Compaction**:
+  - Separate `wal_soft_watermark` (e.g., 4 MiB) from `wal_pages` (16–64 MiB), offloading frozen L0/L1/L2 flushes off the foreground `transact()` critical path in `GroupCommitDb`.
+- **Verus & Tests**: Prove `Superblock` `wal_pages` / `FIRST_DATA_PAGE` bounds (`next_page >= WAL_START_PAGE + wal_pages`) and WAL header safety; benchmark `write_bench` (`tx/s`, `p99`) + multi-threaded group commit.
+
+### Milestone M2 — Vectorized `ColumnarBatch` Query Engine & Zero-Copy Cursors (`lsm.rs`, `query.rs`, `planner.rs`)
+- **M2.1 Zero-Copy SoA Cursors & Concurrent Sharded `BlockCache`**:
+  - Stream block slices directly over `Arc<EavBlock>` / `Arc<AveBlock>` / `Arc<VaeBlock>` without allocating intermediate `Vec<EavEntry>` / `Vec<AveEntry>` on every scan.
+  - Upgrade `BlockCache` to support concurrent sharded reads (`RwLock`/sharded cache) alongside `RefCell` compatibility.
+- **M2.2 Vectorized `ColumnBatch` (`2,048`-row chunks + selection vector) & Late Materialization**:
+  - Replace `Relation { rows: Vec<Vec<u64>> }` in `query.rs` with `ColumnBatch { cols: Vec<Vec<u64>>, sel: Vec<u32> }` and vectorized predicate/hash-join/aggregate operators, resolving payload attributes lazily only for surviving rows.
+- **Tests & Benchmarks**: All existing Datalog/rules/pull tests + `datalevin_bench` (`q1`–`q5`, `rules-*`).
+
+### Milestone M3 — Flat Batch-Sorted Memtable, Typed Fast Path, 64 KB Extents, & Adaptive `AVE` (`lsm.rs`, `tx.rs`, `block.rs`, `schema.rs`)
+- **M3.1 Flat Append-Only Memtable + Open-Addressed Hash Overlay**:
+  - Replace `BTreeMap` in `EavGroove.mem` / `AveGroove.mem` / `VaeGroove.mem` with flat append buffers + $O(1)$ hash overlay for uncommitted lookups, sorted once in bulk on freeze.
+- **M3.2 `TypedTxBatch` & Pre-Bound `AttrId` Handles**:
+  - Zero-boxing columnar batch ingestion (`assert_i64`, `assert_f64`, `assert_str`, `assert_ref`) bypassing `TxVal` & symbol lookup overhead.
+- **M3.3 Two-Tier 64 KB Extents (4 KB Seekable Sub-Blocks) + Self-Driving `AVE` / Bloom Filters**:
+  - Pack immutable L1/L2 runs into 64 KB extents with 4 KB sub-block checksums & mini-index; track per-attribute query/write telemetry to auto-build Split-Block Bloom Filters and auto-demote unused `AVE` indexes.
+- **Verus & Tests**: Verify extent sub-block header/bounds in Verus; benchmark `write_bench` (`rec/s`, `datoms/s`, `mixed-50/50`).
+
+### Milestone M4 — Time-Series Partitioning, Verus-Verified Columnar Codecs, Zone Maps & Roaring Bitmaps (`column.rs`, `lsm.rs`, `db.rs`)
+- **M4.1 Verus-Verified Column Codecs (`src/column.rs`)**:
+  - Delta-of-Delta + bitpacking, Gorilla XOR (`f64`), Frame-of-Reference (`i64`), Dictionary + RLE, with Verus proofs of OOB/panic freedom and round-trip exactness.
+- **M4.2 Automatic Codec Selection, Wide-Sample Co-Location, Zone Maps, & Roaring Bitmaps**:
+  - Sample sorted attribute runs during L1→L2 compaction to choose codecs and co-locate dense entity cohorts automatically; track `(min_v, max_v)` & `(min_ts, max_ts)` zone maps, `drop_older_than(t)` in $O(1)$, and Roaring bitmaps for low-cardinality attributes.
+
+### Milestone M5 — WCOJ (Leapfrog Triejoin), Cardinality Sketches, & Morsel Parallelism (`planner.rs`, `query.rs`, `rules.rs`)
+- **M5.1 HyperLogLog + Equi-Depth Histograms in `Manifest`**.
+- **M5.2 Leapfrog Triejoin (WCOJ)** over sorted EAV/AVE/VAE cursors for multi-way cyclic joins (`q5`, triangles, rules).
+- **M5.3 Morsel-Driven Multi-Core Execution** using `std::thread::scope` over `L1`/`L2` chunks.
+
+### Milestone M6 — Out-of-Line CAS Blob Extent Store & Long-Prefix Indexing (`blob.rs`, `tx.rs`, `db.rs`, `collation.rs`)
+- **M6.1 `src/blob.rs` (Verus-verified chunk extent bounds + two-gen refcounted quarantine)**:
+  - Automatic `> 4 KB` payload routing to CAS 256 KB–4 MB BLAKE3-verified chunks + `ValTag::BlobRef` handle + streaming `put_blob_stream` / `get_blob_range`.
+- **M6.2 Full-Key Prefix Leaf / ART Fallback** in `AVE` for long keys (>16 bytes) so deep S3/filesystem paths list cleanly without `CollationKey16` collisions.
