@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use crate::block::{
     AveBlock, AveEntry, BlockBloom, CAP_AVE, CAP_EAV, CAP_VAE, EXTENT_MAX_PAGES, EavBlock,
@@ -1323,6 +1323,17 @@ fn flush_ave_entries(
     storage: &mut dyn Storage,
     cache: &BlockCache,
 ) -> Result<Vec<AveBlockMeta>, StorageError> {
+    flush_ave_entries_selective(entries, level, alloc, storage, cache, None)
+}
+
+fn flush_ave_entries_selective(
+    entries: &[AveEntry],
+    level: u8,
+    alloc: &mut PageAlloc,
+    storage: &mut dyn Storage,
+    cache: &BlockCache,
+    bloom_attrs: Option<&HashSet<u32>>,
+) -> Result<Vec<AveBlockMeta>, StorageError> {
     let mut staged: Vec<(AveBlock, AveBlockMeta)> =
         Vec::with_capacity((entries.len() + CAP_AVE - 1) / CAP_AVE);
     let mut off = 0usize;
@@ -1332,7 +1343,15 @@ fn flush_ave_entries(
         let mut blk = AveBlock::new(level);
         blk.count = chunk.len() as u32;
         let mut asserts = 0u32;
-        let mut bloom_opt = if level >= 1 { Some(BlockBloom::empty()) } else { None };
+        let want_bloom = if level >= 1 {
+            match bloom_attrs {
+                None => true,
+                Some(allowed) => chunk.iter().any(|ent| allowed.contains(&ent.a)),
+            }
+        } else {
+            false
+        };
+        let mut bloom_opt = if want_bloom { Some(BlockBloom::empty()) } else { None };
         for (idx, ent) in chunk.iter().enumerate() {
             blk.a[idx] = ent.a;
             blk.key16[idx] = ent.key16;
@@ -1545,6 +1564,17 @@ impl AveGroove {
         cache: &BlockCache,
         secure_scrub: bool,
     ) -> Result<Vec<u64>, StorageError> {
+        self.maybe_compact_selective(alloc, storage, cache, secure_scrub, None)
+    }
+
+    pub fn maybe_compact_selective(
+        &mut self,
+        alloc: &mut PageAlloc,
+        storage: &mut dyn Storage,
+        cache: &BlockCache,
+        secure_scrub: bool,
+        bloom_attrs: Option<&HashSet<u32>>,
+    ) -> Result<Vec<u64>, StorageError> {
         let mut dead_pages = Vec::new();
         if self.l0.len() >= L0_COMPACT_TRIGGER {
             let mut runs = Vec::new();
@@ -1562,7 +1592,7 @@ impl AveGroove {
             runs.push(read_all_ave_blocks(&old_l1, storage, cache)?);
             let drop_tomb = self.l2.is_empty();
             let merged = merge_ave_runs(runs, drop_tomb);
-            self.l1 = flush_ave_entries(&merged, 1, alloc, storage, cache)?;
+            self.l1 = flush_ave_entries_selective(&merged, 1, alloc, storage, cache, bloom_attrs)?;
         }
         if self.l1.len() > L1_MAX_BLOCKS {
             let old_l1 = std::mem::take(&mut self.l1);
@@ -1576,7 +1606,7 @@ impl AveGroove {
             let r1 = read_all_ave_blocks(&old_l1, storage, cache)?;
             let r2 = read_all_ave_blocks(&old_l2, storage, cache)?;
             let merged = merge_ave_runs(vec![r1, r2], true);
-            self.l2 = flush_ave_entries(&merged, 2, alloc, storage, cache)?;
+            self.l2 = flush_ave_entries_selective(&merged, 2, alloc, storage, cache, bloom_attrs)?;
         }
         if !dead_pages.is_empty() {
             cache.evict_pages(&dead_pages);
@@ -2609,6 +2639,8 @@ pub struct Manifest {
     pub sketches: BTreeMap<u32, AttrSketch>,
     pub blobs: BlobCatalog,
     pub long_keys: LongKeyIndex,
+    pub auto_demoted_ave: BTreeSet<u32>,
+    pub columnar_seq: u64,
 }
 
 fn push_bloom(out: &mut Vec<u8>, b: Option<BlockBloom>) {
@@ -2895,6 +2927,18 @@ impl Manifest {
             out.extend_from_slice(&(lbytes.len() as u32).to_le_bytes());
             out.extend_from_slice(&lbytes);
         }
+        // Stage 2 tail: auto-demoted AVE attrs (`SLADA1`) & columnar freshness seq (`SLCSQ1`)
+        if !self.auto_demoted_ave.is_empty() {
+            out.extend_from_slice(b"SLADA1");
+            out.extend_from_slice(&(self.auto_demoted_ave.len() as u32).to_le_bytes());
+            for &aid in &self.auto_demoted_ave {
+                out.extend_from_slice(&aid.to_le_bytes());
+            }
+        }
+        if self.columnar_seq != 0 {
+            out.extend_from_slice(b"SLCSQ1");
+            out.extend_from_slice(&self.columnar_seq.to_le_bytes());
+        }
         // Append 32-byte BLAKE3 checksum
         let digest = strata::hash::blake3_hash(&out);
         out.extend_from_slice(&digest);
@@ -3153,6 +3197,17 @@ impl Manifest {
                 }
                 m.long_keys = LongKeyIndex::decode_bytes(&payload[off..off + llen])?;
                 off += llen;
+            }
+            if off + 6 <= payload.len() && &payload[off..off + 6] == b"SLADA1" {
+                off += 6;
+                let n = read_u32(&mut off)? as usize;
+                for _ in 0..n {
+                    m.auto_demoted_ave.insert(read_u32(&mut off)?);
+                }
+            }
+            if off + 6 <= payload.len() && &payload[off..off + 6] == b"SLCSQ1" {
+                off += 6;
+                m.columnar_seq = read_u64(&mut off)?;
             }
         }
 

@@ -24,7 +24,7 @@ use crate::lsm::{
     decode_columnar_segment, decode_wide_chunk, encode_columnar_segment, encode_wide_chunk,
 };
 use crate::roaring::RoaringBitmap;
-use crate::schema::{AttrSchema, AttrTelemetryTable, SchemaRegistry, UniqueMode};
+use crate::schema::{AttrSchema, AttrTelemetryTable, Cardinality, SchemaRegistry, UniqueMode};
 use crate::storage::{
     MemStorage, Storage, StorageError, Superblock, WAL_START_PAGE, encode_superblock,
     select_best_superblock, wal_half_bounds,
@@ -320,6 +320,7 @@ impl<S: Storage> SlateDb<S> {
 
     pub fn scan_ave_exact(&self, a: u32, val: Val64) -> Result<Vec<AveEntry>, SlateError> {
         self.telemetry.record_ave_read(a);
+        self.telemetry.record_ave_point_read(a);
         let k = val64_to_key16(&self.store.arena, 0, val);
         let mut out = Vec::new();
         self.manifest.ave.visit_range_live(a, &k, 0, &k, u64::MAX, &self.storage, &self.cache, |_, key16, e, v| {
@@ -334,6 +335,7 @@ impl<S: Storage> SlateDb<S> {
 
     pub fn find_first_ave_exact(&self, a: u32, val: Val64) -> Result<Option<u64>, SlateError> {
         self.telemetry.record_ave_read(a);
+        self.telemetry.record_ave_point_read(a);
         let k = val64_to_key16(&self.store.arena, 0, val);
         let mut hit = None;
         self.manifest.ave.visit_range_live(a, &k, 0, &k, u64::MAX, &self.storage, &self.cache, |_, key16, e, v| {
@@ -352,6 +354,26 @@ impl<S: Storage> SlateDb<S> {
         Some(self.telemetry.snapshot(aid))
     }
 
+    /// True if persisted `columnar_segments` and `wide_chunks` match the exact live DB state.
+    #[inline]
+    pub fn is_columnar_fresh(&self) -> bool {
+        !self.manifest.columnar_segments.is_empty()
+            && self.live_seq == self.manifest.columnar_seq
+            && self.manifest.eav.mem.is_empty()
+    }
+
+    /// Attributes that should get Split-Block Bloom Filters on `AVE` L1/L2 blocks:
+    /// unique attributes or attributes that have actually received point-equality reads.
+    pub fn ave_bloom_attrs(&self) -> HashSet<u32> {
+        let mut s = HashSet::new();
+        for (&aid, sc) in &self.schema.schemas {
+            if sc.unique != UniqueMode::None || self.telemetry.ave_point_reads(aid) > 0 {
+                s.insert(aid);
+            }
+        }
+        s
+    }
+
     /// Demote write-heavy, zero-AVE-read attributes to `noindex = true` to eliminate
     /// secondary `AVE` write amplification automatically.
     pub fn auto_tune_ave(&mut self, min_writes_for_demote: u64) -> Vec<u32> {
@@ -364,6 +386,7 @@ impl<S: Storage> SlateDb<S> {
                     sc.noindex = true;
                     self.schema.schemas.insert(aid, sc);
                     self.pending_wal_schemas.push((aid, sc));
+                    self.manifest.auto_demoted_ave.insert(aid);
                     demoted.push(aid);
                 }
             }
@@ -371,13 +394,8 @@ impl<S: Storage> SlateDb<S> {
         demoted
     }
 
-    /// Rebuild `AVE` index for a previously `noindex` attribute from `EAV` and mark it indexed.
-    pub fn rebuild_ave_for_attr(&mut self, attr: &str) -> Result<usize, SlateError> {
-        let aid = self
-            .store
-            .syms
-            .lookup(attr.as_bytes())
-            .ok_or_else(|| SlateError::InvalidQuery(format!("unknown attribute: {}", attr)))?;
+    /// Rebuild `AVE` index for a previously `noindex` attribute ID from `EAV` and mark it indexed.
+    pub fn rebuild_ave_for_attr_id(&mut self, aid: u32) -> Result<usize, SlateError> {
         let mut entries = Vec::new();
         self.manifest.eav.visit_range_live(0, 0, 0, u64::MAX, u32::MAX, u64::MAX, &self.storage, &self.cache, |e, a, v| {
             if a == aid {
@@ -396,7 +414,42 @@ impl<S: Storage> SlateDb<S> {
             self.schema.schemas.insert(aid, sc);
             self.pending_wal_schemas.push((aid, sc));
         }
+        self.manifest.auto_demoted_ave.remove(&aid);
         Ok(cnt)
+    }
+
+    /// Rebuild `AVE` index for a previously `noindex` attribute from `EAV` and mark it indexed.
+    pub fn rebuild_ave_for_attr(&mut self, attr: &str) -> Result<usize, SlateError> {
+        let aid = self
+            .store
+            .syms
+            .lookup(attr.as_bytes())
+            .ok_or_else(|| SlateError::InvalidQuery(format!("unknown attribute: {}", attr)))?;
+        self.rebuild_ave_for_attr_id(aid)
+    }
+
+    pub fn has_demoted_ave_with_reads(&self) -> bool {
+        self.manifest
+            .auto_demoted_ave
+            .iter()
+            .any(|&aid| self.telemetry.snapshot(aid).0 > 0)
+    }
+
+    /// Stage 2 self-driving AVE maintenance:
+    /// 1) Lazily rebuild any auto-demoted attribute that has now received AVE reads.
+    /// 2) Automatically demote write-heavy (`>= 4096` writes) attributes with zero AVE reads.
+    pub fn self_drive_adaptive_ave(&mut self) -> Result<(Vec<u32>, Vec<u32>), SlateError> {
+        const AUTO_AVE_DEMOTE_WRITES: u64 = 4096;
+        let mut rebuilt = Vec::new();
+        let demoted_list: Vec<u32> = self.manifest.auto_demoted_ave.iter().copied().collect();
+        for aid in demoted_list {
+            if self.telemetry.snapshot(aid).0 > 0 {
+                self.rebuild_ave_for_attr_id(aid)?;
+                rebuilt.push(aid);
+            }
+        }
+        let demoted = self.auto_tune_ave(AUTO_AVE_DEMOTE_WRITES);
+        Ok((demoted, rebuilt))
     }
 
     pub fn scan_ave_attr(&self, a: u32) -> Result<Vec<AveEntry>, SlateError> {
@@ -411,6 +464,8 @@ impl<S: Storage> SlateDb<S> {
     /// Manifest (with two-generation free-page recycling) + alternating hash-chained
     /// Superblock, and issue durable `sync()`.
     pub fn flush_and_commit(&mut self) -> Result<(), SlateError> {
+        let _ = self.self_drive_adaptive_ave()?;
+        let bloom_attrs = self.ave_bloom_attrs();
         self.store.freeze();
         let min_data = self.superblock.first_data_page();
         // Allocate ONLY from `free_extents` (freed in <= N-2), preserving N-1 pages on crash.
@@ -426,8 +481,16 @@ impl<S: Storage> SlateDb<S> {
         self.manifest.vae.flush_mem(&mut alloc, &mut self.storage, &self.cache)?;
 
         let dead_eav = self.manifest.eav.maybe_compact(&mut alloc, &mut self.storage, &self.cache, false)?;
-        let dead_ave = self.manifest.ave.maybe_compact(&mut alloc, &mut self.storage, &self.cache, false)?;
+        let dead_ave = self.manifest.ave.maybe_compact_selective(&mut alloc, &mut self.storage, &self.cache, false, Some(&bloom_attrs))?;
         let dead_vae = self.manifest.vae.maybe_compact(&mut alloc, &mut self.storage, &self.cache, false)?;
+
+        // Stage 2: automatically refresh sketches, columnar codecs, Roaring bitmaps,
+        // and wide-chunk co-location on initial bulk flush or L1/L2 compaction.
+        let mut extra_quarantine: Vec<(u64, u64)> = Vec::new();
+        let build_col_wide = !dead_eav.is_empty() || self.manifest.columnar_segments.is_empty();
+        if build_col_wide || self.manifest.sketches.is_empty() {
+            self.self_drive_after_flush(&mut alloc, build_col_wide, &mut extra_quarantine)?;
+        }
 
         // Incremental Arena chunk for words appended since the last checkpoint.
         if self.store.arena.words.len() > self.ckpt_arena_watermark {
@@ -457,6 +520,7 @@ impl<S: Storage> SlateDb<S> {
                 blob_secure_wipes.push((bp, bspan));
             }
         }
+        new_quarantine.extend_from_slice(&extra_quarantine);
         for p in dead_eav.into_iter().chain(dead_ave).chain(dead_vae) {
             new_quarantine.push((p, 1));
         }
@@ -939,9 +1003,250 @@ impl<S: Storage> SlateDb<S> {
         }
         let seg_count = new_segs.len();
         self.manifest.columnar_segments = new_segs;
+        self.manifest.columnar_seq = self.live_seq;
         self.rebuild_sketches_in_memory()?;
         self.persist_manifest_and_superblock(alloc)?;
         Ok(seg_count)
+    }
+
+    /// Stage 2 self-driving post-flush maintenance:
+    /// In a single live `EAV` pass, refreshes HLL64 + EquiDepthHist sketches and (when
+    /// `live >= 1024` and `build_col_wide` is true) builds auto-codec columnar segments,
+    /// auto-tuned Roaring bitmap indexes, and auto-discovered `>= 90%` wide chunks.
+    pub(crate) fn self_drive_after_flush(
+        &mut self,
+        alloc: &mut PageAlloc,
+        build_col_wide: bool,
+        quarantine_out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), SlateError> {
+        use crate::sketch::{AttrSketch, EquiDepthHist, HyperLogLog64};
+        let live = self.manifest.eav.scan_all_live(&self.storage, &self.cache)?;
+        if live.len() < 256 {
+            return Ok(());
+        }
+
+        // 1. Always refresh HLL64 + EquiDepthHist sketches when corpus >= 256 datoms
+        let mut by_attr_sk: HashMap<u32, (HyperLogLog64, HyperLogLog64, Vec<[u8; 16]>, u64)> =
+            HashMap::new();
+        for ent in &live {
+            let k = val64_to_key16(&self.store.arena, 0, Val64 { raw: ent.v });
+            let slot = by_attr_sk
+                .entry(ent.a)
+                .or_insert_with(|| (HyperLogLog64::new(), HyperLogLog64::new(), Vec::new(), 0));
+            slot.0.observe_u64(ent.e);
+            slot.1.observe_bytes(&k.bytes);
+            slot.2.push(k.bytes);
+            slot.3 += 1;
+        }
+        let mut new_sketches = std::collections::BTreeMap::new();
+        for (aid, (hll_e, hll_v, mut keys, total_rows)) in by_attr_sk {
+            keys.sort_unstable();
+            let hist_v = EquiDepthHist::build_from_sorted(&keys);
+            new_sketches.insert(
+                aid,
+                AttrSketch {
+                    hll_e,
+                    hll_v,
+                    hist_v,
+                    total_rows,
+                },
+            );
+        }
+        self.manifest.sketches = new_sketches;
+
+        if !build_col_wide || live.len() < 1024 || self.live_seq == self.manifest.columnar_seq {
+            return Ok(());
+        }
+
+        // 2. Build columnar segments (auto-selecting best Verus codec) + Roaring bitmaps + Wide chunks
+        for old_seg in std::mem::take(&mut self.manifest.columnar_segments) {
+            quarantine_out.push((old_seg.page_id, page_span(old_seg.byte_len as usize)));
+        }
+        for old_wc in std::mem::take(&mut self.manifest.wide_chunks) {
+            quarantine_out.push((old_wc.page_id, page_span(old_wc.byte_len as usize)));
+        }
+
+        let mut by_attr: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+        let mut by_entity: HashMap<u64, HashMap<u32, u64>> = HashMap::new();
+        let mut roaring_by_attr: HashMap<u32, (usize, HashMap<[u8; 16], (RoaringBitmap, bool)>, bool)> =
+            HashMap::new();
+
+        for ent in &live {
+            by_attr.entry(ent.a).or_default().push((ent.e, ent.v));
+            by_entity.entry(ent.e).or_default().insert(ent.a, ent.v);
+            let rslot = roaring_by_attr
+                .entry(ent.a)
+                .or_insert_with(|| (0, HashMap::new(), false));
+            rslot.0 += 1;
+            if ent.e > u32::MAX as u64 {
+                rslot.2 = true;
+            } else if rslot.1.len() <= 64 {
+                let v = Val64 { raw: ent.v };
+                let k = val64_to_key16(&self.store.arena, 0, v);
+                let exact = is_key16_exact(&self.store.arena, v);
+                let bslot = rslot
+                    .1
+                    .entry(k.bytes)
+                    .or_insert_with(|| (RoaringBitmap::new(), exact));
+                bslot.0.insert(ent.e as u32);
+                if !exact {
+                    bslot.1 = false;
+                }
+            }
+        }
+
+        let roaring = Arc::make_mut(&mut self.roaring);
+        for (aid, (cnt, by_key, overflow)) in roaring_by_attr {
+            if !overflow && cnt >= 256 && !by_key.is_empty() && by_key.len() <= 64 && by_key.len() * 8 < cnt {
+                roaring
+                    .attrs
+                    .insert(aid, RoaringAttrEntry { by_key, overflow_eids: false });
+            }
+        }
+
+        let mut new_segs = Vec::new();
+        let mut aids: Vec<u32> = by_attr.keys().copied().collect();
+        aids.sort_unstable();
+        for aid in aids {
+            let mut pairs = by_attr.remove(&aid).unwrap_or_default();
+            pairs.sort_unstable_by_key(|p| p.0);
+            for chunk in pairs.chunks(65536) {
+                let mut e_vals = Vec::with_capacity(chunk.len());
+                let mut v_vals = Vec::with_capacity(chunk.len());
+                let mut min_e = u64::MAX;
+                let mut max_e = 0u64;
+                let mut min_k = CollationKey16 { bytes: [0xFFu8; 16] };
+                let mut max_k = CollationKey16 { bytes: [0u8; 16] };
+                let mut min_i64 = i64::MAX;
+                let mut max_i64 = i64::MIN;
+                let mut all_i64 = true;
+                for &(e, v_raw) in chunk {
+                    e_vals.push(e);
+                    v_vals.push(v_raw);
+                    if e < min_e { min_e = e; }
+                    if e > max_e { max_e = e; }
+                    let val = Val64 { raw: v_raw };
+                    let k = val64_to_key16(&self.store.arena, 0, val);
+                    if crate::collation::cmp_key16(&k, &min_k) < 0 { min_k = k; }
+                    if crate::collation::cmp_key16(&k, &max_k) > 0 { max_k = k; }
+                    if all_i64 {
+                        if let Some(iv) = extract_i64_from_val(&self.store.arena, val) {
+                            if iv < min_i64 { min_i64 = iv; }
+                            if iv > max_i64 { max_i64 = iv; }
+                        } else {
+                            all_i64 = false;
+                        }
+                    }
+                }
+                let (bytes, codec_e, codec_v) = encode_columnar_segment(&e_vals, &v_vals);
+                let page_id = alloc.alloc_pages(page_span(bytes.len()));
+                self.storage.write_pages_contiguous(page_id, &bytes)?;
+                new_segs.push(ColumnarSegmentMeta {
+                    aid,
+                    count: chunk.len() as u32,
+                    min_e,
+                    max_e,
+                    min_k,
+                    max_k,
+                    min_i64: if all_i64 { min_i64 } else { 0 },
+                    max_i64: if all_i64 { max_i64 } else { 0 },
+                    has_i64_bounds: all_i64,
+                    page_id,
+                    byte_len: bytes.len() as u32,
+                    raw_bytes: (chunk.len() * 16) as u32,
+                    codec_e,
+                    codec_v,
+                });
+            }
+        }
+        self.manifest.columnar_segments = new_segs;
+
+        // 3. Auto-discover wide groups if >= 90% of entities (>= 256 entities) share an identical
+        //    Cardinality::One attribute set of length >= 2.
+        let total_entities = by_entity.len();
+        if total_entities >= 256 {
+            let mut sig_counts: HashMap<Vec<u32>, usize> = HashMap::new();
+            for emap in by_entity.values() {
+                if emap.len() >= 2 {
+                    let mut sig: Vec<u32> = emap
+                        .keys()
+                        .copied()
+                        .filter(|&aid| self.schema.get(aid).cardinality == Cardinality::One)
+                        .collect();
+                    if sig.len() >= 2 {
+                        sig.sort_unstable();
+                        *sig_counts.entry(sig).or_insert(0) += 1;
+                    }
+                }
+            }
+            if let Some((best_sig, cnt)) = sig_counts.into_iter().max_by_key(|(_, c)| *c) {
+                if cnt * 10 >= total_entities * 9 {
+                    let already = self.manifest.wide_groups.iter().any(|g| {
+                        let mut gs = g.attr_ids.clone();
+                        gs.sort_unstable();
+                        gs == best_sig
+                    });
+                    if !already {
+                        let gid = self.manifest.wide_groups.len() as u32;
+                        self.manifest.wide_groups.push(WideGroupSchema {
+                            group_id: gid,
+                            name: format!("__auto_wide_{}", gid),
+                            attr_ids: best_sig,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !self.manifest.wide_groups.is_empty() {
+            let mut eids: Vec<u64> = by_entity.keys().copied().collect();
+            eids.sort_unstable();
+            let groups = self.manifest.wide_groups.clone();
+            let mut new_chunks = Vec::new();
+            for g in &groups {
+                if !g.attr_ids.iter().all(|&aid| self.schema.get(aid).cardinality == Cardinality::One) {
+                    continue;
+                }
+                let mut matched_rows: Vec<(u64, Vec<u64>)> = Vec::new();
+                for &eid in &eids {
+                    if let Some(emap) = by_entity.get(&eid) {
+                        if g.attr_ids.iter().all(|aid| emap.contains_key(aid)) {
+                            let vals: Vec<u64> = g.attr_ids.iter().map(|aid| emap[aid]).collect();
+                            matched_rows.push((eid, vals));
+                        }
+                    }
+                }
+                for chunk in matched_rows.chunks(65536) {
+                    let n_cols = g.attr_ids.len() + 1;
+                    let mut cols: Vec<Vec<u64>> = (0..n_cols).map(|_| Vec::with_capacity(chunk.len())).collect();
+                    let mut min_e = u64::MAX;
+                    let mut max_e = 0u64;
+                    for (eid, vals) in chunk {
+                        if *eid < min_e { min_e = *eid; }
+                        if *eid > max_e { max_e = *eid; }
+                        cols[0].push(*eid);
+                        for (ci, &v) in vals.iter().enumerate() {
+                            cols[ci + 1].push(v);
+                        }
+                    }
+                    let bytes = encode_wide_chunk(&cols);
+                    let page_id = alloc.alloc_pages(page_span(bytes.len()));
+                    self.storage.write_pages_contiguous(page_id, &bytes)?;
+                    new_chunks.push(WideChunkMeta {
+                        group_id: g.group_id,
+                        row_count: chunk.len() as u32,
+                        min_e,
+                        max_e,
+                        page_id,
+                        byte_len: bytes.len() as u32,
+                    });
+                }
+            }
+            self.manifest.wide_chunks = new_chunks;
+        }
+
+        self.manifest.columnar_seq = self.live_seq;
+        Ok(())
     }
 
     fn rebuild_sketches_in_memory(&mut self) -> Result<(), SlateError> {
@@ -1211,6 +1516,20 @@ impl<S: Storage> SlateDb<S> {
         if let Some(existing) = self.manifest.wide_groups.iter().find(|g| g.name == name) {
             return Ok(existing.group_id);
         }
+        let mut sorted_new = aids.clone();
+        sorted_new.sort_unstable();
+        if let Some(auto_g) = self.manifest.wide_groups.iter_mut().find(|g| {
+            if !g.name.starts_with("__auto_wide_") {
+                return false;
+            }
+            let mut gs = g.attr_ids.clone();
+            gs.sort_unstable();
+            gs == sorted_new
+        }) {
+            auto_g.name = name.to_string();
+            auto_g.attr_ids = aids;
+            return Ok(auto_g.group_id);
+        }
         let gid = self.manifest.wide_groups.len() as u32;
         self.manifest.wide_groups.push(WideGroupSchema {
             group_id: gid,
@@ -1285,6 +1604,7 @@ impl<S: Storage> SlateDb<S> {
         }
         let cnt = new_chunks.len();
         self.manifest.wide_chunks = new_chunks;
+        self.manifest.columnar_seq = self.live_seq;
         self.persist_manifest_and_superblock(alloc)?;
         Ok(cnt)
     }

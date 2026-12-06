@@ -65,6 +65,9 @@ struct BgCheckpointJob {
     sketches: std::collections::BTreeMap<u32, crate::sketch::AttrSketch>,
     blobs: crate::blob::BlobCatalog,
     long_keys: crate::long_key::LongKeyIndex,
+    auto_demoted_ave: std::collections::BTreeSet<u32>,
+    columnar_seq: u64,
+    ave_bloom_attrs: std::collections::HashSet<u32>,
     ckpt_arena_watermark: usize,
     snap_arena_end: usize,
     new_arena_words: Vec<u64>,
@@ -164,6 +167,8 @@ fn run_bg_checkpoint_job(
     manifest.sketches = job.sketches;
     manifest.blobs = job.blobs;
     manifest.long_keys = job.long_keys;
+    manifest.auto_demoted_ave = job.auto_demoted_ave;
+    manifest.columnar_seq = job.columnar_seq;
 
     manifest
         .eav
@@ -177,7 +182,13 @@ fn run_bg_checkpoint_job(
 
     let mut dead_pages = Vec::new();
     dead_pages.extend(manifest.eav.maybe_compact(&mut alloc, storage, &mut cache, false)?);
-    dead_pages.extend(manifest.ave.maybe_compact(&mut alloc, storage, &mut cache, false)?);
+    dead_pages.extend(manifest.ave.maybe_compact_selective(
+        &mut alloc,
+        storage,
+        &mut cache,
+        false,
+        Some(&job.ave_bloom_attrs),
+    )?);
     dead_pages.extend(manifest.vae.maybe_compact(&mut alloc, storage, &mut cache, false)?);
 
     if !job.new_arena_words.is_empty() {
@@ -382,6 +393,8 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
     }
 
     fn trigger_bg_checkpoint(&self, db: &mut SlateDb<S>) -> Result<(), SlateError> {
+        let _ = db.self_drive_adaptive_ave()?;
+        let ave_bloom_attrs = db.ave_bloom_attrs();
         db.store.freeze();
         let frozen_eav = Arc::new(std::mem::take(&mut db.manifest.eav.mem));
         let frozen_ave = Arc::new(std::mem::take(&mut db.manifest.ave.mem));
@@ -425,6 +438,9 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
             sketches: db.manifest.sketches.clone(),
             blobs: db.manifest.blobs.clone(),
             long_keys: db.manifest.long_keys.clone(),
+            auto_demoted_ave: db.manifest.auto_demoted_ave.clone(),
+            columnar_seq: db.manifest.columnar_seq,
+            ave_bloom_attrs,
             ckpt_arena_watermark: db.ckpt_arena_watermark,
             snap_arena_end,
             new_arena_words,
@@ -687,6 +703,9 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
     pub fn query(&self, q: &Query, binds: &[Bind]) -> Result<(StrataStore, StrataRef), SlateError> {
         let mut db = self.db.lock().unwrap();
         self.install_completed_if_any(&mut db)?;
+        if db.has_demoted_ave_with_reads() {
+            let _ = db.self_drive_adaptive_ave()?;
+        }
         db.query(q, binds)
     }
 

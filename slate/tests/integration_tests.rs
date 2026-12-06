@@ -818,7 +818,11 @@ fn test_bloom_64kb_extents_and_adaptive_ave_telemetry() {
         assert!(m.bloom.is_some());
     }
     for m in db.manifest.ave.l1.iter().chain(db.manifest.ave.l2.iter()) {
-        assert!(m.bloom.is_some());
+        if m.min_a <= h_id.0 && h_id.0 <= m.max_a {
+            assert!(m.bloom.is_some(), "unique/point-queried attr should have Ave BlockBloom");
+        } else {
+            assert!(m.bloom.is_none(), "unread non-unique attr should skip Ave BlockBloom in Stage 2");
+        }
     }
 
     // Verify point lookup hits and non-existent lookup misses (exercising Bloom filter skips)

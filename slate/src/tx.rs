@@ -320,6 +320,9 @@ impl<S: Storage> SlateDb<S> {
     }
 
     pub(crate) fn commit_wal_or_checkpoint(&mut self, eav_batch: &[EavEntry]) -> Result<(), SlateError> {
+        if self.has_demoted_ave_with_reads() {
+            let _ = self.self_drive_adaptive_ave()?;
+        }
         let (wal_start, wal_cap) = wal_half_bounds(self.superblock.wal_pages, self.superblock.wal_epoch);
         let wal_rem_pages = wal_cap.saturating_sub(self.wal_cursor);
         let new_words = &self.store.arena.words[self.wal_arena_watermark..];

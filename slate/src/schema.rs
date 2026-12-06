@@ -10,6 +10,7 @@ pub struct AttrCounters {
     pub ave_reads: AtomicU64,
     pub ave_writes: AtomicU64,
     pub eav_reads: AtomicU64,
+    pub ave_point_reads: AtomicU64,
 }
 
 pub struct AttrTelemetryTable {
@@ -103,6 +104,41 @@ impl AttrTelemetryTable {
             wr.push(AttrCounters::default());
         }
         wr[ex_idx].eav_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_ave_point_read(&self, aid: u32) {
+        let idx = aid as usize;
+        if idx < INLINE_TELEMETRY_ATTRS {
+            self.inline[idx].ave_point_reads.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let ex_idx = idx - INLINE_TELEMETRY_ATTRS;
+        {
+            let rd = self.extra.read().unwrap();
+            if ex_idx < rd.len() {
+                rd[ex_idx].ave_point_reads.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut wr = self.extra.write().unwrap();
+        while wr.len() <= ex_idx {
+            wr.push(AttrCounters::default());
+        }
+        wr[ex_idx].ave_point_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ave_point_reads(&self, aid: u32) -> u64 {
+        let idx = aid as usize;
+        if idx < INLINE_TELEMETRY_ATTRS {
+            return self.inline[idx].ave_point_reads.load(Ordering::Relaxed);
+        }
+        let ex_idx = idx - INLINE_TELEMETRY_ATTRS;
+        let rd = self.extra.read().unwrap();
+        if ex_idx < rd.len() {
+            return rd[ex_idx].ave_point_reads.load(Ordering::Relaxed);
+        }
+        0
     }
 
     pub fn snapshot(&self, aid: u32) -> (u64, u64, u64) {

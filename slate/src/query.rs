@@ -9,11 +9,13 @@ use crate::arena_log::{export_val_from_db, import_val_to_db};
 use crate::blob::read_blob_ref_from_arena;
 use crate::block::{AveEntry, EavEntry, VaeEntry};
 use crate::collation::{
-    CollationKey16, RANK_STR, cmp_val64_exact, max_key16, val64_to_key16, zero_key16,
+    CollationKey16, RANK_STR, cmp_key16, cmp_val64_exact, max_key16, val64_to_key16, zero_key16,
 };
 use crate::long_key::LONG_KEY_MIN_LEN;
 use crate::db::{SlateDb, SlateError, SlateSnapshot, TxPrimitive, encode_tx_primitive};
-use crate::lsm::{BlockCache, Manifest, RoaringAttrIndex};
+use crate::lsm::{
+    BlockCache, Manifest, RoaringAttrIndex, decode_columnar_segment, decode_wide_chunk,
+};
 use crate::planner::{
     AveRangeHint, IndexChoice, QueryPlan, collect_clause_vars, plan_clauses, query_val_to_key16,
 };
@@ -22,7 +24,7 @@ use crate::query_ast::{
     WhereClause,
 };
 use crate::rules::{DerivedRelMap, evaluate_rules};
-use crate::schema::{AttrTelemetryTable, SchemaRegistry};
+use crate::schema::{AttrTelemetryTable, Cardinality, SchemaRegistry};
 use crate::storage::Storage;
 
 pub struct DbView<'a, S: Storage> {
@@ -33,6 +35,7 @@ pub struct DbView<'a, S: Storage> {
     pub cache: &'a BlockCache,
     pub telemetry: Option<&'a AttrTelemetryTable>,
     pub roaring: Option<&'a RoaringAttrIndex>,
+    pub columnar_fresh: bool,
 }
 
 impl<'a, S: Storage> DbView<'a, S> {
@@ -45,6 +48,7 @@ impl<'a, S: Storage> DbView<'a, S> {
             cache: &db.cache,
             telemetry: Some(&db.telemetry),
             roaring: Some(&db.roaring),
+            columnar_fresh: db.is_columnar_fresh(),
         }
     }
 
@@ -95,6 +99,9 @@ impl<'a, S: Storage> DbView<'a, S> {
     {
         if let Some(t) = self.telemetry {
             t.record_ave_read(a);
+            if lo_k.bytes == hi_k.bytes {
+                t.record_ave_point_read(a);
+            }
         }
         Ok(self.manifest.ave.visit_range_live(a, lo_k, 0, hi_k, u64::MAX, self.storage, self.cache, f)?)
     }
@@ -356,6 +363,7 @@ impl SlateSnapshot {
             cache: &cache,
             telemetry: None,
             roaring: Some(&self.roaring),
+            columnar_fresh: false,
         };
         let mut scratch = QueryScratch::new();
         let plan = plan_clauses(&query.where_clauses, &HashSet::new(), view.manifest, view.store, view.schema);
@@ -912,6 +920,171 @@ fn eval_planned_clauses_inner<S: Storage>(
     )
 }
 
+fn try_wide_chunk_scan<S: Storage>(
+    view: &DbView<'_, S>,
+    clauses: &[WhereClause],
+    plan: &QueryPlan,
+) -> Result<Option<(Relation, HashSet<usize>)>, SlateError> {
+    if view.manifest.wide_chunks.is_empty() || view.manifest.wide_groups.is_empty() {
+        return Ok(None);
+    }
+    // Group top-level patterns by entity variable `e_var` where `a` is static & Cardinality::One
+    let mut by_evar: HashMap<Var, Vec<(usize, u32, Term)>> = HashMap::new();
+    for (c_idx, cl) in clauses.iter().enumerate() {
+        if let WhereClause::Pattern { e: Term::Var(ev), a, v } = cl {
+            let aid = match a {
+                AttrSpec::Id(id) => *id,
+                AttrSpec::Name(nm) => match view.store.syms.lookup(nm.as_bytes()) {
+                    Some(id) => id,
+                    None => return Ok(None),
+                },
+                AttrSpec::Var(_) => return Ok(None),
+            };
+            if view.schema.get(aid).cardinality != Cardinality::One {
+                continue;
+            }
+            if let Term::Var(vv) = v {
+                if vv == ev {
+                    continue;
+                }
+            }
+            by_evar.entry(*ev).or_default().push((c_idx, aid, v.clone()));
+        }
+    }
+
+    // Pick a WideGroupSchema that covers >= 2 patterns sharing the same `e_var`,
+    // provided no pattern in the first plan step is already a super-selective (<= 256) point lookup.
+    if let Some(first_step) = plan.steps.first() {
+        if matches!(first_step.index_choice, IndexChoice::AveExact | IndexChoice::EavPoint)
+            && first_step.est_cost <= 256
+        {
+            return Ok(None);
+        }
+    }
+
+    let mut chosen: Option<(Var, usize, usize, Vec<(usize, u32, usize, Term)>)> = None;
+    for (ev, pats) in by_evar {
+        if pats.len() < 2 {
+            continue;
+        }
+        // Avoid duplicate aids in same group scan
+        let mut seen_a = HashSet::new();
+        if !pats.iter().all(|(_, aid, _)| seen_a.insert(*aid)) {
+            continue;
+        }
+        for g in &view.manifest.wide_groups {
+            if !view.manifest.wide_chunks.iter().any(|wc| wc.group_id == g.group_id) {
+                continue;
+            }
+            if !g.attr_ids.iter().all(|&aid| view.schema.get(aid).cardinality == Cardinality::One) {
+                continue;
+            }
+            let mut mapped = Vec::with_capacity(pats.len());
+            let mut all_ok = true;
+            for (c_idx, aid, v_term) in &pats {
+                if let Some(col_pos) = g.attr_ids.iter().position(|&x| x == *aid) {
+                    mapped.push((*c_idx, *aid, col_pos + 1, v_term.clone()));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                chosen = Some((ev, g.group_id as usize, g.attr_ids.len() + 1, mapped));
+                break;
+            }
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+
+    let Some((e_var, gid, expected_cols, mapped)) = chosen else {
+        return Ok(None);
+    };
+
+    let mut out_vars = vec![e_var];
+    let mut const_filters: Vec<(usize, PreEncodedConst)> = Vec::new();
+    let mut var_cols: Vec<(usize, Var)> = Vec::new();
+    let mut eq_var_checks: Vec<(usize, usize)> = Vec::new();
+    let mut consumed = HashSet::new();
+
+    for (c_idx, aid, wcol, v_term) in &mapped {
+        consumed.insert(*c_idx);
+        if let Some(t) = view.telemetry {
+            t.record_eav_read(*aid);
+        }
+        match v_term {
+            Term::Const(qv) => {
+                const_filters.push((*wcol, PreEncodedConst::new(view, qv)?));
+            }
+            Term::Var(vv) => {
+                if let Some(existing_out_pos) = out_vars.iter().position(|x| x == vv) {
+                    eq_var_checks.push((*wcol, existing_out_pos));
+                } else {
+                    out_vars.push(*vv);
+                    var_cols.push((*wcol, *vv));
+                }
+            }
+            Term::Wildcard => {}
+        }
+    }
+    let _ = &var_cols;
+    let out_w = out_vars.len();
+    let mut out_data = Vec::new();
+    let mut out_rows = 0usize;
+
+    for wc in &view.manifest.wide_chunks {
+        if wc.group_id as usize != gid {
+            continue;
+        }
+        let buf = view
+            .storage
+            .read_pages_contiguous(wc.page_id, wc.byte_len as usize)?;
+        let cols = decode_wide_chunk(&buf, expected_cols)
+            .ok_or_else(|| SlateError::CorruptState("corrupt wide chunk".into()))?;
+        if cols.is_empty() {
+            continue;
+        }
+        let nrows = cols[0].len();
+        'row_loop: for r in 0..nrows {
+            for (wcol, pre) in &const_filters {
+                if !pre.matches_db(&view.store.arena, cols[*wcol][r]) {
+                    continue 'row_loop;
+                }
+            }
+            let eraw = view.encode_eid_raw(cols[0][r]).unwrap_or(0);
+            for &(wcol, existing_pos) in &eq_var_checks {
+                let cmp_raw = if existing_pos == 0 {
+                    eraw
+                } else {
+                    let prev_wcol = var_cols[existing_pos - 1].0;
+                    cols[prev_wcol][r]
+                };
+                if !raw_vals_equal(view, cols[wcol][r], cmp_raw) {
+                    continue 'row_loop;
+                }
+            }
+            out_data.push(eraw);
+            for &(wcol, _) in &var_cols {
+                out_data.push(cols[wcol][r]);
+            }
+            out_rows += 1;
+        }
+    }
+
+    Ok(Some((
+        Relation {
+            vars: out_vars,
+            width: out_w,
+            num_rows: out_rows,
+            data: out_data,
+            distinct: false,
+        },
+        consumed,
+    )))
+}
+
 fn eval_planned_clauses_inner_body<S: Storage>(
     view: &DbView<'_, S>,
     clauses: &[WhereClause],
@@ -925,6 +1098,21 @@ fn eval_planned_clauses_inner_body<S: Storage>(
     let mut rel = initial.unwrap_or_else(Relation::unit);
     if rel.is_empty() {
         return Ok(rel);
+    }
+
+    let mut consumed_clauses: HashSet<usize> = HashSet::new();
+    if rel.vars.is_empty()
+        && delta_override.is_none()
+        && view.columnar_fresh
+        && !view.manifest.wide_chunks.is_empty()
+    {
+        if let Some((wide_rel, used)) = try_wide_chunk_scan(view, clauses, plan)? {
+            rel = wide_rel;
+            consumed_clauses = used;
+            if rel.is_empty() {
+                return Ok(rel);
+            }
+        }
     }
 
     let n_steps = plan.steps.len();
@@ -952,6 +1140,9 @@ fn eval_planned_clauses_inner_body<S: Storage>(
             break;
         }
         let c_idx = step.clause_idx;
+        if consumed_clauses.contains(&c_idx) {
+            continue;
+        }
         let clause = &clauses[c_idx];
         match clause {
             WhereClause::Pattern { e, a, v } => {
@@ -1136,6 +1327,11 @@ fn eval_pattern_step<S: Storage>(
             let sc = view.schema.get(aid);
             if sc.is_ref || !sc.noindex {
                 return index_nested_loop_v(view, rel, vc, e_term, aid, sc.is_ref, !sc.noindex);
+            } else if view.manifest.auto_demoted_ave.contains(&aid) {
+                if let Some(t) = view.telemetry {
+                    t.record_ave_read(aid);
+                    t.record_ave_point_read(aid);
+                }
             }
         }
     }
@@ -1223,52 +1419,75 @@ fn eval_pattern_step<S: Storage>(
         }
         IndexChoice::AveExact => {
             if let (Some(aid), Term::Const(qv)) = (fixed_aid, v_term) {
-                if e_const_id.is_none()
-                    && a_var.is_none()
-                    && e_var.is_some()
-                    && v_var.is_none()
-                    && !same_ev
-                    && !same_ea
-                    && !same_av
-                {
-                    if let (Some(pre), Some(roaring)) = (v_pre.as_ref(), view.roaring) {
-                        if let Some(bm) = roaring.lookup_exact(aid, &pre.key16.bytes) {
-                            let eids = bm.to_vec_u32();
-                            cand_data.reserve(eids.len());
-                            for eid in eids {
-                                cand_data.push(view.encode_eid_raw(eid as u64).unwrap_or(0));
+                if view.schema.get(aid).noindex {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                        t.record_ave_point_read(aid);
+                    }
+                    for ent in view.scan_all_eav()? {
+                        push_match(ent.e, ent.a, ent.v);
+                    }
+                } else {
+                    if e_const_id.is_none()
+                        && a_var.is_none()
+                        && e_var.is_some()
+                        && v_var.is_none()
+                        && !same_ev
+                        && !same_ea
+                        && !same_av
+                    {
+                        if let (Some(pre), Some(roaring)) = (v_pre.as_ref(), view.roaring) {
+                            if let Some(bm) = roaring.lookup_exact(aid, &pre.key16.bytes) {
+                                if let Some(t) = view.telemetry {
+                                    t.record_ave_read(aid);
+                                    t.record_ave_point_read(aid);
+                                }
+                                let eids = bm.to_vec_u32();
+                                cand_data.reserve(eids.len());
+                                for eid in eids {
+                                    cand_data.push(view.encode_eid_raw(eid as u64).unwrap_or(0));
+                                }
+                                cand_rows_cnt = cand_data.len();
+                                let cand = Relation {
+                                    vars: cand_vars,
+                                    width: cand_w,
+                                    num_rows: cand_rows_cnt,
+                                    data: cand_data,
+                                    distinct: true,
+                                };
+                                if rel.vars.is_empty() && rel.num_rows == 1 {
+                                    return Ok(cand);
+                                }
+                                return Ok(hash_join(view, rel, cand, flat_hash));
                             }
-                            cand_rows_cnt = cand_data.len();
-                            let cand = Relation {
-                                vars: cand_vars,
-                                width: cand_w,
-                                num_rows: cand_rows_cnt,
-                                data: cand_data,
-                                distinct: true,
-                            };
-                            if rel.vars.is_empty() && rel.num_rows == 1 {
-                                return Ok(cand);
-                            }
-                            return Ok(hash_join(view, rel, cand, flat_hash));
                         }
                     }
+                    if let Some(k) = query_val_to_key16(qv) {
+                        view.visit_ave_range(aid, &k, &k, |a, _k16, e, v| {
+                            push_match(e, a, v);
+                            true
+                        })?;
+                    } else {
+                        view.visit_ave_attr(aid, |a, _k16, e, v| {
+                            push_match(e, a, v);
+                            true
+                        })?;
+                    }
                 }
-                if let Some(k) = query_val_to_key16(qv) {
-                    view.visit_ave_range(aid, &k, &k, |a, _k16, e, v| {
-                        push_match(e, a, v);
-                        true
-                    })?;
+            } else if let Some(aid) = fixed_aid {
+                if view.schema.get(aid).noindex {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                    }
+                    for ent in view.scan_all_eav()? {
+                        push_match(ent.e, ent.a, ent.v);
+                    }
                 } else {
                     view.visit_ave_attr(aid, |a, _k16, e, v| {
                         push_match(e, a, v);
                         true
                     })?;
                 }
-            } else if let Some(aid) = fixed_aid {
-                view.visit_ave_attr(aid, |a, _k16, e, v| {
-                    push_match(e, a, v);
-                    true
-                })?;
             } else {
                 for ent in view.scan_all_eav()? {
                     push_match(ent.e, ent.a, ent.v);
@@ -1277,8 +1496,18 @@ fn eval_pattern_step<S: Storage>(
         }
         IndexChoice::AveRange => {
             if let (Some(aid), Some(rh)) = (fixed_aid, ave_range) {
-                if let Some(ref pref) = rh.prefix_str {
-                    if pref.len() >= LONG_KEY_MIN_LEN && !view.schema.get(aid).noindex {
+                if view.schema.get(aid).noindex {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                    }
+                    for ent in view.scan_all_eav()? {
+                        push_match(ent.e, ent.a, ent.v);
+                    }
+                } else if let Some(ref pref) = rh.prefix_str {
+                    if pref.len() >= LONG_KEY_MIN_LEN {
+                        if let Some(t) = view.telemetry {
+                            t.record_ave_read(aid);
+                        }
                         let hits = view.manifest.long_keys.scan_prefix(
                             aid,
                             RANK_STR,
@@ -1294,6 +1523,29 @@ fn eval_pattern_step<S: Storage>(
                             true
                         })?;
                     }
+                } else if view.columnar_fresh
+                    && e_const_id.is_none()
+                    && view.manifest.columnar_segments.iter().any(|s| s.aid == aid)
+                {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                    }
+                    for seg in &view.manifest.columnar_segments {
+                        if seg.aid != aid {
+                            continue;
+                        }
+                        if cmp_key16(&seg.max_k, &rh.lo_k) < 0 || cmp_key16(&seg.min_k, &rh.hi_k) > 0 {
+                            continue;
+                        }
+                        let buf = view
+                            .storage
+                            .read_pages_contiguous(seg.page_id, seg.byte_len as usize)?;
+                        let (es, vs) = decode_columnar_segment(&buf)
+                            .ok_or_else(|| SlateError::CorruptState("corrupt columnar segment".into()))?;
+                        for i in 0..es.len() {
+                            push_match(es[i], aid, vs[i]);
+                        }
+                    }
                 } else {
                     view.visit_ave_range(aid, &rh.lo_k, &rh.hi_k, |a, _k16, e, v| {
                         push_match(e, a, v);
@@ -1301,18 +1553,56 @@ fn eval_pattern_step<S: Storage>(
                     })?;
                 }
             } else if let Some(aid) = fixed_aid {
-                view.visit_ave_attr(aid, |a, _k16, e, v| {
-                    push_match(e, a, v);
-                    true
-                })?;
+                if view.schema.get(aid).noindex {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                    }
+                    for ent in view.scan_all_eav()? {
+                        push_match(ent.e, ent.a, ent.v);
+                    }
+                } else {
+                    view.visit_ave_attr(aid, |a, _k16, e, v| {
+                        push_match(e, a, v);
+                        true
+                    })?;
+                }
             }
         }
         IndexChoice::AveAttr => {
             if let Some(aid) = fixed_aid {
-                view.visit_ave_attr(aid, |a, _k16, e, v| {
-                    push_match(e, a, v);
-                    true
-                })?;
+                if view.schema.get(aid).noindex {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                    }
+                    for ent in view.scan_all_eav()? {
+                        push_match(ent.e, ent.a, ent.v);
+                    }
+                } else if view.columnar_fresh
+                    && e_const_id.is_none()
+                    && view.manifest.columnar_segments.iter().any(|s| s.aid == aid)
+                {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                    }
+                    for seg in &view.manifest.columnar_segments {
+                        if seg.aid != aid {
+                            continue;
+                        }
+                        let buf = view
+                            .storage
+                            .read_pages_contiguous(seg.page_id, seg.byte_len as usize)?;
+                        let (es, vs) = decode_columnar_segment(&buf)
+                            .ok_or_else(|| SlateError::CorruptState("corrupt columnar segment".into()))?;
+                        for i in 0..es.len() {
+                            push_match(es[i], aid, vs[i]);
+                        }
+                    }
+                } else {
+                    view.visit_ave_attr(aid, |a, _k16, e, v| {
+                        push_match(e, a, v);
+                        true
+                    })?;
+                }
             } else {
                 for ent in view.scan_all_eav()? {
                     push_match(ent.e, ent.a, ent.v);
@@ -1339,6 +1629,16 @@ fn eval_pattern_step<S: Storage>(
             }
         }
         IndexChoice::FullScan => {
+            if let Some(aid) = fixed_aid {
+                if e_const_id.is_none() && !matches!(v_term, Term::Wildcard) {
+                    if let Some(t) = view.telemetry {
+                        t.record_ave_read(aid);
+                        if matches!(v_term, Term::Const(_)) || v_col.is_some() {
+                            t.record_ave_point_read(aid);
+                        }
+                    }
+                }
+            }
             for ent in view.scan_all_eav()? {
                 push_match(ent.e, ent.a, ent.v);
             }
@@ -1485,6 +1785,14 @@ fn index_nested_loop_e<S: Storage>(
         Term::Const(qv) => Some(PreEncodedConst::new(view, qv)?),
         _ => None,
     };
+    if let Some(aid) = fixed_aid {
+        if (v_pre.is_some() || v_col.is_some()) && view.manifest.auto_demoted_ave.contains(&aid) {
+            if let Some(t) = view.telemetry {
+                t.record_ave_read(aid);
+                t.record_ave_point_read(aid);
+            }
+        }
+    }
     let same_new_av = match (a_spec, v_term) {
         (AttrSpec::Var(av), Term::Var(vv)) => av == vv && a_new.is_some(),
         _ => false,
