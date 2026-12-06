@@ -1,17 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use strata::node::{header_kind, make_rel_ref, resolve_rel_addr};
+use strata::node::{header_kind, header_len, make_rel_ref, read_bytes_from_arena, resolve_rel_addr};
 use strata::shape::SymbolTable;
 use strata::strata::{StrataRef, StrataStore};
 use strata::val64::{
-    KIND_I64, KIND_RECORD, KIND_SLICE_VIEW, KIND_U64, KIND_VEC, Val64, ValTag, decode_ref44,
-    val_tag,
+    KIND_BIN, KIND_I64, KIND_RECORD, KIND_SLICE_VIEW, KIND_STR, KIND_U64, KIND_VEC, Val64, ValTag,
+    decode_ref44, val_tag,
 };
 use crate::arena_log::import_val_to_db;
+use crate::blob::{
+    BLOB_DEFAULT_CHUNK_SIZE, BLOB_INLINE_THRESHOLD, read_blob_ref_from_arena,
+};
 use crate::block::{AveEntry, EavEntry, OP_ASSERT, OP_RETRACT, VaeEntry};
 use crate::collation::{cmp_val64_exact, val64_to_key16};
 use crate::db::{
-    SlateDb, SlateError, encode_bin_bytes_to_db, encode_i64_to_db, encode_str_bytes_to_db,
-    encode_u64_to_db, ensure_attr_id, extract_strata_record_fields,
+    SlateDb, SlateError, encode_i64_to_db, encode_u64_to_db, ensure_attr_id,
+    extract_strata_record_fields,
 };
 use crate::schema::{Cardinality, UniqueMode};
 use crate::storage::{Storage, WAL_HEADER_SIZE, wal_half_bounds};
@@ -143,6 +146,15 @@ pub struct TxReport {
     pub scrubbed: bool,
 }
 
+fn compute_blob_root_hash(bytes: &[u8]) -> [u8; 32] {
+    let mut root_input = Vec::new();
+    for chunk in bytes.chunks(BLOB_DEFAULT_CHUNK_SIZE) {
+        root_input.extend_from_slice(&strata::hash::blake3_hash(chunk));
+    }
+    root_input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    strata::hash::blake3_hash(&root_input)
+}
+
 fn encode_tx_val_to_db<S: Storage>(
     db: &mut SlateDb<S>,
     v: &TxVal,
@@ -155,13 +167,69 @@ fn encode_tx_val_to_db<S: Storage>(
         TxVal::Int(i) => encode_i64_to_db(&mut db.store, *i),
         TxVal::UInt(u) => encode_u64_to_db(&mut db.store, *u),
         TxVal::Float(f) => Ok(strata::val64::canonicalize_f64_bits(f.to_bits())),
-        TxVal::Str(s) => encode_str_bytes_to_db(&mut db.store, s.as_bytes()),
-        TxVal::Bin(b) => encode_bin_bytes_to_db(&mut db.store, b),
+        TxVal::Str(s) => db.encode_str_bytes_tiering(s.as_bytes()),
+        TxVal::Bin(b) => db.encode_bin_bytes_tiering(b),
         TxVal::Ref(earg) => {
             let eid = resolve_entity_arg(db, earg, temp_map, fresh_eids, true)?;
             db.encode_eid_val(eid)
         }
     }
+}
+
+fn encode_tx_val_no_alloc_blob<S: Storage>(
+    db: &mut SlateDb<S>,
+    v: &TxVal,
+    temp_map: &mut HashMap<i64, u64>,
+    fresh_eids: &mut HashSet<u64>,
+) -> Result<Option<Val64>, SlateError> {
+    match v {
+        TxVal::Str(s) if s.len() > BLOB_INLINE_THRESHOLD => {
+            let rh = compute_blob_root_hash(s.as_bytes());
+            if !db.manifest.blobs.blobs.contains_key(&rh) {
+                return Ok(None);
+            }
+            let _ = rh;
+            Ok(None)
+        }
+        TxVal::Bin(b) if b.len() > BLOB_INLINE_THRESHOLD => {
+            let rh = compute_blob_root_hash(b);
+            if !db.manifest.blobs.blobs.contains_key(&rh) {
+                return Ok(None);
+            }
+            Ok(None)
+        }
+        _ => encode_tx_val_to_db(db, v, temp_map, fresh_eids).map(Some),
+    }
+}
+
+fn find_entity_by_blob_val<S: Storage>(
+    db: &SlateDb<S>,
+    aid: u32,
+    is_str: bool,
+    bytes: &[u8],
+) -> Result<Option<u64>, SlateError> {
+    let rh = compute_blob_root_hash(bytes);
+    if !db.manifest.blobs.blobs.contains_key(&rh) {
+        return Ok(None);
+    }
+    let rank = if is_str {
+        crate::collation::RANK_STR
+    } else {
+        crate::collation::RANK_BIN
+    };
+    let mut k16 = crate::collation::encode_bytes_key16(rank, &bytes[..bytes.len().min(16)]);
+    if bytes.len() >= 15 {
+        k16.bytes[15] = 15;
+    }
+    let entries = db.scan_ave_range(aid, &k16, &k16)?;
+    for ent in entries {
+        if let Some(br) = read_blob_ref_from_arena(&db.store.arena, 0, Val64 { raw: ent.v }) {
+            if br.is_str == is_str && br.root_hash == rh {
+                return Ok(Some(ent.e));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_entity_arg<S: Storage>(
@@ -187,6 +255,17 @@ fn resolve_entity_arg<S: Storage>(
         }
         EntityArg::Lookup { attr, val } => {
             let aid = db.attr_id(attr).ok_or_else(|| SlateError::MissingLookupRef { attr: attr.clone() })?;
+            match val.as_ref() {
+                TxVal::Str(s) if s.len() > BLOB_INLINE_THRESHOLD => {
+                    return find_entity_by_blob_val(db, aid, true, s.as_bytes())?
+                        .ok_or_else(|| SlateError::MissingLookupRef { attr: attr.clone() });
+                }
+                TxVal::Bin(b) if b.len() > BLOB_INLINE_THRESHOLD => {
+                    return find_entity_by_blob_val(db, aid, false, b)?
+                        .ok_or_else(|| SlateError::MissingLookupRef { attr: attr.clone() });
+                }
+                _ => {}
+            }
             let db_val = encode_tx_val_to_db(db, val, temp_map, fresh_eids)?;
             let hits = db.scan_ave_exact(aid, db_val)?;
             if let Some(first) = hits.first() {
@@ -203,8 +282,14 @@ fn rollback_staged_allocs<S: Storage>(
     saved_next_eid: u64,
     saved_arena_len: usize,
     saved_sym_len: usize,
+    saved_pending_blobs_len: usize,
 ) {
     db.superblock.next_eid = saved_next_eid;
+    if db.pending_wal_blobs.len() > saved_pending_blobs_len {
+        for b in db.pending_wal_blobs.drain(saved_pending_blobs_len..) {
+            db.manifest.blobs.dec_ref(&b.root_hash, false);
+        }
+    }
     if db.store.arena.words.len() > saved_arena_len {
         db.store.arena.words.truncate(saved_arena_len);
     }
@@ -250,6 +335,7 @@ impl<S: Storage> SlateDb<S> {
             word_start: self.wal_arena_watermark as u64,
             new_words,
             eav_entries: eav_batch,
+            new_blobs: &self.pending_wal_blobs,
         };
         match write_wal_delta_with_scratch(
             &mut self.storage,
@@ -271,6 +357,7 @@ impl<S: Storage> SlateDb<S> {
                 self.wal_arena_watermark = self.store.arena.words.len();
                 self.wal_sym_watermark = self.store.syms.symbols.len();
                 self.pending_wal_schemas.clear();
+                self.pending_wal_blobs.clear();
                 self.store.freeze();
             }
             None => {
@@ -292,10 +379,17 @@ impl<S: Storage> SlateDb<S> {
         let saved_next_eid = self.superblock.next_eid;
         let saved_arena_len = self.store.arena.words.len();
         let saved_sym_len = self.store.syms.symbols.len();
+        let saved_pending_blobs_len = self.pending_wal_blobs.len();
 
         let res = self.transact_staged_inner(tx);
         if res.is_err() {
-            rollback_staged_allocs(self, saved_next_eid, saved_arena_len, saved_sym_len);
+            rollback_staged_allocs(
+                self,
+                saved_next_eid,
+                saved_arena_len,
+                saved_sym_len,
+                saved_pending_blobs_len,
+            );
         }
         res
     }
@@ -504,7 +598,32 @@ impl<S: Storage> SlateDb<S> {
                     };
                     let sc = self.schema.get(aid);
                     let e = resolve_entity_arg(self, entity, &mut temp_map, &mut fresh_eids, false)?;
-                    let db_val = encode_tx_val_to_db(self, val, &mut temp_map, &mut fresh_eids)?;
+                    let db_val_opt = match val {
+                        TxVal::Str(s) if s.len() > BLOB_INLINE_THRESHOLD => {
+                            let rh = compute_blob_root_hash(s.as_bytes());
+                            self.scan_eav(e, Some(aid))?
+                                .into_iter()
+                                .map(|ent| Val64 { raw: ent.v })
+                                .find(|&v| {
+                                    read_blob_ref_from_arena(&self.store.arena, 0, v)
+                                        .map_or(false, |br| br.is_str && br.root_hash == rh)
+                                })
+                        }
+                        TxVal::Bin(b) if b.len() > BLOB_INLINE_THRESHOLD => {
+                            let rh = compute_blob_root_hash(b);
+                            self.scan_eav(e, Some(aid))?
+                                .into_iter()
+                                .map(|ent| Val64 { raw: ent.v })
+                                .find(|&v| {
+                                    read_blob_ref_from_arena(&self.store.arena, 0, v)
+                                        .map_or(false, |br| !br.is_str && br.root_hash == rh)
+                                })
+                        }
+                        _ => encode_tx_val_no_alloc_blob(self, val, &mut temp_map, &mut fresh_eids)?,
+                    };
+                    let Some(db_val) = db_val_opt else {
+                        continue;
+                    };
                     let k16 = val64_to_key16(&self.store.arena, 0, db_val);
                     eav_batch.push(EavEntry { e, a: aid, v: db_val.raw, op: OP_RETRACT });
                     if !sc.noindex {
@@ -750,11 +869,13 @@ impl<S: Storage> SlateDb<S> {
 
             // Handle nested KIND_RECORD when schema specifies ValueType::Ref
             let sref = StrataRef { slot_base, val };
-            let db_val = if sc.is_ref && val_tag(val) == ValTag::Ref44 {
-                let (_, rel) = decode_ref44(val);
+            let db_val = if val_tag(val) == ValTag::Ref44 {
+                let (vk, rel) = decode_ref44(val);
                 let addr = resolve_rel_addr(slot_base, rel, ext_store.arena.len(), false)
                     .ok_or(SlateError::ArenaFull)?;
-                if header_kind(ext_store.arena.read_word(addr)) == KIND_RECORD {
+                let hdr = ext_store.arena.read_word(addr);
+                let hk = header_kind(hdr);
+                if sc.is_ref && hk == KIND_RECORD {
                     let child_e = self.ingest_strata_record(
                         ext_store,
                         sref,
@@ -767,6 +888,16 @@ impl<S: Storage> SlateDb<S> {
                         retracted,
                     )?;
                     self.encode_eid_val(child_e)?
+                } else if (vk == KIND_STR || vk == KIND_BIN)
+                    && (header_len(hdr) as usize) > BLOB_INLINE_THRESHOLD
+                {
+                    let blen = header_len(hdr) as usize;
+                    let bytes = read_bytes_from_arena(&ext_store.arena, addr + 1, blen);
+                    if vk == KIND_STR {
+                        self.encode_str_bytes_tiering(&bytes)?
+                    } else {
+                        self.encode_bin_bytes_tiering(&bytes)?
+                    }
                 } else {
                     import_val_to_db(ext_store, sref, &mut self.store).ok_or(SlateError::ArenaFull)?
                 }
@@ -1042,9 +1173,16 @@ impl<S: Storage> SlateDb<S> {
         let saved_next_eid = self.superblock.next_eid;
         let saved_arena_len = self.store.arena.words.len();
         let saved_sym_len = self.store.syms.symbols.len();
+        let saved_pending_blobs_len = self.pending_wal_blobs.len();
         let res = self.transact_typed_staged_inner(batch);
         if res.is_err() {
-            rollback_staged_allocs(self, saved_next_eid, saved_arena_len, saved_sym_len);
+            rollback_staged_allocs(
+                self,
+                saved_next_eid,
+                saved_arena_len,
+                saved_sym_len,
+                saved_pending_blobs_len,
+            );
         }
         res
     }
@@ -1075,11 +1213,11 @@ impl<S: Storage> SlateDb<S> {
                 TypedValRef::Ref(target) => self.encode_eid_val(target)?,
                 TypedValRef::StrSlice { off, len } => {
                     let s = &batch.str_buf[off as usize..(off as usize + len as usize)];
-                    encode_str_bytes_to_db(&mut self.store, s)?
+                    self.encode_str_bytes_tiering(s)?
                 }
                 TypedValRef::BinSlice { off, len } => {
                     let b = &batch.str_buf[off as usize..(off as usize + len as usize)];
-                    encode_bin_bytes_to_db(&mut self.store, b)?
+                    self.encode_bin_bytes_tiering(b)?
                 }
             };
             let k16 = val64_to_key16(&self.store.arena, 0, db_val);

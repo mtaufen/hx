@@ -56,6 +56,15 @@ struct BgCheckpointJob {
     free_extents: Vec<(u64, u64)>,
     quarantine_extents: Vec<(u64, u64)>,
     arena_chunks: Vec<ArenaChunkMeta>,
+    columnar_segments: Vec<crate::lsm::ColumnarSegmentMeta>,
+    ts_attr: Option<u32>,
+    ts_epoch_width: u64,
+    ts_epochs: Vec<crate::lsm::TimeEpochMeta>,
+    wide_groups: Vec<crate::lsm::WideGroupSchema>,
+    wide_chunks: Vec<crate::lsm::WideChunkMeta>,
+    sketches: std::collections::BTreeMap<u32, crate::sketch::AttrSketch>,
+    blobs: crate::blob::BlobCatalog,
+    long_keys: crate::long_key::LongKeyIndex,
     ckpt_arena_watermark: usize,
     snap_arena_end: usize,
     new_arena_words: Vec<u64>,
@@ -146,6 +155,15 @@ fn run_bg_checkpoint_job(
     manifest.vae.l1 = job.vae_l1;
     manifest.vae.l2 = job.vae_l2;
     manifest.arena_chunks = job.arena_chunks;
+    manifest.columnar_segments = job.columnar_segments;
+    manifest.ts_attr = job.ts_attr;
+    manifest.ts_epoch_width = job.ts_epoch_width;
+    manifest.ts_epochs = job.ts_epochs;
+    manifest.wide_groups = job.wide_groups;
+    manifest.wide_chunks = job.wide_chunks;
+    manifest.sketches = job.sketches;
+    manifest.blobs = job.blobs;
+    manifest.long_keys = job.long_keys;
 
     manifest
         .eav
@@ -398,6 +416,15 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
             free_extents: db.manifest.free_extents.clone(),
             quarantine_extents: db.manifest.quarantine_extents.clone(),
             arena_chunks: db.manifest.arena_chunks.clone(),
+            columnar_segments: db.manifest.columnar_segments.clone(),
+            ts_attr: db.manifest.ts_attr,
+            ts_epoch_width: db.manifest.ts_epoch_width,
+            ts_epochs: db.manifest.ts_epochs.clone(),
+            wide_groups: db.manifest.wide_groups.clone(),
+            wide_chunks: db.manifest.wide_chunks.clone(),
+            sketches: db.manifest.sketches.clone(),
+            blobs: db.manifest.blobs.clone(),
+            long_keys: db.manifest.long_keys.clone(),
             ckpt_arena_watermark: db.ckpt_arena_watermark,
             snap_arena_end,
             new_arena_words,
@@ -416,6 +443,7 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
         db.wal_arena_watermark = snap_arena_end;
         db.wal_sym_watermark = db.store.syms.symbols.len();
         db.pending_wal_schemas.clear();
+        db.pending_wal_blobs.clear();
 
         let mut g = self.bg_state.lock().unwrap();
         g.job = Some(job);
@@ -456,6 +484,7 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
             word_start: db.wal_arena_watermark as u64,
             new_words: &db.store.arena.words[db.wal_arena_watermark..],
             eav_entries: eav_batch,
+            new_blobs: &db.pending_wal_blobs,
         };
         match write_wal_delta_with_scratch(
             &mut db.storage,
@@ -477,6 +506,7 @@ impl<S: Storage + Send + 'static> GroupCommitDb<S> {
                 db.wal_arena_watermark = db.store.arena.words.len();
                 db.wal_sym_watermark = db.store.syms.symbols.len();
                 db.pending_wal_schemas.clear();
+                db.pending_wal_blobs.clear();
                 db.store.freeze();
 
                 // Soft watermark: kick off async checkpoint at 50% of current WAL half

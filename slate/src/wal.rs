@@ -1,8 +1,9 @@
 use strata::hash::blake3_hash;
 use strata::strata::StrataStore;
-use strata::val64::Val64;
-use crate::block::{AveEntry, EavEntry, PAGE_SIZE, VaeEntry};
-use crate::collation::val64_to_key16;
+use strata::val64::{KIND_EXT, Val64, ValTag, decode_ref44, val_tag};
+use crate::blob::{BlobChunkMeta, BlobManifestEntry, read_blob_ref_from_arena};
+use crate::block::{AveEntry, EavEntry, OP_ASSERT, OP_RETRACT, PAGE_SIZE, VaeEntry};
+use crate::collation::{RANK_BIN, RANK_STR, val64_to_key16};
 use crate::lsm::Manifest;
 use crate::schema::{AttrSchema, Cardinality, SchemaRegistry, UniqueMode, ValueType};
 use crate::storage::{
@@ -16,6 +17,7 @@ pub struct WalDeltaRef<'a> {
     pub word_start: u64,
     pub new_words: &'a [u64],
     pub eav_entries: &'a [EavEntry],
+    pub new_blobs: &'a [BlobManifestEntry],
 }
 
 fn decode_value_type(b: u8) -> Option<ValueType> {
@@ -63,6 +65,24 @@ pub fn encode_wal_payload_into(delta: &WalDeltaRef<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&ent.a.to_le_bytes());
         out.extend_from_slice(&ent.v.to_le_bytes());
         out.push(ent.op);
+    }
+    if !delta.new_blobs.is_empty() {
+        out.extend_from_slice(b"SLWB1");
+        out.extend_from_slice(&(delta.new_blobs.len() as u32).to_le_bytes());
+        for b in delta.new_blobs {
+            out.extend_from_slice(&b.root_hash);
+            out.extend_from_slice(&b.total_len.to_le_bytes());
+            out.push(if b.is_str { 1 } else { 0 });
+            out.extend_from_slice(&b.refcount.to_le_bytes());
+            out.extend_from_slice(&(b.chunks.len() as u32).to_le_bytes());
+            for c in &b.chunks {
+                out.extend_from_slice(&c.hash);
+                out.extend_from_slice(&c.page_id.to_le_bytes());
+                out.extend_from_slice(&c.raw_len.to_le_bytes());
+                out.extend_from_slice(&c.stored_len.to_le_bytes());
+                out.push(c.codec);
+            }
+        }
     }
 }
 
@@ -162,6 +182,7 @@ fn apply_wal_payload(
     store: &mut StrataStore,
     schema: &mut SchemaRegistry,
     manifest: &mut Manifest,
+    max_blob_end_page: &mut u64,
 ) -> Option<()> {
     let mut off = 0usize;
     let read_u32 = |off: &mut usize| -> Option<u32> {
@@ -227,26 +248,103 @@ fn apply_wal_payload(
     }
 
     let eav_cnt = read_u32(&mut off)? as usize;
-    if off + eav_cnt * 21 != payload.len() {
+    if off + eav_cnt * 21 > payload.len() {
         return None;
     }
+    let eav_off = off;
+    off += eav_cnt * 21;
+
+    // Parse optional SLWB1 blob metadata tail before applying EAV/AVE so BlobCatalog is populated.
+    if off != payload.len() {
+        if off + 9 > payload.len() || &payload[off..off + 5] != b"SLWB1" {
+            return None;
+        }
+        off += 5;
+        let nb = read_u32(&mut off)? as usize;
+        for _ in 0..nb {
+            if off + 53 > payload.len() { return None; }
+            let root_hash: [u8; 32] = payload[off..off + 32].try_into().ok()?;
+            off += 32;
+            let total_len = read_u64(&mut off)?;
+            let is_str = payload[off] != 0;
+            off += 1;
+            let refcount = read_u64(&mut off)?;
+            let nc = read_u32(&mut off)? as usize;
+            let mut chunks = Vec::with_capacity(nc);
+            for _ in 0..nc {
+                if off + 49 > payload.len() { return None; }
+                let hash: [u8; 32] = payload[off..off + 32].try_into().ok()?;
+                off += 32;
+                let page_id = read_u64(&mut off)?;
+                let raw_len = read_u32(&mut off)?;
+                let stored_len = read_u32(&mut off)?;
+                let codec = payload[off];
+                off += 1;
+                let frame_len = 13usize + (stored_len as usize) + 32usize;
+                let span = ((frame_len + PAGE_SIZE - 1) / PAGE_SIZE).max(1) as u64;
+                if page_id + span > *max_blob_end_page {
+                    *max_blob_end_page = page_id + span;
+                }
+                let cm = BlobChunkMeta { hash, page_id, raw_len, stored_len, codec };
+                if let Some((_, cnt)) = manifest.blobs.chunk_refs.get_mut(&hash) {
+                    *cnt += 1;
+                } else {
+                    manifest.blobs.chunk_refs.insert(hash, (cm.clone(), 1));
+                }
+                chunks.push(cm);
+            }
+            if let Some(ex) = manifest.blobs.blobs.get_mut(&root_hash) {
+                for cm in &chunks {
+                    if let Some((_, cnt)) = manifest.blobs.chunk_refs.get_mut(&cm.hash) {
+                        if *cnt > 1 { *cnt -= 1; }
+                    }
+                }
+                ex.refcount += refcount;
+            } else {
+                manifest.blobs.blobs.insert(
+                    root_hash,
+                    BlobManifestEntry { root_hash, total_len, is_str, refcount, chunks },
+                );
+            }
+        }
+        if off != payload.len() {
+            return None;
+        }
+    }
+
+    let mut eav_off_cur = eav_off;
     let mut eav_batch = Vec::with_capacity(eav_cnt);
     let mut ave_batch = Vec::with_capacity(eav_cnt);
     let mut vae_batch = Vec::new();
     for _ in 0..eav_cnt {
-        let e = read_u64(&mut off)?;
-        let a = read_u32(&mut off)?;
-        let v = read_u64(&mut off)?;
-        let op = payload[off];
-        off += 1;
+        let e = read_u64(&mut eav_off_cur)?;
+        let a = read_u32(&mut eav_off_cur)?;
+        let v = read_u64(&mut eav_off_cur)?;
+        let op = payload[eav_off_cur];
+        eav_off_cur += 1;
         eav_batch.push(EavEntry { e, a, v, op });
         let sc = schema.get(a);
+        let val = Val64 { raw: v };
         if !sc.noindex {
-            let k16 = val64_to_key16(&store.arena, 0, Val64 { raw: v });
+            let k16 = val64_to_key16(&store.arena, 0, val);
             ave_batch.push(AveEntry { a, key16: k16, e, v, op });
+            if k16.bytes[15] >= 15 && (k16.bytes[0] == RANK_STR || k16.bytes[0] == RANK_BIN) {
+                if let Some(bytes) = strata::canon_key::read_str_or_bin_bytes(&store.arena, 0, val) {
+                    if op == OP_ASSERT {
+                        manifest.long_keys.insert(a, k16.bytes[0], bytes, e, v);
+                    } else if op == OP_RETRACT {
+                        manifest.long_keys.remove(a, k16.bytes[0], &bytes, e);
+                    }
+                }
+            }
+        }
+        if op == OP_RETRACT && val_tag(val) == ValTag::Ref44 && decode_ref44(val).0 == KIND_EXT {
+            if let Some(bref) = read_blob_ref_from_arena(&store.arena, 0, val) {
+                manifest.blobs.dec_ref(&bref.root_hash, false);
+            }
         }
         if sc.is_ref {
-            if let Some(vr) = decode_eid_from_store(store, Val64 { raw: v }) {
+            if let Some(vr) = decode_eid_from_store(store, val) {
                 vae_batch.push(VaeEntry { v_ref: vr, a, e, op });
             }
         }
@@ -279,6 +377,7 @@ pub struct WalReplayState {
     pub last_wal_hash: [u8; 32],
     pub next_eid: u64,
     pub replayed_txs: u64,
+    pub max_blob_end_page: u64,
 }
 
 /// Replay all contiguous valid WAL frames belonging to `wal_epoch` starting at page `wal_start_page`.
@@ -298,6 +397,7 @@ pub fn replay_wal(
     let mut prev_hash = [0u8; 32];
     let mut next_eid = initial_next_eid;
     let mut replayed_txs = 0u64;
+    let mut max_blob_end_page = 0u64;
 
     let mut page0 = [0u8; PAGE_SIZE];
     while cursor < wal_cap_pages {
@@ -337,7 +437,7 @@ pub fn replay_wal(
             break;
         }
         let payload = &buf[WAL_HEADER_SIZE..total_len];
-        if apply_wal_payload(payload, store, schema, manifest).is_none() {
+        if apply_wal_payload(payload, store, schema, manifest, &mut max_blob_end_page).is_none() {
             break;
         }
         cursor += n_pages as u64;
@@ -353,6 +453,7 @@ pub fn replay_wal(
         last_wal_hash: prev_hash,
         next_eid,
         replayed_txs,
+        max_blob_end_page,
     }
 }
 

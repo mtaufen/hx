@@ -1,9 +1,11 @@
 pub mod arena_log;
+pub mod blob;
 pub mod block;
 pub mod collation;
 pub mod column;
 pub mod db;
 pub mod group_commit;
+pub mod long_key;
 pub mod lsm;
 pub mod planner;
 pub mod pull;

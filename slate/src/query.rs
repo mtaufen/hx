@@ -6,10 +6,12 @@ use strata::val64::{
     decode_i48, decode_inline_bytes, decode_ref44, encode_i48, val_tag,
 };
 use crate::arena_log::{export_val_from_db, import_val_to_db};
+use crate::blob::read_blob_ref_from_arena;
 use crate::block::{AveEntry, EavEntry, VaeEntry};
 use crate::collation::{
-    CollationKey16, cmp_val64_exact, max_key16, val64_to_key16, zero_key16,
+    CollationKey16, RANK_STR, cmp_val64_exact, max_key16, val64_to_key16, zero_key16,
 };
+use crate::long_key::LONG_KEY_MIN_LEN;
 use crate::db::{SlateDb, SlateError, SlateSnapshot, TxPrimitive, encode_tx_primitive};
 use crate::lsm::{BlockCache, Manifest, RoaringAttrIndex};
 use crate::planner::{
@@ -135,6 +137,32 @@ impl<'a, S: Storage> DbView<'a, S> {
             }
             _ => None,
         }
+    }
+
+    pub fn read_str_val(&self, raw: u64) -> Option<String> {
+        let v = Val64 { raw };
+        if let Some(bref) = read_blob_ref_from_arena(&self.store.arena, 0, v) {
+            if !bref.is_str {
+                return None;
+            }
+            let bytes = self.manifest.blobs.read_all(self.storage, &bref.root_hash).ok()?;
+            return String::from_utf8(bytes).ok();
+        }
+        let r = StrataRef { slot_base: 0, val: v };
+        let bytes = self.store.read_bytes(r)?;
+        String::from_utf8(bytes).ok()
+    }
+
+    pub fn export_val_full(&self, db_val: Val64, out_store: &mut StrataStore) -> Option<StrataRef> {
+        if let Some(bref) = read_blob_ref_from_arena(&self.store.arena, 0, db_val) {
+            let bytes = self.manifest.blobs.read_all(self.storage, &bref.root_hash).ok()?;
+            if bref.is_str {
+                return out_store.str_bytes(&bytes);
+            } else {
+                return out_store.bin(&bytes);
+            }
+        }
+        export_val_from_db(self.store, db_val, out_store)
     }
 }
 
@@ -566,13 +594,6 @@ fn cmp_db_vs_qv<S: Storage>(
         });
     }
     Ok(cmp_val64_exact(&view.store.arena, 0, va, &ka, 0, cv, &kb))
-}
-
-fn read_db_str(store: &StrataStore, raw: u64) -> Option<String> {
-    let v = Val64 { raw };
-    let r = StrataRef { slot_base: 0, val: v };
-    let bytes = store.read_bytes(r)?;
-    String::from_utf8(bytes).ok()
 }
 
 fn build_initial_relation<S: Storage>(
@@ -1256,10 +1277,29 @@ fn eval_pattern_step<S: Storage>(
         }
         IndexChoice::AveRange => {
             if let (Some(aid), Some(rh)) = (fixed_aid, ave_range) {
-                view.visit_ave_range(aid, &rh.lo_k, &rh.hi_k, |a, _k16, e, v| {
-                    push_match(e, a, v);
-                    true
-                })?;
+                if let Some(ref pref) = rh.prefix_str {
+                    if pref.len() >= LONG_KEY_MIN_LEN && !view.schema.get(aid).noindex {
+                        let hits = view.manifest.long_keys.scan_prefix(
+                            aid,
+                            RANK_STR,
+                            pref.as_bytes(),
+                            usize::MAX,
+                        );
+                        for (e, v, _full_bytes) in hits {
+                            push_match(e, aid, v);
+                        }
+                    } else {
+                        view.visit_ave_range(aid, &rh.lo_k, &rh.hi_k, |a, _k16, e, v| {
+                            push_match(e, a, v);
+                            true
+                        })?;
+                    }
+                } else {
+                    view.visit_ave_range(aid, &rh.lo_k, &rh.hi_k, |a, _k16, e, v| {
+                        push_match(e, a, v);
+                        true
+                    })?;
+                }
             } else if let Some(aid) = fixed_aid {
                 view.visit_ave_attr(aid, |a, _k16, e, v| {
                     push_match(e, a, v);
@@ -1918,13 +1958,13 @@ fn eval_pred_row_cols<S: Storage>(
     match (l_raw, lhs, r_raw, rhs) {
         (Some(a), _, Some(b), _) => match op {
             PredOp::StrStartsWith => {
-                let sa = read_db_str(view.store, a);
-                let sb = read_db_str(view.store, b);
+                let sa = view.read_str_val(a);
+                let sb = view.read_str_val(b);
                 Ok(matches!((sa, sb), (Some(x), Some(y)) if x.starts_with(y.as_str())))
             }
             PredOp::StrContains => {
-                let sa = read_db_str(view.store, a);
-                let sb = read_db_str(view.store, b);
+                let sa = view.read_str_val(a);
+                let sb = view.read_str_val(b);
                 Ok(matches!((sa, sb), (Some(x), Some(y)) if x.contains(y.as_str())))
             }
             _ => {
@@ -1947,14 +1987,14 @@ fn eval_pred_row_cols<S: Storage>(
         (Some(a), _, None, Term::Const(qv)) => match op {
             PredOp::StrStartsWith => {
                 if let QueryVal::Str(pat) = qv {
-                    Ok(read_db_str(view.store, a).map(|s| s.starts_with(pat.as_str())).unwrap_or(false))
+                    Ok(view.read_str_val(a).map(|s| s.starts_with(pat.as_str())).unwrap_or(false))
                 } else {
                     Ok(false)
                 }
             }
             PredOp::StrContains => {
                 if let QueryVal::Str(pat) = qv {
-                    Ok(read_db_str(view.store, a).map(|s| s.contains(pat.as_str())).unwrap_or(false))
+                    Ok(view.read_str_val(a).map(|s| s.contains(pat.as_str())).unwrap_or(false))
                 } else {
                     Ok(false)
                 }
@@ -2275,7 +2315,7 @@ fn export_cached<S: Storage>(
     if let Some(&r) = cache.get(&raw) {
         return Ok(r);
     }
-    let r = export_val_from_db(view.store, v, out_store).ok_or(SlateError::ArenaFull)?;
+    let r = view.export_val_full(v, out_store).ok_or(SlateError::ArenaFull)?;
     cache.insert(raw, r);
     Ok(r)
 }

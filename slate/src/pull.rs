@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use strata::strata::{StrataRef, StrataStore};
 use strata::val64::Val64;
-use crate::arena_log::export_val_from_db;
 use crate::db::{SlateDb, SlateError, SlateSnapshot};
 use crate::lsm::BlockCache;
 use crate::query::DbView;
@@ -150,14 +149,15 @@ pub fn pull_entity_with_view<S: Storage>(
                         let mut elems = Vec::with_capacity(vals.len());
                         for &raw in vals {
                             elems.push(
-                                export_val_from_db(view.store, Val64 { raw }, out_store)
+                                view.export_val_full(Val64 { raw }, out_store)
                                     .ok_or(SlateError::ArenaFull)?,
                             );
                         }
                         let vref = out_store.vec_from_slice(&elems).ok_or(SlateError::ArenaFull)?;
                         pairs.push((name, vref));
                     } else if let Some(&raw) = vals.first() {
-                        let vref = export_val_from_db(view.store, Val64 { raw }, out_store)
+                        let vref = view
+                            .export_val_full(Val64 { raw }, out_store)
                             .ok_or(SlateError::ArenaFull)?;
                         pairs.push((name, vref));
                     }
@@ -173,14 +173,15 @@ pub fn pull_entity_with_view<S: Storage>(
                             let mut elems = Vec::with_capacity(vals.len());
                             for &raw in vals {
                                 elems.push(
-                                    export_val_from_db(view.store, Val64 { raw }, out_store)
+                                    view.export_val_full(Val64 { raw }, out_store)
                                         .ok_or(SlateError::ArenaFull)?,
                                 );
                             }
                             let vref = out_store.vec_from_slice(&elems).ok_or(SlateError::ArenaFull)?;
                             pairs.push((key, vref));
                         } else if let Some(&raw) = vals.first() {
-                            let vref = export_val_from_db(view.store, Val64 { raw }, out_store)
+                            let vref = view
+                                .export_val_full(Val64 { raw }, out_store)
                                 .ok_or(SlateError::ArenaFull)?;
                             pairs.push((key, vref));
                         }

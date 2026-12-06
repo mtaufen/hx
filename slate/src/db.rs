@@ -4,14 +4,20 @@ use strata::hash::blake3_hash;
 use strata::node::{header_kind, header_len, resolve_rel_addr};
 use strata::strata::{StrataRef, StrataStore};
 use strata::val64::{
-    I48_MAX, I48_MIN, KIND_RECORD, Val64, ValTag, decode_i48, decode_ref44, encode_i48, val_tag,
+    I48_MAX, I48_MIN, KIND_EXT, KIND_RECORD, Val64, ValTag, decode_i48, decode_ref44, encode_i48,
+    val_tag,
 };
 use crate::arena_log::{
     decode_arena_checkpoint, decode_arena_chunk, decode_sym_schema, encode_arena_checkpoint,
     encode_arena_chunk, encode_sym_schema, export_val_from_db, vacuum_store_and_scrub,
 };
+use crate::blob::{
+    BLOB_INLINE_THRESHOLD, BlobManifestEntry, BlobRef, alloc_blob_ref_in_store,
+    read_blob_ref_from_arena,
+};
 use crate::block::{AveEntry, EavEntry, OP_ASSERT, OP_RETRACT, PAGE_SIZE, VaeEntry};
-use crate::collation::{CollationKey16, cmp_val64_exact, val64_to_key16};
+use crate::collation::{CollationKey16, RANK_BIN, RANK_STR, cmp_val64_exact, val64_to_key16};
+use crate::long_key::LONG_KEY_MIN_LEN;
 use crate::lsm::{
     ArenaChunkMeta, BlockCache, ColumnarSegmentMeta, Manifest, PageAlloc, RoaringAttrEntry,
     RoaringAttrIndex, TimeEpochMeta, WideChunkMeta, WideGroupSchema, coalesce_extents,
@@ -66,6 +72,7 @@ pub struct SlateDb<S: Storage> {
     pub wal_arena_watermark: usize,
     pub wal_sym_watermark: usize,
     pub pending_wal_schemas: Vec<(u32, AttrSchema)>,
+    pub pending_wal_blobs: Vec<BlobManifestEntry>,
     pub ckpt_arena_watermark: usize,
     pub wal_scratch: Vec<u8>,
     pub telemetry: Arc<AttrTelemetryTable>,
@@ -129,6 +136,7 @@ impl<S: Storage> SlateDb<S> {
                 wal_arena_watermark: 0,
                 wal_sym_watermark: 0,
                 pending_wal_schemas: Vec::new(),
+                pending_wal_blobs: Vec::new(),
                 ckpt_arena_watermark: 0,
                 wal_scratch: Vec::with_capacity(8192),
                 telemetry: Arc::new(AttrTelemetryTable::new()),
@@ -185,6 +193,9 @@ impl<S: Storage> SlateDb<S> {
             &mut manifest,
         );
         sb.next_eid = replay.next_eid;
+        if replay.max_blob_end_page > sb.next_page {
+            sb.next_page = replay.max_blob_end_page;
+        }
         store.freeze();
 
         let live_seq = sb.seq + replay.replayed_txs;
@@ -204,6 +215,7 @@ impl<S: Storage> SlateDb<S> {
             wal_arena_watermark,
             wal_sym_watermark,
             pending_wal_schemas: Vec::new(),
+            pending_wal_blobs: Vec::new(),
             ckpt_arena_watermark,
             wal_scratch: Vec::with_capacity(8192),
             telemetry: Arc::new(AttrTelemetryTable::new()),
@@ -438,6 +450,13 @@ impl<S: Storage> SlateDb<S> {
 
         // Quarantine pages superseded by this checkpoint for 1 checkpoint generation.
         let mut new_quarantine: Vec<(u64, u64)> = Vec::new();
+        let mut blob_secure_wipes: Vec<(u64, u64)> = Vec::new();
+        for (bp, bspan, secure_wipe) in std::mem::take(&mut self.manifest.blobs.quarantine) {
+            new_quarantine.push((bp, bspan));
+            if secure_wipe {
+                blob_secure_wipes.push((bp, bspan));
+            }
+        }
         for p in dead_eav.into_iter().chain(dead_ave).chain(dead_vae) {
             new_quarantine.push((p, 1));
         }
@@ -487,6 +506,13 @@ impl<S: Storage> SlateDb<S> {
         self.storage.write_page(self.superblock.slot_page(), &sb_page)?;
         self.storage.sync()?;
 
+        if !blob_secure_wipes.is_empty() {
+            for (bp, bspan) in blob_secure_wipes {
+                self.storage.secure_wipe_pages(bp, bspan)?;
+            }
+            self.storage.sync()?;
+        }
+
         self.wal_cursor = 0;
         self.wal_seq = 0;
         self.last_wal_hash = [0u8; 32];
@@ -494,6 +520,7 @@ impl<S: Storage> SlateDb<S> {
         self.wal_arena_watermark = self.store.arena.words.len();
         self.wal_sym_watermark = self.store.syms.symbols.len();
         self.pending_wal_schemas.clear();
+        self.pending_wal_blobs.clear();
         Ok(())
     }
 
@@ -558,6 +585,20 @@ impl<S: Storage> SlateDb<S> {
                 }
                 self.manifest.eav.l2.clear();
                 self.manifest.ave.l2.clear();
+                self.manifest.long_keys = crate::long_key::LongKeyIndex::new();
+                for ent in &new_ave {
+                    if ent.key16.bytes[15] >= 15
+                        && (ent.key16.bytes[0] == RANK_STR || ent.key16.bytes[0] == RANK_BIN)
+                    {
+                        if let Some(bytes) = strata::canon_key::read_str_or_bin_bytes(
+                            &self.store.arena,
+                            0,
+                            Val64 { raw: ent.v },
+                        ) {
+                            self.manifest.long_keys.insert(ent.a, ent.key16.bytes[0], bytes, ent.e, ent.v);
+                        }
+                    }
+                }
                 self.manifest.eav.apply_batch(new_eav);
                 self.manifest.ave.apply_batch(new_ave);
                 for p in self.manifest.eav.compact_all(&mut alloc, &mut self.storage, &self.cache, false)? {
@@ -569,6 +610,9 @@ impl<S: Storage> SlateDb<S> {
             }
         }
 
+        for (bp, bspan, _) in std::mem::take(&mut self.manifest.blobs.quarantine) {
+            pages_to_wipe.push((bp, bspan));
+        }
         // Old arena chunks + columnar segments + wide chunks + old manifest + old sym_schema will be wiped after Superblock flip.
         for c in std::mem::take(&mut self.manifest.arena_chunks) {
             pages_to_wipe.push((c.page_id, page_span(c.byte_len as usize)));
@@ -650,6 +694,7 @@ impl<S: Storage> SlateDb<S> {
         self.wal_arena_watermark = self.store.arena.words.len();
         self.wal_sym_watermark = self.store.syms.symbols.len();
         self.pending_wal_schemas.clear();
+        self.pending_wal_blobs.clear();
         Ok(())
     }
 
@@ -750,6 +795,7 @@ impl<S: Storage> SlateDb<S> {
                 return Err(SlateError::Storage(StorageError::ChecksumMismatch));
             }
         }
+        self.manifest.blobs.verify_all(&self.storage)?;
         Ok(())
     }
 
@@ -1088,7 +1134,7 @@ impl<S: Storage> SlateDb<S> {
             }
             self.manifest.wide_chunks = retained_wc;
 
-            if eav_drop_only && self.roaring.is_empty() {
+            if eav_drop_only && self.roaring.is_empty() && self.manifest.blobs.is_empty() {
                 for p in self.manifest.eav.drop_blocks_strictly_inside(&self.cache, lo_e, hi_e) {
                     self.manifest.quarantine_extents.push((p, 1));
                 }
@@ -1373,9 +1419,230 @@ impl<S: Storage> SlateDb<S> {
                 }
             }
         }
+        for ent in &ave {
+            if ent.key16.bytes[15] >= 15
+                && (ent.key16.bytes[0] == RANK_STR || ent.key16.bytes[0] == RANK_BIN)
+            {
+                if let Some(bytes) = strata::canon_key::read_str_or_bin_bytes(
+                    &self.store.arena,
+                    0,
+                    Val64 { raw: ent.v },
+                ) {
+                    if ent.op == OP_ASSERT {
+                        self.manifest.long_keys.insert(ent.a, ent.key16.bytes[0], bytes, ent.e, ent.v);
+                    } else if ent.op == OP_RETRACT {
+                        self.manifest.long_keys.remove(ent.a, ent.key16.bytes[0], &bytes, ent.e);
+                    }
+                }
+            }
+        }
+        for ent in &eav {
+            if ent.op == OP_RETRACT {
+                let v = Val64 { raw: ent.v };
+                if val_tag(v) == ValTag::Ref44 && decode_ref44(v).0 == KIND_EXT {
+                    if let Some(bref) = read_blob_ref_from_arena(&self.store.arena, 0, v) {
+                        self.manifest.blobs.dec_ref(&bref.root_hash, false);
+                    }
+                }
+            }
+        }
         self.manifest.eav.apply_batch(eav);
         self.manifest.ave.apply_batch(ave);
         self.manifest.vae.apply_batch(vae);
+    }
+
+    // ========================================================================
+    // M6.1 & M6.2: Out-of-Line CAS Blob Extent Store & Long-Key Prefix Index
+    // ========================================================================
+
+    /// Stream an arbitrary `Read` source directly into 256 KiB BLAKE3-verified CAS chunks
+    /// on `storage` (bypassing `StrataArena` and `BlockCache`) and return a compact `BlobRef`.
+    pub fn put_blob_stream<R: std::io::Read>(
+        &mut self,
+        reader: &mut R,
+        is_str: bool,
+    ) -> Result<BlobRef, SlateError> {
+        let min_data = self.superblock.first_data_page();
+        let mut alloc = PageAlloc::new(self.superblock.next_page, min_data, Vec::new());
+        let bref = self
+            .manifest
+            .blobs
+            .put_stream(reader, is_str, &mut alloc, &mut self.storage)?;
+        self.superblock.next_page = alloc.next_page;
+        if let Some(entry) = self.manifest.blobs.blobs.get(&bref.root_hash) {
+            self.pending_wal_blobs.push(entry.clone());
+        }
+        Ok(bref)
+    }
+
+    /// Stream a multi-MB payload directly into `storage` and commit the single 80-byte
+    /// `BlobRef` datom for `(eid, attr)` cleanly in the WAL/Manifest.
+    pub fn put_blob_datom<R: std::io::Read>(
+        &mut self,
+        eid: u64,
+        attr: &str,
+        reader: &mut R,
+        is_str: bool,
+    ) -> Result<crate::tx::TxReport, SlateError> {
+        let aid = ensure_attr_id(&mut self.store, attr)?;
+        let sc = self.schema.get(aid);
+        let bref = self.put_blob_stream(reader, is_str)?;
+        let db_val = alloc_blob_ref_in_store(&mut self.store, &bref).ok_or(SlateError::ArenaFull)?;
+        let k16 = val64_to_key16(&self.store.arena, 0, db_val);
+
+        let mut eav_batch = Vec::new();
+        let mut ave_batch = Vec::new();
+        let mut retracted = 0usize;
+        if sc.cardinality == crate::schema::Cardinality::One {
+            let existing = self.scan_eav(eid, Some(aid))?;
+            for old in existing {
+                let pk16 = val64_to_key16(&self.store.arena, 0, Val64 { raw: old.v });
+                eav_batch.push(EavEntry { e: eid, a: aid, v: old.v, op: OP_RETRACT });
+                if !sc.noindex {
+                    ave_batch.push(AveEntry { a: aid, key16: pk16, e: eid, v: old.v, op: OP_RETRACT });
+                }
+                retracted += 1;
+            }
+        }
+        eav_batch.push(EavEntry { e: eid, a: aid, v: db_val.raw, op: OP_ASSERT });
+        if !sc.noindex {
+            ave_batch.push(AveEntry { a: aid, key16: k16, e: eid, v: db_val.raw, op: OP_ASSERT });
+        }
+        let wal_eav = eav_batch.clone();
+        self.stage_entries(eav_batch, ave_batch, Vec::new());
+        self.commit_wal_or_checkpoint(&wal_eav)?;
+        Ok(crate::tx::TxReport {
+            tempids: HashMap::new(),
+            datoms_asserted: 1,
+            datoms_retracted: retracted,
+            commit_seq: self.live_seq,
+            scrubbed: false,
+        })
+    }
+
+    /// Byte-range read of a `BlobRef` (or inline/arena string/bin) attribute for `(eid, attr)`,
+    /// fetching and BLAKE3-verifying ONLY overlapping 256 KiB chunks directly from `storage`.
+    pub fn get_blob_range(
+        &self,
+        eid: u64,
+        attr: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, SlateError> {
+        let Some(aid) = self.attr_id(attr) else {
+            return Ok(Vec::new());
+        };
+        let ents = self.scan_eav(eid, Some(aid))?;
+        let Some(ent) = ents.first() else {
+            return Ok(Vec::new());
+        };
+        let v = Val64 { raw: ent.v };
+        if let Some(bref) = read_blob_ref_from_arena(&self.store.arena, 0, v) {
+            return Ok(self
+                .manifest
+                .blobs
+                .read_range(&self.storage, &bref.root_hash, offset, len)?);
+        }
+        if let Some(bytes) = strata::canon_key::read_str_or_bin_bytes(&self.store.arena, 0, v) {
+            let off_us = offset as usize;
+            if off_us >= bytes.len() || len == 0 {
+                return Ok(Vec::new());
+            }
+            let end = off_us.saturating_add(len).min(bytes.len());
+            return Ok(bytes[off_us..end].to_vec());
+        }
+        Ok(Vec::new())
+    }
+
+    /// Read full bytes of a `Val64` if it is an out-of-line `BlobRef`.
+    pub fn read_blob_val(&self, val: Val64) -> Result<Option<(bool, Vec<u8>)>, SlateError> {
+        if let Some(bref) = read_blob_ref_from_arena(&self.store.arena, 0, val) {
+            let bytes = self.manifest.blobs.read_all(&self.storage, &bref.root_hash)?;
+            return Ok(Some((bref.is_str, bytes)));
+        }
+        Ok(None)
+    }
+
+    /// Encode UTF-8 string bytes into the DB, automatically tiering payloads `> 4096` bytes
+    /// into the out-of-line CAS Blob Store.
+    pub(crate) fn encode_str_bytes_tiering(&mut self, bytes: &[u8]) -> Result<Val64, SlateError> {
+        if bytes.len() > BLOB_INLINE_THRESHOLD {
+            let mut cursor = std::io::Cursor::new(bytes);
+            let bref = self.put_blob_stream(&mut cursor, true)?;
+            return alloc_blob_ref_in_store(&mut self.store, &bref).ok_or(SlateError::ArenaFull);
+        }
+        encode_str_bytes_to_db(&mut self.store, bytes)
+    }
+
+    /// Encode raw binary bytes into the DB, automatically tiering payloads `> 4096` bytes
+    /// into the out-of-line CAS Blob Store.
+    pub(crate) fn encode_bin_bytes_tiering(&mut self, bytes: &[u8]) -> Result<Val64, SlateError> {
+        if bytes.len() > BLOB_INLINE_THRESHOLD {
+            let mut cursor = std::io::Cursor::new(bytes);
+            let bref = self.put_blob_stream(&mut cursor, false)?;
+            return alloc_blob_ref_in_store(&mut self.store, &bref).ok_or(SlateError::ArenaFull);
+        }
+        encode_bin_bytes_to_db(&mut self.store, bytes)
+    }
+
+    /// Exact `O(log N + K)` lexicographical prefix listing for indexed string attributes.
+    /// Routes `prefix.len() >= 15` through `LongKeyIndex` (`SLLPK1`) to eliminate 14-byte
+    /// `CollationKey16` prefix collisions over deep paths/URLs.
+    pub fn list_prefix(
+        &self,
+        attr: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<(u64, String)>, SlateError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(aid) = self.attr_id(attr) else {
+            return Ok(Vec::new());
+        };
+        let pbytes = prefix.as_bytes();
+        if pbytes.len() >= LONG_KEY_MIN_LEN {
+            let hits = self
+                .manifest
+                .long_keys
+                .scan_prefix(aid, RANK_STR, pbytes, limit);
+            let mut out = Vec::with_capacity(hits.len());
+            for (eid, _vraw, full_bytes) in hits {
+                if let Ok(s) = String::from_utf8(full_bytes) {
+                    out.push((eid, s));
+                }
+            }
+            return Ok(out);
+        }
+
+        let lo_k = crate::collation::encode_bytes_key16(RANK_STR, pbytes);
+        let mut hi_k = crate::collation::CollationKey16 { bytes: [0xFFu8; 16] };
+        hi_k.bytes[0] = RANK_STR;
+        let copy_len = pbytes.len().min(14);
+        if copy_len > 0 {
+            hi_k.bytes[1..1 + copy_len].copy_from_slice(&pbytes[..copy_len]);
+        }
+        let entries = self.scan_ave_range(aid, &lo_k, &hi_k)?;
+        let mut matched: Vec<(String, u64)> = Vec::new();
+        for ent in entries {
+            let v = Val64 { raw: ent.v };
+            if let Some(sbytes) = strata::canon_key::read_str_or_bin_bytes(&self.store.arena, 0, v) {
+                if sbytes.starts_with(pbytes) {
+                    if let Ok(s) = String::from_utf8(sbytes) {
+                        matched.push((s, ent.e));
+                    }
+                }
+            } else if let Some((true, bbytes)) = self.read_blob_val(v)? {
+                if bbytes.starts_with(pbytes) {
+                    if let Ok(s) = String::from_utf8(bbytes) {
+                        matched.push((s, ent.e));
+                    }
+                }
+            }
+        }
+        matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        matched.truncate(limit);
+        Ok(matched.into_iter().map(|(s, e)| (e, s)).collect())
     }
 }
 

@@ -3,8 +3,9 @@ use strata::hash::blake3_hash;
 use strata::node::rebase_val64;
 use strata::shape::{ShapeCache, SymbolTable};
 use strata::strata::{StrataRef, StrataStore};
-use strata::val64::{Val64, ValTag, val_tag};
+use strata::val64::{KIND_EXT, Val64, ValTag, decode_ref44, val_tag};
 use strata::wire::canonical_clone_val;
+use crate::blob::{alloc_blob_ref_in_store, read_blob_ref_from_arena};
 use crate::schema::SchemaRegistry;
 use crate::storage::{Storage, StorageError};
 
@@ -29,6 +30,11 @@ pub fn import_val_to_db(
         }
         ValTag::Tombstone | ValTag::Invalid => None,
         ValTag::Ref44 => {
+            if decode_ref44(src_ref.val).0 == KIND_EXT {
+                if let Some(bref) = read_blob_ref_from_arena(&src_store.arena, src_ref.slot_base, src_ref.val) {
+                    return alloc_blob_ref_in_store(dst_store, &bref);
+                }
+            }
             let (base, cloned) = canonical_clone_val(
                 &src_store.arena,
                 &src_store.syms,
@@ -67,6 +73,13 @@ pub fn export_val_from_db(
         }),
         ValTag::Tombstone | ValTag::Invalid => None,
         ValTag::Ref44 => {
+            if decode_ref44(db_val).0 == KIND_EXT {
+                if let Some(bref) = read_blob_ref_from_arena(&db_store.arena, 0, db_val) {
+                    if let Some(v) = alloc_blob_ref_in_store(out_store, &bref) {
+                        return Some(StrataRef { slot_base: 0, val: v });
+                    }
+                }
+            }
             let (base, cloned) = canonical_clone_val(
                 &db_store.arena,
                 &db_store.syms,
@@ -249,20 +262,28 @@ pub fn vacuum_store_and_scrub(
             remap.push((raw, new_raw));
             continue;
         }
-        let (base, cloned) = canonical_clone_val(
-            &old_store.arena,
-            &old_store.syms,
-            &mut new_store.arena,
-            &mut new_store.syms,
-            &mut new_store.shapes,
-            0,
-            v,
-            0,
-        )?;
-        let new_val = if val_tag(cloned) == ValTag::Ref44 {
-            rebase_val64(cloned, base, 0, new_store.arena.len(), false)?
+        let new_val = if decode_ref44(v).0 == KIND_EXT {
+            if let Some(bref) = read_blob_ref_from_arena(&old_store.arena, 0, v) {
+                alloc_blob_ref_in_store(&mut new_store, &bref)?
+            } else {
+                continue;
+            }
         } else {
-            cloned
+            let (base, cloned) = canonical_clone_val(
+                &old_store.arena,
+                &old_store.syms,
+                &mut new_store.arena,
+                &mut new_store.syms,
+                &mut new_store.shapes,
+                0,
+                v,
+                0,
+            )?;
+            if val_tag(cloned) == ValTag::Ref44 {
+                rebase_val64(cloned, base, 0, new_store.arena.len(), false)?
+            } else {
+                cloned
+            }
         };
         seen.insert(raw, new_val.raw);
         remap.push((raw, new_val.raw));

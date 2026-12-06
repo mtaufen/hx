@@ -469,6 +469,32 @@ pub fn val64_to_key16(arena: &Arena, slot_base: usize, val: Val64) -> (k: Collat
                         zero_key16(RANK_RECORD)
                     } else if hkind == KIND_VARIANT {
                         zero_key16(RANK_VARIANT)
+                    } else if hkind == KIND_EXT && hlen == 9u64 && arena.len() > 9usize && addr < arena.len() - 9usize {
+                        let w0 = arena.read_word(addr + 1);
+                        if (w0 & 0xFFFF_FFFF_FFFF_FFFEu64) == 0x534C_424C_4F42_0000u64 {
+                            let w7 = arena.read_word(addr + 8);
+                            let w8 = arena.read_word(addr + 9);
+                            let mut kb = [0u8; 16];
+                            let mut bi: usize = 0usize;
+                            while bi < 8usize
+                                invariant
+                                    0 <= bi <= 8,
+                                decreases 8 - bi,
+                            {
+                                let b0 = (w7 >> ((bi as u64) * 8u64)) & 0xFFu64;
+                                let b1 = (w8 >> ((bi as u64) * 8u64)) & 0xFFu64;
+                                proof {
+                                    assert(b0 <= 0xFFu64) by (bit_vector) requires b0 == ((w7 >> ((bi as u64) * 8u64)) & 0xFFu64);
+                                    assert(b1 <= 0xFFu64) by (bit_vector) requires b1 == ((w8 >> ((bi as u64) * 8u64)) & 0xFFu64);
+                                }
+                                kb[bi] = b0 as u8;
+                                kb[8 + bi] = b1 as u8;
+                                bi = bi + 1;
+                            }
+                            CollationKey16 { bytes: kb }
+                        } else {
+                            zero_key16(RANK_OTHER)
+                        }
                     } else {
                         let _ = kind;
                         zero_key16(RANK_OTHER)
@@ -581,7 +607,64 @@ pub fn cmp_val64_exact(
             (Some(sa), Some(sb)) => return cmp_u8_slices(sa.as_slice(), sb.as_slice()),
             (None, Some(_)) => return -1,
             (Some(_), None) => return 1,
-            (None, None) => return 0,
+            (None, None) => {
+                if va.raw == vb.raw {
+                    return 0;
+                }
+                match (val_tag(va), val_tag(vb)) {
+                    (ValTag::Ref44, ValTag::Ref44) => {
+                        let (ka_kind, rela) = decode_ref44(va);
+                        let (kb_kind, relb) = decode_ref44(vb);
+                        if ka_kind == KIND_EXT
+                            && kb_kind == KIND_EXT
+                            && slot_a < arena.len()
+                            && slot_b < arena.len()
+                        {
+                            let addra_opt = resolve_rel_addr(slot_a, rela, arena.len(), false);
+                            let addrb_opt = resolve_rel_addr(slot_b, relb, arena.len(), false);
+                            match (addra_opt, addrb_opt) {
+                                (Some(aa), Some(ab)) => {
+                                    let alen = arena.len();
+                                    if alen > 9usize
+                                        && aa < alen - 9usize
+                                        && ab < alen - 9usize
+                                        && header_kind(arena.read_word(aa)) == KIND_EXT
+                                        && header_len(arena.read_word(aa)) == 9u64
+                                        && header_kind(arena.read_word(ab)) == KIND_EXT
+                                        && header_len(arena.read_word(ab)) == 9u64
+                                    {
+                                        let mut wi: usize = 1usize;
+                                        while wi <= 7usize
+                                            invariant
+                                                arena.wf(),
+                                                1 <= wi <= 8,
+                                                aa + 9usize < arena.words@.len(),
+                                                ab + 9usize < arena.words@.len(),
+                                                aa < usize::MAX - 9usize,
+                                                ab < usize::MAX - 9usize,
+                                            decreases 8 - wi,
+                                        {
+                                            let wa = arena.read_word(aa + wi);
+                                            let wb = arena.read_word(ab + wi);
+                                            if wa < wb {
+                                                return -1;
+                                            }
+                                            if wa > wb {
+                                                return 1;
+                                            }
+                                            wi = wi + 1;
+                                        }
+                                        return 0;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return if va.raw < vb.raw { -1 } else { 1 };
+            }
         }
     }
     if rank == RANK_NUMBER {

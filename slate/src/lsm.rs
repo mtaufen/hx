@@ -10,6 +10,8 @@ use crate::block::{
 use crate::collation::{CollationKey16, cmp_key16};
 use crate::column::{decode_column_u64, encode_best_u64};
 use crate::roaring::RoaringBitmap;
+use crate::blob::BlobCatalog;
+use crate::long_key::LongKeyIndex;
 use crate::sketch::{AttrSketch, EquiDepthHist, HLL_M, HLL_MAX_RHO, HyperLogLog64, MAX_HIST_BUCKETS};
 use crate::storage::{Storage, StorageError};
 
@@ -2605,6 +2607,8 @@ pub struct Manifest {
     pub wide_groups: Vec<WideGroupSchema>,
     pub wide_chunks: Vec<WideChunkMeta>,
     pub sketches: BTreeMap<u32, AttrSketch>,
+    pub blobs: BlobCatalog,
+    pub long_keys: LongKeyIndex,
 }
 
 fn push_bloom(out: &mut Vec<u8>, b: Option<BlockBloom>) {
@@ -2877,6 +2881,20 @@ impl Manifest {
                 out.extend_from_slice(&sk.hist_v.total_rows.to_le_bytes());
             }
         }
+        // M6.1 tail: CAS Blob Catalog (`SLBLB1` magic guard)
+        if !self.blobs.is_empty() {
+            let bbytes = self.blobs.encode_bytes();
+            out.extend_from_slice(b"SLBLB1");
+            out.extend_from_slice(&(bbytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bbytes);
+        }
+        // M6.2 tail: Front-compressed Long-Key AVE Prefix Index (`SLLPK1` magic guard)
+        if !self.long_keys.is_empty() {
+            let lbytes = self.long_keys.encode_bytes();
+            out.extend_from_slice(b"SLLPK1");
+            out.extend_from_slice(&(lbytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&lbytes);
+        }
         // Append 32-byte BLAKE3 checksum
         let digest = strata::hash::blake3_hash(&out);
         out.extend_from_slice(&digest);
@@ -3117,6 +3135,24 @@ impl Manifest {
                         },
                     );
                 }
+            }
+            if off + 6 <= payload.len() && &payload[off..off + 6] == b"SLBLB1" {
+                off += 6;
+                let blen = read_u32(&mut off)? as usize;
+                if off + blen > payload.len() {
+                    return None;
+                }
+                m.blobs = BlobCatalog::decode_bytes(&payload[off..off + blen])?;
+                off += blen;
+            }
+            if off + 6 <= payload.len() && &payload[off..off + 6] == b"SLLPK1" {
+                off += 6;
+                let llen = read_u32(&mut off)? as usize;
+                if off + llen > payload.len() {
+                    return None;
+                }
+                m.long_keys = LongKeyIndex::decode_bytes(&payload[off..off + llen])?;
+                off += llen;
             }
         }
 
