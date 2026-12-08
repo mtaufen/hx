@@ -1,9 +1,15 @@
 pub mod term;
+pub mod proof;
+#[cfg(not(verus_only))]
+pub mod dialect;
+#[cfg(not(verus_only))]
+pub mod store;
 
-pub use term::{
-    MAX_TERM_DEPTH, TermId, TermNode, TermPool,
-    DIALECT_ARITH, DIALECT_CORE, DIALECT_TREE,
-    OP_ARITH_ADD, OP_ARITH_CONST, OP_ARITH_MUL, OP_ARITH_SUB,
-    OP_CORE_APP, OP_CORE_LAM, OP_CORE_LET,
-    OP_TREE_APP, OP_TREE_FORK, OP_TREE_LEAF, OP_TREE_STEM,
+pub use proof::{
+    AxiomRule, ProofError, ProofPool, ProofStep, RuleBook, DIALECT_ARITH, DIALECT_CORE,
+    DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG,
+    OP_ARITH_SUB, OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET, OP_CORE_PAIR, OP_CORE_SND,
+    OP_TREE_APP, OP_TREE_LEAF,
 };
+pub use term::{MAX_TERM_DEPTH, TermNode, TermPool};
+

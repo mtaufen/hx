@@ -1,0 +1,881 @@
+use std::collections::HashMap;
+use strata::hash::Digest32;
+use strata::strata::{StrataRef, StrataStore};
+use strata::wire::{WireBudget, WireError};
+
+use crate::proof::{
+    AxiomRule, ProofPool, ProofStep, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_TREE,
+    OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB,
+    OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET, OP_CORE_PAIR, OP_CORE_SND,
+    OP_TREE_APP, OP_TREE_LEAF,
+};
+use crate::term::{TermNode, TermPool, MAX_TERM_DEPTH};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum InternKey {
+    ConstI64(i64),
+    ConstSym(u32),
+    BVar(u32),
+    Meta(u32),
+    Op {
+        dialect: u32,
+        op: u32,
+        bind_mask: u32,
+        children: Vec<u32>,
+    },
+}
+
+/// Hash-consed ergonomic DAG builder over a verified `TermPool`.
+pub struct TermBuilder {
+    pub pool: TermPool,
+    intern: HashMap<InternKey, u32>,
+}
+
+impl Default for TermBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TermBuilder {
+    pub fn new() -> Self {
+        Self {
+            pool: TermPool::new(),
+            intern: HashMap::new(),
+        }
+    }
+
+    pub fn into_pool(self) -> TermPool {
+        self.pool
+    }
+
+    fn intern_leaf(&mut self, key: InternKey, node: TermNode) -> u32 {
+        if let Some(&id) = self.intern.get(&key) {
+            return id;
+        }
+        let id = self.pool.push_leaf(node).expect("TermPool leaf capacity exceeded");
+        self.intern.insert(key, id);
+        id
+    }
+
+    pub fn i64(&mut self, val: i64) -> u32 {
+        self.intern_leaf(InternKey::ConstI64(val), TermNode::ConstI64 { val })
+    }
+
+    pub fn sym(&mut self, sym: u32) -> u32 {
+        self.intern_leaf(InternKey::ConstSym(sym), TermNode::ConstSym { sym })
+    }
+
+    pub fn bvar(&mut self, idx: u32) -> u32 {
+        self.intern_leaf(InternKey::BVar(idx), TermNode::BVar { idx })
+    }
+
+    pub fn meta(&mut self, id: u32) -> u32 {
+        self.intern_leaf(InternKey::Meta(id), TermNode::Meta { id })
+    }
+
+    pub fn op(&mut self, dialect: u32, op: u32, bind_mask: u32, children: &[u32]) -> u32 {
+        let key = InternKey::Op {
+            dialect,
+            op,
+            bind_mask,
+            children: children.to_vec(),
+        };
+        if let Some(&id) = self.intern.get(&key) {
+            return id;
+        }
+        let id = self
+            .pool
+            .push_op(dialect, op, bind_mask, children)
+            .expect("TermPool op capacity exceeded");
+        self.intern.insert(key, id);
+        id
+    }
+
+    // ---- Core Dialect Builders ----
+
+    pub fn lam(&mut self, body: u32) -> u32 {
+        self.op(DIALECT_CORE, OP_CORE_LAM, 1, &[body])
+    }
+
+    pub fn app(&mut self, fun: u32, arg: u32) -> u32 {
+        self.op(DIALECT_CORE, OP_CORE_APP, 0, &[fun, arg])
+    }
+
+    pub fn let_in(&mut self, val: u32, body: u32) -> u32 {
+        self.op(DIALECT_CORE, OP_CORE_LET, 2, &[val, body])
+    }
+
+    pub fn pair(&mut self, fst: u32, snd: u32) -> u32 {
+        self.op(DIALECT_CORE, OP_CORE_PAIR, 0, &[fst, snd])
+    }
+
+    pub fn fst(&mut self, p: u32) -> u32 {
+        self.op(DIALECT_CORE, OP_CORE_FST, 0, &[p])
+    }
+
+    pub fn snd(&mut self, p: u32) -> u32 {
+        self.op(DIALECT_CORE, OP_CORE_SND, 0, &[p])
+    }
+
+    // ---- Arith Dialect Builders ----
+
+    pub fn add(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_ARITH, OP_ARITH_ADD, 0, &[a, b])
+    }
+
+    pub fn sub(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_ARITH, OP_ARITH_SUB, 0, &[a, b])
+    }
+
+    pub fn mul(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_ARITH, OP_ARITH_MUL, 0, &[a, b])
+    }
+
+    pub fn neg(&mut self, a: u32) -> u32 {
+        self.op(DIALECT_ARITH, OP_ARITH_NEG, 0, &[a])
+    }
+
+    pub fn eq(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_ARITH, OP_ARITH_EQ, 0, &[a, b])
+    }
+
+    pub fn lt(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_ARITH, OP_ARITH_LT, 0, &[a, b])
+    }
+
+    // ---- Tree Calculus (Δ) Dialect Builders ----
+
+    pub fn delta(&mut self) -> u32 {
+        self.op(DIALECT_TREE, OP_TREE_LEAF, 0, &[])
+    }
+
+    pub fn tapp(&mut self, f: u32, x: u32) -> u32 {
+        self.op(DIALECT_TREE, OP_TREE_APP, 0, &[f, x])
+    }
+
+    /// Combinator K = Δ Δ
+    pub fn tree_k(&mut self) -> u32 {
+        let d = self.delta();
+        self.tapp(d, d)
+    }
+
+    /// Combinator I = Δ (Δ Δ) (Δ Δ)
+    pub fn tree_i(&mut self) -> u32 {
+        let d = self.delta();
+        let k = self.tapp(d, d);
+        let dk = self.tapp(d, k);
+        self.tapp(dk, k)
+    }
+}
+
+/// Ergonomic builder for `ProofPool`.
+pub struct ProofBuilder {
+    pub proofs: ProofPool,
+}
+
+impl Default for ProofBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProofBuilder {
+    pub fn new() -> Self {
+        Self {
+            proofs: ProofPool {
+                steps: Vec::new(),
+                sub_steps: Vec::new(),
+                env_args: Vec::new(),
+            },
+        }
+    }
+
+    pub fn into_pool(self) -> ProofPool {
+        self.proofs
+    }
+
+    fn push(&mut self, step: ProofStep) -> u32 {
+        let id = self.proofs.steps.len() as u32;
+        self.proofs.steps.push(step);
+        id
+    }
+
+    pub fn refl(&mut self, term: u32) -> u32 {
+        self.push(ProofStep::Refl { term })
+    }
+
+    pub fn symm(&mut self, sub: u32) -> u32 {
+        self.push(ProofStep::Symm { sub })
+    }
+
+    pub fn trans(&mut self, left: u32, right: u32) -> u32 {
+        self.push(ProofStep::Trans { left, right })
+    }
+
+    pub fn cong(
+        &mut self,
+        dialect: u32,
+        op: u32,
+        bind_mask: u32,
+        sub_steps: &[u32],
+        lhs_op: u32,
+        rhs_op: u32,
+    ) -> u32 {
+        let steps_start = self.proofs.sub_steps.len() as u32;
+        let steps_len = sub_steps.len() as u32;
+        self.proofs.sub_steps.extend_from_slice(sub_steps);
+        self.push(ProofStep::Cong {
+            dialect,
+            op,
+            bind_mask,
+            steps_start,
+            steps_len,
+            lhs_op,
+            rhs_op,
+        })
+    }
+
+    pub fn axiom_inst(
+        &mut self,
+        rule_id: u32,
+        env: &[(u32, u32)],
+        lhs_id: u32,
+        rhs_id: u32,
+    ) -> u32 {
+        let env_start = self.proofs.env_args.len() as u32;
+        let env_len = env.len() as u32;
+        self.proofs.env_args.extend_from_slice(env);
+        self.push(ProofStep::AxiomInst {
+            rule_id,
+            env_start,
+            env_len,
+            lhs_id,
+            rhs_id,
+        })
+    }
+
+    pub fn beta_reduce(&mut self, lam_app: u32, out_id: u32) -> u32 {
+        self.push(ProofStep::BetaReduce { lam_app, out_id })
+    }
+
+    pub fn const_fold(&mut self, lhs_id: u32, rhs_id: u32) -> u32 {
+        self.push(ProofStep::ConstFold { lhs_id, rhs_id })
+    }
+
+    pub fn tree_reduce(&mut self, lhs_id: u32, rhs_id: u32) -> u32 {
+        self.push(ProofStep::TreeReduce { lhs_id, rhs_id })
+    }
+}
+
+/// Starter rule IDs for `build_starter_rulebook()`.
+pub const RULE_ADD_COMM: u32 = 0;
+pub const RULE_ADD_ZERO_R: u32 = 1;
+pub const RULE_ADD_ASSOC: u32 = 2;
+pub const RULE_MUL_COMM: u32 = 3;
+pub const RULE_MUL_ZERO_R: u32 = 4;
+pub const RULE_MUL_ONE_R: u32 = 5;
+pub const RULE_SUB_SELF: u32 = 6;
+pub const RULE_FST_PAIR: u32 = 7;
+pub const RULE_SND_PAIR: u32 = 8;
+
+/// Builds a starter equational `RuleBook` for `core` + `arith`.
+pub fn build_starter_rulebook() -> RuleBook {
+    let mut b = TermBuilder::new();
+    let x = b.meta(0);
+    let y = b.meta(1);
+    let z = b.meta(2);
+    let zero = b.i64(0);
+    let one = b.i64(1);
+
+    let mut rules = Vec::new();
+
+    // 0: x + y = y + x
+    let xy = b.add(x, y);
+    let yx = b.add(y, x);
+    rules.push(AxiomRule { lhs: xy, rhs: yx });
+
+    // 1: x + 0 = x
+    let x0 = b.add(x, zero);
+    rules.push(AxiomRule { lhs: x0, rhs: x });
+
+    // 2: (x + y) + z = x + (y + z)
+    let x_y_z = b.add(xy, z);
+    let yz = b.add(y, z);
+    let x_yz = b.add(x, yz);
+    rules.push(AxiomRule { lhs: x_y_z, rhs: x_yz });
+
+    // 3: x * y = y * x
+    let mxy = b.mul(x, y);
+    let myx = b.mul(y, x);
+    rules.push(AxiomRule { lhs: mxy, rhs: myx });
+
+    // 4: x * 0 = 0
+    let mx0 = b.mul(x, zero);
+    rules.push(AxiomRule { lhs: mx0, rhs: zero });
+
+    // 5: x * 1 = x
+    let mx1 = b.mul(x, one);
+    rules.push(AxiomRule { lhs: mx1, rhs: x });
+
+    // 6: x - x = 0
+    let sxx = b.sub(x, x);
+    rules.push(AxiomRule { lhs: sxx, rhs: zero });
+
+    // 7: fst(pair(x, y)) = x
+    let pxy = b.pair(x, y);
+    let fpxy = b.fst(pxy);
+    rules.push(AxiomRule { lhs: fpxy, rhs: x });
+
+    // 8: snd(pair(x, y)) = y
+    let spxy = b.snd(pxy);
+    rules.push(AxiomRule { lhs: spxy, rhs: y });
+
+    RuleBook {
+        pats: b.into_pool(),
+        rules,
+    }
+}
+
+/// Evaluates constant arithmetic expressions in `pool` bottom-up, emitting a `ProofPool`
+/// derivation `(id ≡ normalized_id)` verified by `verify_proof`.
+pub fn eval_arith_with_proof(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+) -> (u32, u32) {
+    match pool.nodes[id as usize] {
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_ARITH && bind_mask == 0 => {
+            let children: Vec<u32> = (0..args_len)
+                .map(|k| pool.args[(args_start as usize) + (k as usize)])
+                .collect();
+            let mut norm_children = Vec::with_capacity(children.len());
+            let mut child_proofs = Vec::with_capacity(children.len());
+            let mut any_changed = false;
+            for &c in &children {
+                let (nc, cp) = eval_arith_with_proof(pool, pb, c);
+                if nc != c {
+                    any_changed = true;
+                }
+                norm_children.push(nc);
+                child_proofs.push(cp);
+            }
+            let cur_id = if any_changed {
+                let new_op = pool
+                    .push_op(dialect, op, bind_mask, &norm_children)
+                    .expect("TermPool push_op failed");
+                let cong_p = pb.cong(dialect, op, bind_mask, &child_proofs, id, new_op);
+                (new_op, cong_p)
+            } else {
+                (id, pb.refl(id))
+            };
+            let (cur, cur_p) = cur_id;
+            if op == OP_ARITH_NEG && norm_children.len() == 1 {
+                if let TermNode::ConstI64 { val } = pool.nodes[norm_children[0] as usize] {
+                    if let Some(neg) = val.checked_neg() {
+                        let out = pool.push_leaf(TermNode::ConstI64 { val: neg }).unwrap();
+                        let fp = pb.const_fold(cur, out);
+                        return (out, pb.trans(cur_p, fp));
+                    }
+                }
+            } else if norm_children.len() == 2 {
+                if let (TermNode::ConstI64 { val: av }, TermNode::ConstI64 { val: bv }) = (
+                    pool.nodes[norm_children[0] as usize],
+                    pool.nodes[norm_children[1] as usize],
+                ) {
+                    let folded = match op {
+                        OP_ARITH_ADD => av.checked_add(bv),
+                        OP_ARITH_SUB => av.checked_sub(bv),
+                        OP_ARITH_MUL => av.checked_mul(bv),
+                        OP_ARITH_EQ => Some(if av == bv { 1 } else { 0 }),
+                        OP_ARITH_LT => Some(if av < bv { 1 } else { 0 }),
+                        _ => None,
+                    };
+                    if let Some(v) = folded {
+                        let out = pool.push_leaf(TermNode::ConstI64 { val: v }).unwrap();
+                        let fp = pb.const_fold(cur, out);
+                        return (out, pb.trans(cur_p, fp));
+                    }
+                }
+            }
+            (cur, cur_p)
+        }
+        _ => (id, pb.refl(id)),
+    }
+}
+
+/// Performs one head β-reduction step if `id` is `(λ body) arg`, emitting a `BetaReduce` proof step.
+pub fn beta_step_with_proof(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+) -> Option<(u32, u32)> {
+    let TermNode::Op {
+        dialect: DIALECT_CORE,
+        op: OP_CORE_APP,
+        bind_mask: 0,
+        args_start,
+        args_len: 2,
+    } = pool.nodes[id as usize]
+    else {
+        return None;
+    };
+    let lam_id = pool.args[args_start as usize];
+    let arg_id = pool.args[args_start as usize + 1];
+    let TermNode::Op {
+        dialect: DIALECT_CORE,
+        op: OP_CORE_LAM,
+        bind_mask: 1,
+        args_start: ls,
+        args_len: 1,
+    } = pool.nodes[lam_id as usize]
+    else {
+        return None;
+    };
+    let body_id = pool.args[ls as usize];
+    let out_id = pool.subst_bvar(body_id, arg_id, 0, 0)?;
+    let p = pb.beta_reduce(id, out_id);
+    Some((out_id, p))
+}
+
+/// Performs a single leftmost-outermost (normal-order) Tree Calculus (`Δ`) reduction step,
+/// emitting a verified `Cong` + `TreeReduce` proof witness `(id ≡ out_id)`.
+pub fn tree_step_with_proof(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+) -> Option<(u32, u32)> {
+    let TermNode::Op {
+        dialect: DIALECT_TREE,
+        op: OP_TREE_APP,
+        bind_mask: 0,
+        args_start,
+        args_len: 2,
+    } = pool.nodes[id as usize]
+    else {
+        return None;
+    };
+    let f2 = pool.args[args_start as usize];
+    let z = pool.args[args_start as usize + 1];
+
+    // Check head redex: ((Δ @ a) @ y) @ z
+    if let TermNode::Op {
+        dialect: DIALECT_TREE,
+        op: OP_TREE_APP,
+        bind_mask: 0,
+        args_start: s2,
+        args_len: 2,
+    } = pool.nodes[f2 as usize]
+    {
+        let f1 = pool.args[s2 as usize];
+        let y = pool.args[s2 as usize + 1];
+        if let TermNode::Op {
+            dialect: DIALECT_TREE,
+            op: OP_TREE_APP,
+            bind_mask: 0,
+            args_start: s1,
+            args_len: 2,
+        } = pool.nodes[f1 as usize]
+        {
+            let leaf = pool.args[s1 as usize];
+            let a = pool.args[s1 as usize + 1];
+            if matches!(
+                pool.nodes[leaf as usize],
+                TermNode::Op {
+                    dialect: DIALECT_TREE,
+                    op: OP_TREE_LEAF,
+                    bind_mask: 0,
+                    args_len: 0,
+                    ..
+                }
+            ) {
+                // Rule 1: Δ Δ y z -> y
+                if matches!(
+                    pool.nodes[a as usize],
+                    TermNode::Op {
+                        dialect: DIALECT_TREE,
+                        op: OP_TREE_LEAF,
+                        bind_mask: 0,
+                        args_len: 0,
+                        ..
+                    }
+                ) {
+                    let p = pb.tree_reduce(id, y);
+                    return Some((y, p));
+                }
+                if let TermNode::Op {
+                    dialect: DIALECT_TREE,
+                    op: OP_TREE_APP,
+                    bind_mask: 0,
+                    args_start: sa,
+                    args_len: 2,
+                } = pool.nodes[a as usize]
+                {
+                    let a_left = pool.args[sa as usize];
+                    let x = pool.args[sa as usize + 1];
+                    // Rule 2: Δ (Δ x) y z -> (y z) (x z)
+                    if matches!(
+                        pool.nodes[a_left as usize],
+                        TermNode::Op {
+                            dialect: DIALECT_TREE,
+                            op: OP_TREE_LEAF,
+                            bind_mask: 0,
+                            args_len: 0,
+                            ..
+                        }
+                    ) {
+                        let yz = pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[y, z])?;
+                        let xz = pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[x, z])?;
+                        let out = pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[yz, xz])?;
+                        let p = pb.tree_reduce(id, out);
+                        return Some((out, p));
+                    }
+                    // Rule 3: Δ (Δ w x) y z -> (z w) x
+                    if let TermNode::Op {
+                        dialect: DIALECT_TREE,
+                        op: OP_TREE_APP,
+                        bind_mask: 0,
+                        args_start: sal,
+                        args_len: 2,
+                    } = pool.nodes[a_left as usize]
+                    {
+                        let a_leaf = pool.args[sal as usize];
+                        let w = pool.args[sal as usize + 1];
+                        if matches!(
+                            pool.nodes[a_leaf as usize],
+                            TermNode::Op {
+                                dialect: DIALECT_TREE,
+                                op: OP_TREE_LEAF,
+                                bind_mask: 0,
+                                args_len: 0,
+                                ..
+                            }
+                        ) {
+                            let zw = pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[z, w])?;
+                            let out = pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[zw, x])?;
+                            let p = pb.tree_reduce(id, out);
+                            return Some((out, p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Normal-order congruence: try left child first, then right child.
+    if let Some((nf2, pf2)) = tree_step_with_proof(pool, pb, f2) {
+        let pz = pb.refl(z);
+        let out = pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[nf2, z])?;
+        let cong = pb.cong(DIALECT_TREE, OP_TREE_APP, 0, &[pf2, pz], id, out);
+        return Some((out, cong));
+    }
+    if let Some((nz, pz)) = tree_step_with_proof(pool, pb, z) {
+        let pf2 = pb.refl(f2);
+        let out = pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[f2, nz])?;
+        let cong = pb.cong(DIALECT_TREE, OP_TREE_APP, 0, &[pf2, pz], id, out);
+        return Some((out, cong));
+    }
+    None
+}
+
+/// Reduces a Tree Calculus (`Δ`) term up to `fuel` steps, returning `(normal_id, proof_step_id)`.
+pub fn tree_eval_with_proof(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+    fuel: usize,
+) -> (u32, u32) {
+    let mut cur = id;
+    let mut proof = pb.refl(id);
+    for _ in 0..fuel {
+        let Some((next, step_p)) = tree_step_with_proof(pool, pb, cur) else {
+            break;
+        };
+        cur = next;
+        proof = pb.trans(proof, step_p);
+    }
+    (cur, proof)
+}
+
+// ============================================================================
+// Canonical `strata` Val64 Serialization, BLAKE3 Merkle Hashing & STRATA01 Wire
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StrataCodecError {
+    TermOutOfBounds,
+    DepthExceeded,
+    StrataAllocFailed,
+    Wire(WireError),
+    MalformedRecord,
+}
+
+impl From<WireError> for StrataCodecError {
+    fn from(e: WireError) -> Self {
+        StrataCodecError::Wire(e)
+    }
+}
+
+pub fn encode_term_strata(
+    pool: &TermPool,
+    id: u32,
+    store: &mut StrataStore,
+) -> Result<StrataRef, StrataCodecError> {
+    if (id as usize) >= pool.nodes.len() {
+        return Err(StrataCodecError::TermOutOfBounds);
+    }
+    let mut memo: Vec<Option<StrataRef>> = vec![None; (id as usize) + 1];
+    encode_term_rec(pool, id, store, &mut memo, 0)
+}
+
+fn encode_term_rec(
+    pool: &TermPool,
+    id: u32,
+    store: &mut StrataStore,
+    memo: &mut [Option<StrataRef>],
+    depth: usize,
+) -> Result<StrataRef, StrataCodecError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(StrataCodecError::DepthExceeded);
+    }
+    if let Some(r) = memo[id as usize] {
+        return Ok(r);
+    }
+    let sr = match pool.nodes[id as usize] {
+        TermNode::ConstI64 { val } => {
+            let k = store.int(0).ok_or(StrataCodecError::StrataAllocFailed)?;
+            let v = store.int(val).ok_or(StrataCodecError::StrataAllocFailed)?;
+            store
+                .record_new(&[(b"k", k), (b"v", v)])
+                .ok_or(StrataCodecError::StrataAllocFailed)?
+        }
+        TermNode::ConstSym { sym } => {
+            let k = store.int(1).ok_or(StrataCodecError::StrataAllocFailed)?;
+            let v = store
+                .int(sym as i64)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            store
+                .record_new(&[(b"k", k), (b"v", v)])
+                .ok_or(StrataCodecError::StrataAllocFailed)?
+        }
+        TermNode::BVar { idx } => {
+            let k = store.int(2).ok_or(StrataCodecError::StrataAllocFailed)?;
+            let v = store
+                .int(idx as i64)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            store
+                .record_new(&[(b"k", k), (b"v", v)])
+                .ok_or(StrataCodecError::StrataAllocFailed)?
+        }
+        TermNode::Meta { id: mid } => {
+            let k = store.int(3).ok_or(StrataCodecError::StrataAllocFailed)?;
+            let v = store
+                .int(mid as i64)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            store
+                .record_new(&[(b"k", k), (b"v", v)])
+                .ok_or(StrataCodecError::StrataAllocFailed)?
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } => {
+            let mut child_refs = Vec::with_capacity(args_len as usize);
+            for i in 0..(args_len as usize) {
+                let cid = pool.args[(args_start as usize) + i];
+                child_refs.push(encode_term_rec(pool, cid, store, memo, depth + 1)?);
+            }
+            let k = store.int(4).ok_or(StrataCodecError::StrataAllocFailed)?;
+            let d = store
+                .int(dialect as i64)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            let o = store
+                .int(op as i64)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            let b = store
+                .int(bind_mask as i64)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            let args = store
+                .vec_from_slice(&child_refs)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            store
+                .record_new(&[(b"k", k), (b"d", d), (b"o", o), (b"b", b), (b"a", args)])
+                .ok_or(StrataCodecError::StrataAllocFailed)?
+        }
+    };
+    memo[id as usize] = Some(sr);
+    Ok(sr)
+}
+
+pub fn decode_term_strata(
+    store: &StrataStore,
+    root: StrataRef,
+    out_pool: &mut TermPool,
+) -> Result<u32, StrataCodecError> {
+    decode_term_rec(store, root, out_pool, 0)
+}
+
+fn decode_term_rec(
+    store: &StrataStore,
+    r: StrataRef,
+    out_pool: &mut TermPool,
+    depth: usize,
+) -> Result<u32, StrataCodecError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(StrataCodecError::DepthExceeded);
+    }
+    let k_ref = store
+        .record_get(r, b"k")
+        .ok_or(StrataCodecError::MalformedRecord)?;
+    let kind = store
+        .read_i64(k_ref)
+        .ok_or(StrataCodecError::MalformedRecord)?;
+    match kind {
+        0 => {
+            let v = store
+                .read_i64(
+                    store
+                        .record_get(r, b"v")
+                        .ok_or(StrataCodecError::MalformedRecord)?,
+                )
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            out_pool
+                .push_leaf(TermNode::ConstI64 { val: v })
+                .ok_or(StrataCodecError::StrataAllocFailed)
+        }
+        1 => {
+            let v = store
+                .read_i64(
+                    store
+                        .record_get(r, b"v")
+                        .ok_or(StrataCodecError::MalformedRecord)?,
+                )
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            let sym = u32::try_from(v).map_err(|_| StrataCodecError::MalformedRecord)?;
+            out_pool
+                .push_leaf(TermNode::ConstSym { sym })
+                .ok_or(StrataCodecError::StrataAllocFailed)
+        }
+        2 => {
+            let v = store
+                .read_i64(
+                    store
+                        .record_get(r, b"v")
+                        .ok_or(StrataCodecError::MalformedRecord)?,
+                )
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            let idx = u32::try_from(v).map_err(|_| StrataCodecError::MalformedRecord)?;
+            out_pool
+                .push_leaf(TermNode::BVar { idx })
+                .ok_or(StrataCodecError::StrataAllocFailed)
+        }
+        3 => {
+            let v = store
+                .read_i64(
+                    store
+                        .record_get(r, b"v")
+                        .ok_or(StrataCodecError::MalformedRecord)?,
+                )
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            let mid = u32::try_from(v).map_err(|_| StrataCodecError::MalformedRecord)?;
+            out_pool
+                .push_leaf(TermNode::Meta { id: mid })
+                .ok_or(StrataCodecError::StrataAllocFailed)
+        }
+        4 => {
+            let d = u32::try_from(
+                store
+                    .read_i64(
+                        store
+                            .record_get(r, b"d")
+                            .ok_or(StrataCodecError::MalformedRecord)?,
+                    )
+                    .ok_or(StrataCodecError::MalformedRecord)?,
+            )
+            .map_err(|_| StrataCodecError::MalformedRecord)?;
+            let o = u32::try_from(
+                store
+                    .read_i64(
+                        store
+                            .record_get(r, b"o")
+                            .ok_or(StrataCodecError::MalformedRecord)?,
+                    )
+                    .ok_or(StrataCodecError::MalformedRecord)?,
+            )
+            .map_err(|_| StrataCodecError::MalformedRecord)?;
+            let b = u32::try_from(
+                store
+                    .read_i64(
+                        store
+                            .record_get(r, b"b")
+                            .ok_or(StrataCodecError::MalformedRecord)?,
+                    )
+                    .ok_or(StrataCodecError::MalformedRecord)?,
+            )
+            .map_err(|_| StrataCodecError::MalformedRecord)?;
+            let args_ref = store
+                .record_get(r, b"a")
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            let n = store
+                .vec_len(args_ref)
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            if n > 32 {
+                return Err(StrataCodecError::MalformedRecord);
+            }
+            let mut children = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let c_ref = store
+                    .vec_get(args_ref, i)
+                    .ok_or(StrataCodecError::MalformedRecord)?;
+                children.push(decode_term_rec(store, c_ref, out_pool, depth + 1)?);
+            }
+            out_pool
+                .push_op(d, o, b, &children)
+                .ok_or(StrataCodecError::StrataAllocFailed)
+        }
+        _ => Err(StrataCodecError::MalformedRecord),
+    }
+}
+
+pub fn hash_term_blake3(pool: &TermPool, id: u32) -> Result<Digest32, StrataCodecError> {
+    let mut store = StrataStore::new();
+    let root = encode_term_strata(pool, id, &mut store)?;
+    store
+        .merkle_hash(root)
+        .ok_or(StrataCodecError::StrataAllocFailed)
+}
+
+pub fn export_term_wire(pool: &TermPool, id: u32) -> Result<(Digest32, Vec<u8>), StrataCodecError> {
+    let mut store = StrataStore::new();
+    let root = encode_term_strata(pool, id, &mut store)?;
+    let hash = store
+        .merkle_hash(root)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let bytes = store
+        .export_wire(root)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    Ok((hash, bytes))
+}
+
+pub fn import_term_wire(
+    bytes: &[u8],
+    out_pool: &mut TermPool,
+) -> Result<(Digest32, u32), StrataCodecError> {
+    let budget = WireBudget {
+        max_expanded_nodes: 1_000_000,
+        max_depth: (MAX_TERM_DEPTH + 16) as u32,
+        max_arena_words: 4_000_000,
+    };
+    let (store, root, digest, _stats) = StrataStore::import_wire(bytes, budget)?;
+    let id = decode_term_strata(&store, root, out_pool)?;
+    Ok((digest, id))
+}
