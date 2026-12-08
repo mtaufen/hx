@@ -1,0 +1,39 @@
+# LATTICE Roadmap — Verifying Multi-Dialect Compiler, E-Graph Proof Kernel & Self-Hosting Language
+
+**LATTICE** is the language, proof-producing compiler, and computational layer built on top of [`strata`](../strata) (content-addressed `Val64` Merkle DAGs) and [`slate`](../slate) (ACID EAV/AVE/VAE Datalog + CAS blobs + MVCC).
+
+## Architectural Thesis
+
+1. **Core Semantics (`Val64`-Homoiconic Dialect Core + Optional `tree` (`Δ`) Dialect)**:
+   - Every IR/AST node across every dialect is stored as an immutable, hash-consed, BLAKE3-addressed `strata` `Val64` record (`KIND_RECORD` with interned `Shape`), indexed and queried in `slate` (Unison-style codebase-as-database + Racket/Red-style homoiconicity).
+   - The compiler IR follows **Pyrosome** (modular dependently-sorted equational dialects over explicit substitutions / slotted binders) + **MLIR** (composable dialects lowering incrementally across `core` → `anf/cps` → `scf/ssa` → `wasm`/`native`), while supporting Barry Jay's **Tree Calculus (`Δ`)** as a first-class embedded dialect for pure intensional reflection experiments.
+2. **Trusted Equational Kernel (Verus-Verified)**:
+   - A small Verus-verified proof-certificate checker (`Refl`, `Symm`, `Trans`, `Cong`, `AxiomInst`, `BetaReduce`, `TreeReduce`, `ConstFold`) checks equational derivations `lhs ≡ rhs` emitted by untrusted e-graphs, tactics, or self-hosted compiler passes.
+3. **E-Graph + Datalog Unification (`egglog` on `slate`)**:
+   - Congruence closure + e-matching powered by `slate`'s WCOJ (`src/wcoj.rs`) and semi-naive fixpoint engine (`src/rules.rs`), with slotted binders and proof-witness extraction.
+
+---
+
+## Phased Milestones (L1–L6)
+
+Every milestone must pass `cargo verus verify` (zero `assume`/`admit`) and `cargo test` with zero warnings.
+
+### Phase L1 — Dialect-Generic `Val64` Term Kernel & Verus Proof Checker *(Current)*
+- `src/term.rs`: Verus-verified flat acyclic `TermPool` (`Op`, `BVar`, `Meta`, `ConstI64`, `ConstSym`), capture-avoiding `shift_bvar`/`subst_bvar0`, `instantiate_meta`, hash-consing, and canonical `strata` `Val64` + BLAKE3 serialization.
+- `src/proof.rs`: Verus-verified equational proof-certificate checker (`ProofPool`, `ProofStep`, `RuleBook`) with proved soundness (`verify_proof == Ok((lhs, rhs)) ==> spec_derivable_eq`) and verified Tree Calculus (`Δ`) + `arith` constant-folding reductions.
+- `src/dialect.rs`: Starter dialects (`core`, `arith`, `tree`) + `slate` persistence (`LatticeStore`) storing hashed terms, dialect specs, and verified proofs.
+
+### Phase L2 — `slate`-Native Proof-Producing Slotted E-Graph (`egglog`)
+- Congruence closure (union-find with proof-forest / explain tracking), slotted binder alpha-normalization, e-matching compiled onto `slate` WCOJ + semi-naive fixpoint rules, and minimal proof-certificate extraction verified by L1.
+
+### Phase L3 — Pyrosome-Style Modular Dialect Verification & Lowering Targets
+- Composable dialect definitions & lowering passes (`core` → `anf` → `ssa/scf` → **Target 1: verified bytecode VM**, **Target 2: WebAssembly `wasm32`**), with automatic per-rule equivalence checking via L2 and bounded-saturation gap diagnostics.
+
+### Phase L4 — Surface Syntax, Macro/Dialect Tower & In-Language Proofs
+- Programmable homoiconic reader/expander tower (Red/Racket-inspired syntax deferred cleanly on top of the verified core), allowing users to write programs, custom dialects, and equational proofs in-language whose verified lemmas extend L2's rewrite database.
+
+### Phase L5 — Self-Hosting Bootstrap & Native Machine Code Backends
+- Self-host the reader, macro expander, e-graph engine, and WASM/`aarch64`/`x86_64` lowering dialects in the language itself, with Verus-checked translation-validation certificates stored in `slate`.
+
+### Phase L6 — DBOS Effect Runtime & Multi-Node Dynamic Consensus
+- `dbos` effect dialect (`TxRead`, `TxWrite`, `Spawn`, `Await`, `CapCheck`) compiled onto `slate` `GroupCommitDb`, plus `STRATA01` hash-sync + dynamic consensus over `slate` WAL epochs.
