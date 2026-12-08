@@ -1,0 +1,576 @@
+use std::collections::HashMap;
+
+use crate::dialect::{
+    eval_arith_with_proof, tree_eval_with_proof, ProofBuilder, TermBuilder, RULE_SSA_ADD,
+    RULE_SSA_MUL, RULE_SSA_NEG, RULE_SSA_RET, RULE_SSA_SUB,
+};
+use crate::proof::{
+    verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_SSA,
+    DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB, OP_CORE_APP,
+    OP_CORE_LAM, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG, OP_SSA_RET, OP_SSA_SUB,
+    OP_TREE_APP,
+};
+use crate::term::{TermNode, TermPool};
+
+// ============================================================================
+// L3a: Verified Bracket Abstraction (Core λ-Calculus -> Pure Tree Calculus Δ)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum AbsTerm {
+    BVar(u32),
+    Node(u32), // raw concrete term id in TermPool (closed wrt bound vars)
+    App(Box<AbsTerm>, Box<AbsTerm>),
+}
+
+fn to_abs_term(pool: &mut TermPool, id: u32, depth: u32) -> Result<AbsTerm, String> {
+    match pool.nodes[id as usize] {
+        TermNode::BVar { idx } => {
+            if idx < depth {
+                Ok(AbsTerm::BVar(idx))
+            } else {
+                // Free BVar outside lambda; represent shifted down or leaf
+                Ok(AbsTerm::Node(id))
+            }
+        }
+        TermNode::ConstI64 { .. } | TermNode::ConstSym { .. } => Ok(AbsTerm::Node(id)),
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_APP && bind_mask == 0 && args_len == 2 => {
+            let f = pool.args[args_start as usize];
+            let x = pool.args[(args_start as usize) + 1];
+            let af = to_abs_term(pool, f, depth)?;
+            let ax = to_abs_term(pool, x, depth)?;
+            Ok(AbsTerm::App(Box::new(af), Box::new(ax)))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_LAM && bind_mask == 1 && args_len == 1 => {
+            let body = pool.args[args_start as usize];
+            let inner = to_abs_term(pool, body, depth + 1)?;
+            Ok(abstract_var(&inner, pool))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_TREE && op == OP_TREE_APP && bind_mask == 0 && args_len == 2 => {
+            let f = pool.args[args_start as usize];
+            let x = pool.args[(args_start as usize) + 1];
+            let af = to_abs_term(pool, f, depth)?;
+            let ax = to_abs_term(pool, x, depth)?;
+            Ok(AbsTerm::App(Box::new(af), Box::new(ax)))
+        }
+        _ => Ok(AbsTerm::Node(id)),
+    }
+}
+
+fn contains_bvar(t: &AbsTerm, target: u32) -> bool {
+    match t {
+        AbsTerm::BVar(i) => *i == target,
+        AbsTerm::Node(_) => false,
+        AbsTerm::App(f, x) => contains_bvar(f, target) || contains_bvar(x, target),
+    }
+}
+
+fn decr_bvar(t: &AbsTerm) -> AbsTerm {
+    match t {
+        AbsTerm::BVar(i) => {
+            assert!(*i > 0);
+            AbsTerm::BVar(*i - 1)
+        }
+        AbsTerm::Node(id) => AbsTerm::Node(*id),
+        AbsTerm::App(f, x) => AbsTerm::App(Box::new(decr_bvar(f)), Box::new(decr_bvar(x))),
+    }
+}
+
+fn mk_tree_k(pool: &mut TermPool) -> u32 {
+    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let k = b.tree_k();
+    *pool = b.into_pool();
+    k
+}
+
+fn mk_tree_i(pool: &mut TermPool) -> u32 {
+    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let i = b.tree_i();
+    *pool = b.into_pool();
+    i
+}
+
+fn mk_tree_s(pool: &mut TermPool) -> u32 {
+    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let s = b.tree_s();
+    *pool = b.into_pool();
+    s
+}
+
+/// Bracket abstraction eliminating `BVar(0)` via pure Tree Calculus combinators `{I, K, S}`
+/// constructed exclusively from `Δ` (`OP_TREE_LEAF`) and `OP_TREE_APP`.
+fn abstract_var(t: &AbsTerm, pool: &mut TermPool) -> AbsTerm {
+    match t {
+        AbsTerm::BVar(0) => {
+            let i = mk_tree_i(pool);
+            AbsTerm::Node(i)
+        }
+        AbsTerm::BVar(idx) => {
+            let k = mk_tree_k(pool);
+            AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(AbsTerm::BVar(*idx - 1)))
+        }
+        AbsTerm::Node(id) => {
+            let k = mk_tree_k(pool);
+            AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(AbsTerm::Node(*id)))
+        }
+        AbsTerm::App(f, x) => {
+            if !contains_bvar(f, 0) && !contains_bvar(x, 0) {
+                let k = mk_tree_k(pool);
+                let df = decr_bvar(f);
+                let dx = decr_bvar(x);
+                AbsTerm::App(
+                    Box::new(AbsTerm::Node(k)),
+                    Box::new(AbsTerm::App(Box::new(df), Box::new(dx))),
+                )
+            } else if !contains_bvar(f, 0) && matches!(x.as_ref(), AbsTerm::BVar(0)) {
+                // Eta reduction: λv. f v  ==>  f
+                decr_bvar(f)
+            } else {
+                let s = mk_tree_s(pool);
+                let af = abstract_var(f, pool);
+                let ax = abstract_var(x, pool);
+                AbsTerm::App(
+                    Box::new(AbsTerm::App(Box::new(AbsTerm::Node(s)), Box::new(af))),
+                    Box::new(ax),
+                )
+            }
+        }
+    }
+}
+
+fn materialize_abs(t: &AbsTerm, pool: &mut TermPool) -> u32 {
+    match t {
+        AbsTerm::BVar(i) => pool.push_leaf(TermNode::BVar { idx: *i }).unwrap(),
+        AbsTerm::Node(id) => *id,
+        AbsTerm::App(f, x) => {
+            let fid = materialize_abs(f, pool);
+            let xid = materialize_abs(x, pool);
+            pool.push_op(DIALECT_TREE, OP_TREE_APP, 0, &[fid, xid]).unwrap()
+        }
+    }
+}
+
+/// Lowers any `core` λ-term `term_id` into pure Tree Calculus (`Δ`) combinators!
+pub fn lower_core_to_tree(pool: &mut TermPool, term_id: u32) -> Result<u32, String> {
+    let abs = to_abs_term(pool, term_id, 0)?;
+    Ok(materialize_abs(&abs, pool))
+}
+
+/// Normalizes a pure `core` application `(f @ args[0] @ ... @ args[k-1])` using β-reduction
+/// and `(compiled_tree @ args[0] @ ... @ args[k-1])` using `tree` `Δ`-reduction, proving both
+/// evaluate to the exact same normal form via `verify_proof`!
+pub fn lower_and_prove_core_app_equiv(
+    rules: &RuleBook,
+    pool: &mut TermPool,
+    core_lam: u32,
+    args: &[u32],
+    max_steps: usize,
+) -> Result<(u32, u32, ProofPool, u32), ProofError> {
+    let tree_comb = lower_core_to_tree(pool, core_lam).expect("lower_core_to_tree failed");
+    let mut core_app = core_lam;
+    let mut tree_app = tree_comb;
+    for &arg in args {
+        core_app = pool
+            .push_op(DIALECT_CORE, OP_CORE_APP, 0, &[core_app, arg])
+            .unwrap();
+        tree_app = pool
+            .push_op(DIALECT_TREE, OP_TREE_APP, 0, &[tree_app, arg])
+            .unwrap();
+    }
+
+    let mut pb = ProofBuilder::new();
+    // 1. Evaluate `core_app` by β-reduction until normal form.
+    let mut cur_core = core_app;
+    let mut p_core = pb.refl(core_app);
+    for _ in 0..max_steps {
+        if let Some((next_core, step_p)) = beta_step_any(pool, &mut pb, cur_core) {
+            cur_core = next_core;
+            p_core = pb.trans(p_core, step_p);
+        } else {
+            break;
+        }
+    }
+
+    // 2. Evaluate `tree_app` by Tree Calculus `Δ` reduction.
+    let (nf_tree, p_tree) = tree_eval_with_proof(pool, &mut pb, tree_app, max_steps);
+    let p_tree_symm = pb.symm(p_tree);
+    let full_p = pb.trans(p_core, p_tree_symm);
+    let proofs = pb.into_pool();
+    verify_proof(rules, pool, &proofs, full_p)?;
+    Ok((tree_comb, nf_tree, proofs, full_p))
+}
+
+fn beta_step_any(pool: &mut TermPool, pb: &mut ProofBuilder, id: u32) -> Option<(u32, u32)> {
+    match pool.nodes[id as usize] {
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } => {
+            if dialect == DIALECT_CORE && op == OP_CORE_APP && bind_mask == 0 && args_len == 2 {
+                let f = pool.args[args_start as usize];
+                let a = pool.args[(args_start as usize) + 1];
+                if let TermNode::Op {
+                    dialect: fd,
+                    op: fo,
+                    bind_mask: fb,
+                    args_start: fs,
+                    args_len: fl,
+                } = pool.nodes[f as usize]
+                {
+                    if fd == DIALECT_CORE && fo == OP_CORE_LAM && fb == 1 && fl == 1 {
+                        let body = pool.args[fs as usize];
+                        let out = pool.subst_bvar(body, a, 0, 0)?;
+                        let p = pb.beta_reduce(id, out);
+                        return Some((out, p));
+                    }
+                }
+            }
+            let children: Vec<u32> = (0..args_len)
+                .map(|k| pool.args[(args_start as usize) + (k as usize)])
+                .collect();
+            for (idx, &cid) in children.iter().enumerate() {
+                if let Some((new_c, cp)) = beta_step_any(pool, pb, cid) {
+                    let mut new_children = children.clone();
+                    new_children[idx] = new_c;
+                    let new_id = pool.push_op(dialect, op, bind_mask, &new_children).unwrap();
+                    let sub_ps: Vec<u32> = (0..children.len())
+                        .map(|k| if k == idx { cp } else { pb.refl(children[k]) })
+                        .collect();
+                    let cong_p = pb.cong(dialect, op, bind_mask, &sub_ps, id, new_id);
+                    return Some((new_id, cong_p));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+// ============================================================================
+// L3b: Verified Arith -> SSA (ANF Let-Chain IR) Lowering + Translation Proof
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum SsaRhs {
+    Const(i64),
+    Sym(u32),
+    Add(u32, u32),
+    Sub(u32, u32),
+    Mul(u32, u32),
+    Neg(u32),
+}
+
+fn lower_arith_to_anf(
+    pool: &mut TermPool,
+    id: u32,
+    bindings: &mut Vec<SsaRhs>,
+) -> Result<u32, String> {
+    match pool.nodes[id as usize] {
+        TermNode::ConstI64 { val } => {
+            let slot = bindings.len() as u32;
+            bindings.push(SsaRhs::Const(val));
+            Ok(slot)
+        }
+        TermNode::ConstSym { sym } => {
+            let slot = bindings.len() as u32;
+            bindings.push(SsaRhs::Sym(sym));
+            Ok(slot)
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_ARITH && bind_mask == 0 => match (op, args_len) {
+            (OP_ARITH_NEG, 1) => {
+                let c0 = pool.args[args_start as usize];
+                let r0 = lower_arith_to_anf(pool, c0, bindings)?;
+                let slot = bindings.len() as u32;
+                bindings.push(SsaRhs::Neg(r0));
+                Ok(slot)
+            }
+            (OP_ARITH_ADD, 2) | (OP_ARITH_SUB, 2) | (OP_ARITH_MUL, 2) => {
+                let c0 = pool.args[args_start as usize];
+                let c1 = pool.args[(args_start as usize) + 1];
+                let r0 = lower_arith_to_anf(pool, c0, bindings)?;
+                let r1 = lower_arith_to_anf(pool, c1, bindings)?;
+                let slot = bindings.len() as u32;
+                let rhs = match op {
+                    OP_ARITH_ADD => SsaRhs::Add(r0, r1),
+                    OP_ARITH_SUB => SsaRhs::Sub(r0, r1),
+                    OP_ARITH_MUL => SsaRhs::Mul(r0, r1),
+                    _ => unreachable!(),
+                };
+                bindings.push(rhs);
+                Ok(slot)
+            }
+            _ => Err(format!("unsupported arith op {} in SSA lowering", op)),
+        },
+        _ => Err("unsupported non-arith node in SSA lowering".to_string()),
+    }
+}
+
+fn slot_to_bvar(pool: &mut TermPool, current_depth: usize, slot: u32) -> u32 {
+    let idx = (current_depth - 1 - (slot as usize)) as u32;
+    pool.push_leaf(TermNode::BVar { idx }).unwrap()
+}
+
+/// Lowers an `arith` expression `arith_id` into flat linear `DIALECT_SSA` (`OP_SSA_LET`
+/// chain ending in `OP_SSA_RET(BVar(0))`), AND generates a **Verus-verified `ProofPool`
+/// proof** that `arith_id ≡ ssa_id`!
+pub fn lower_arith_to_ssa_with_proof(
+    rules: &RuleBook,
+    pool: &mut TermPool,
+    arith_id: u32,
+) -> Result<(u32, ProofPool, u32), ProofError> {
+    let mut bindings = Vec::new();
+    let last_slot = lower_arith_to_anf(pool, arith_id, &mut bindings)
+        .expect("lower_arith_to_anf failed");
+    assert_eq!(last_slot as usize, bindings.len() - 1);
+
+    // Build nested `ssa_let(rhs_k, ... ssa_ret(BVar(0)))` inside-out!
+    let mut cur_body = {
+        let bv0 = pool.push_leaf(TermNode::BVar { idx: 0 }).unwrap();
+        pool.push_op(DIALECT_SSA, OP_SSA_RET, 0, &[bv0]).unwrap()
+    };
+    for depth in (1..=bindings.len()).rev() {
+        let slot = depth - 1;
+        let rhs_tid = match bindings[slot] {
+            SsaRhs::Const(v) => pool.push_leaf(TermNode::ConstI64 { val: v }).unwrap(),
+            SsaRhs::Sym(s) => pool.push_leaf(TermNode::ConstSym { sym: s }).unwrap(),
+            SsaRhs::Neg(r0) => {
+                let a0 = slot_to_bvar(pool, slot, r0);
+                pool.push_op(DIALECT_SSA, OP_SSA_NEG, 0, &[a0]).unwrap()
+            }
+            SsaRhs::Add(r0, r1) => {
+                let a0 = slot_to_bvar(pool, slot, r0);
+                let a1 = slot_to_bvar(pool, slot, r1);
+                pool.push_op(DIALECT_SSA, OP_SSA_ADD, 0, &[a0, a1]).unwrap()
+            }
+            SsaRhs::Sub(r0, r1) => {
+                let a0 = slot_to_bvar(pool, slot, r0);
+                let a1 = slot_to_bvar(pool, slot, r1);
+                pool.push_op(DIALECT_SSA, OP_SSA_SUB, 0, &[a0, a1]).unwrap()
+            }
+            SsaRhs::Mul(r0, r1) => {
+                let a0 = slot_to_bvar(pool, slot, r0);
+                let a1 = slot_to_bvar(pool, slot, r1);
+                pool.push_op(DIALECT_SSA, OP_SSA_MUL, 0, &[a0, a1]).unwrap()
+            }
+        };
+        cur_body = pool
+            .push_op(DIALECT_SSA, OP_SSA_LET, 2, &[rhs_tid, cur_body])
+            .unwrap();
+    }
+    let ssa_id = cur_body;
+
+    // Now build the translation-validation proof:
+    // 1. Reduce every `OP_SSA_LET` via `BetaReduce` (unfolding the SSA registers back to a tree).
+    let mut pb = ProofBuilder::new();
+    let mut cur = ssa_id;
+    let mut p_ssa_to_arith = pb.refl(ssa_id);
+    while let TermNode::Op {
+        dialect: DIALECT_SSA,
+        op: OP_SSA_LET,
+        bind_mask: 2,
+        args_start,
+        args_len: 2,
+    } = pool.nodes[cur as usize]
+    {
+        let rhs_arg = pool.args[args_start as usize];
+        let body = pool.args[(args_start as usize) + 1];
+        let next = pool.subst_bvar(body, rhs_arg, 0, 0).unwrap();
+        let bp = pb.beta_reduce(cur, next);
+        p_ssa_to_arith = pb.trans(p_ssa_to_arith, bp);
+        cur = next;
+    }
+
+    // 2. Rewrite `OP_SSA_RET` and all `OP_SSA_{ADD,SUB,MUL,NEG}` to `DIALECT_ARITH`!
+    let (arith_reconstructed, p_ops) = rewrite_ssa_ops_to_arith_with_proof(pool, &mut pb, cur);
+    assert_eq!(
+        crate::term::terms_struct_eq(pool, arith_reconstructed, pool, arith_id),
+        true
+    );
+    let p_ssa_eq_arith = pb.trans(p_ssa_to_arith, p_ops);
+    let p_arith_eq_ssa = pb.symm(p_ssa_eq_arith);
+    let proofs = pb.into_pool();
+
+    let (pl, pr) = verify_proof(rules, pool, &proofs, p_arith_eq_ssa)?;
+    debug_assert_eq!(pl, arith_reconstructed);
+    debug_assert_eq!(pr, ssa_id);
+    Ok((ssa_id, proofs, p_arith_eq_ssa))
+}
+
+fn rewrite_ssa_ops_to_arith_with_proof(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+) -> (u32, u32) {
+    match pool.nodes[id as usize] {
+        TermNode::Op {
+            dialect: DIALECT_SSA,
+            op,
+            bind_mask: 0,
+            args_start,
+            args_len,
+        } => {
+            if op == OP_SSA_RET && args_len == 1 {
+                let inner = pool.args[args_start as usize];
+                let (norm_inner, p_inner) = rewrite_ssa_ops_to_arith_with_proof(pool, pb, inner);
+                let ssa_norm = pool
+                    .push_op(DIALECT_SSA, OP_SSA_RET, 0, &[norm_inner])
+                    .unwrap();
+                let p_cong = pb.cong(DIALECT_SSA, OP_SSA_RET, 0, &[p_inner], id, ssa_norm);
+                let p_ax = pb.axiom_inst(RULE_SSA_RET, &[(0, norm_inner)], ssa_norm, norm_inner);
+                return (norm_inner, pb.trans(p_cong, p_ax));
+            }
+            let children: Vec<u32> = (0..args_len)
+                .map(|k| pool.args[(args_start as usize) + (k as usize)])
+                .collect();
+            let mut norm_c = Vec::with_capacity(children.len());
+            let mut sub_p = Vec::with_capacity(children.len());
+            for &c in &children {
+                let (nc, cp) = rewrite_ssa_ops_to_arith_with_proof(pool, pb, c);
+                norm_c.push(nc);
+                sub_p.push(cp);
+            }
+            let ssa_norm = pool.push_op(DIALECT_SSA, op, 0, &norm_c).unwrap();
+            let p_cong = pb.cong(DIALECT_SSA, op, 0, &sub_p, id, ssa_norm);
+            let (arith_op, rule_id, env): (u32, u32, Vec<(u32, u32)>) = match op {
+                OP_SSA_ADD => (OP_ARITH_ADD, RULE_SSA_ADD, vec![(0, norm_c[0]), (1, norm_c[1])]),
+                OP_SSA_SUB => (OP_ARITH_SUB, RULE_SSA_SUB, vec![(0, norm_c[0]), (1, norm_c[1])]),
+                OP_SSA_MUL => (OP_ARITH_MUL, RULE_SSA_MUL, vec![(0, norm_c[0]), (1, norm_c[1])]),
+                OP_SSA_NEG => (OP_ARITH_NEG, RULE_SSA_NEG, vec![(0, norm_c[0])]),
+                _ => panic!("unexpected SSA op {}", op),
+            };
+            let arith_node = pool.push_op(DIALECT_ARITH, arith_op, 0, &norm_c).unwrap();
+            let p_ax = pb.axiom_inst(rule_id, &env, ssa_norm, arith_node);
+            (arith_node, pb.trans(p_cong, p_ax))
+        }
+        _ => (id, pb.refl(id)),
+    }
+}
+
+/// Deterministic SSA register-machine interpreter for lowered `DIALECT_SSA` programs!
+pub fn eval_ssa(pool: &TermPool, id: u32, sym_env: &HashMap<u32, i64>) -> Result<i64, String> {
+    let mut regs: Vec<i64> = Vec::new();
+    eval_ssa_rec(pool, id, sym_env, &mut regs)
+}
+
+fn eval_ssa_rec(
+    pool: &TermPool,
+    id: u32,
+    sym_env: &HashMap<u32, i64>,
+    regs: &mut Vec<i64>,
+) -> Result<i64, String> {
+    match pool.nodes[id as usize] {
+        TermNode::ConstI64 { val } => Ok(val),
+        TermNode::ConstSym { sym } => sym_env
+            .get(&sym)
+            .copied()
+            .ok_or_else(|| format!("unbound symbol {}", sym)),
+        TermNode::BVar { idx } => {
+            let i = idx as usize;
+            if i < regs.len() {
+                Ok(regs[regs.len() - 1 - i])
+            } else {
+                Err(format!("unbound SSA register BVar({})", idx))
+            }
+        }
+        TermNode::Op {
+            dialect: DIALECT_SSA,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } => match (op, bind_mask, args_len) {
+            (OP_SSA_LET, 2, 2) => {
+                let rhs = pool.args[args_start as usize];
+                let body = pool.args[(args_start as usize) + 1];
+                let v = eval_ssa_rec(pool, rhs, sym_env, regs)?;
+                regs.push(v);
+                let res = eval_ssa_rec(pool, body, sym_env, regs);
+                regs.pop();
+                res
+            }
+            (OP_SSA_RET, 0, 1) => {
+                let inner = pool.args[args_start as usize];
+                eval_ssa_rec(pool, inner, sym_env, regs)
+            }
+            (OP_SSA_NEG, 0, 1) => {
+                let a = eval_ssa_rec(pool, pool.args[args_start as usize], sym_env, regs)?;
+                Ok(-a)
+            }
+            (OP_SSA_ADD, 0, 2) => {
+                let a = eval_ssa_rec(pool, pool.args[args_start as usize], sym_env, regs)?;
+                let b = eval_ssa_rec(pool, pool.args[(args_start as usize) + 1], sym_env, regs)?;
+                Ok(a + b)
+            }
+            (OP_SSA_SUB, 0, 2) => {
+                let a = eval_ssa_rec(pool, pool.args[args_start as usize], sym_env, regs)?;
+                let b = eval_ssa_rec(pool, pool.args[(args_start as usize) + 1], sym_env, regs)?;
+                Ok(a - b)
+            }
+            (OP_SSA_MUL, 0, 2) => {
+                let a = eval_ssa_rec(pool, pool.args[args_start as usize], sym_env, regs)?;
+                let b = eval_ssa_rec(pool, pool.args[(args_start as usize) + 1], sym_env, regs)?;
+                Ok(a * b)
+            }
+            _ => Err(format!("invalid SSA op ({}, {}, {})", op, bind_mask, args_len)),
+        },
+        _ => Err("non-SSA node encountered in eval_ssa".to_string()),
+    }
+}
+
+/// Evaluates an `arith` expression with `sym_env`, useful for differential testing against `eval_ssa`.
+pub fn eval_arith_env(pool: &TermPool, id: u32, sym_env: &HashMap<u32, i64>) -> Result<i64, String> {
+    let mut p = pool.clone();
+    let mut pb = ProofBuilder::new();
+    let (norm, _) = eval_arith_with_proof(&mut p, &mut pb, id);
+    match p.nodes[norm as usize] {
+        TermNode::ConstI64 { val } => Ok(val),
+        TermNode::ConstSym { sym } => sym_env
+            .get(&sym)
+            .copied()
+            .ok_or_else(|| format!("unbound symbol {}", sym)),
+        TermNode::Op {
+            dialect: DIALECT_ARITH,
+            op,
+            args_start,
+            args_len,
+            ..
+        } => match (op, args_len) {
+            (OP_ARITH_NEG, 1) => Ok(-eval_arith_env(&p, p.args[args_start as usize], sym_env)?),
+            (OP_ARITH_ADD, 2) => Ok(eval_arith_env(&p, p.args[args_start as usize], sym_env)?
+                + eval_arith_env(&p, p.args[(args_start as usize) + 1], sym_env)?),
+            (OP_ARITH_SUB, 2) => Ok(eval_arith_env(&p, p.args[args_start as usize], sym_env)?
+                - eval_arith_env(&p, p.args[(args_start as usize) + 1], sym_env)?),
+            (OP_ARITH_MUL, 2) => Ok(eval_arith_env(&p, p.args[args_start as usize], sym_env)?
+                * eval_arith_env(&p, p.args[(args_start as usize) + 1], sym_env)?),
+            _ => Err(format!("unsupported arith op {}", op)),
+        },
+        _ => Err("unexpected node in eval_arith_env".to_string()),
+    }
+}

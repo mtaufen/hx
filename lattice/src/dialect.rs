@@ -4,10 +4,10 @@ use strata::strata::{StrataRef, StrataStore};
 use strata::wire::{WireBudget, WireError};
 
 use crate::proof::{
-    AxiomRule, ProofPool, ProofStep, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_TREE,
-    OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB,
-    OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET, OP_CORE_PAIR, OP_CORE_SND,
-    OP_TREE_APP, OP_TREE_LEAF,
+    AxiomRule, ProofPool, ProofStep, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_SSA,
+    DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB,
+    OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET, OP_CORE_PAIR, OP_CORE_SND, OP_SSA_ADD,
+    OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG, OP_SSA_RET, OP_SSA_SUB, OP_TREE_APP, OP_TREE_LEAF,
 };
 use crate::term::{TermNode, TermPool, MAX_TERM_DEPTH};
 
@@ -38,6 +38,13 @@ impl Default for TermBuilder {
 }
 
 impl TermBuilder {
+    pub fn from_pool(pool: TermPool) -> Self {
+        Self {
+            pool,
+            intern: HashMap::new(),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             pool: TermPool::new(),
@@ -167,6 +174,54 @@ impl TermBuilder {
         let dk = self.tapp(d, k);
         self.tapp(dk, k)
     }
+
+    /// Composition B f g = (Δ (Δ g)) (K f) so ((B f g) y) ->* f (g y)
+    pub fn tree_b_comp(&mut self, f: u32, g: u32) -> u32 {
+        let d = self.delta();
+        let dg = self.tapp(d, g);
+        let ddg = self.tapp(d, dg);
+        let k = self.tree_k();
+        let kf = self.tapp(k, f);
+        self.tapp(ddg, kf)
+    }
+
+    /// Combinator S = (Δ (Δ (K b))) d' in pure Tree Calculus Δ so (((S x) y) z) ->* (x z) (y z)
+    pub fn tree_s(&mut self) -> u32 {
+        let d = self.delta();
+        let k = self.tree_k();
+        let b = self.tree_b_comp(d, d);
+        let d_prime = self.tree_b_comp(b, k);
+        let kb = self.tapp(k, b);
+        let dkb = self.tapp(d, kb);
+        let ddkb = self.tapp(d, dkb);
+        self.tapp(ddkb, d_prime)
+    }
+
+    // ---- SSA / Machine-IR Dialect Builders ----
+
+    pub fn ssa_add(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_SSA, OP_SSA_ADD, 0, &[a, b])
+    }
+
+    pub fn ssa_sub(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_SSA, OP_SSA_SUB, 0, &[a, b])
+    }
+
+    pub fn ssa_mul(&mut self, a: u32, b: u32) -> u32 {
+        self.op(DIALECT_SSA, OP_SSA_MUL, 0, &[a, b])
+    }
+
+    pub fn ssa_neg(&mut self, a: u32) -> u32 {
+        self.op(DIALECT_SSA, OP_SSA_NEG, 0, &[a])
+    }
+
+    pub fn ssa_let(&mut self, rhs: u32, body: u32) -> u32 {
+        self.op(DIALECT_SSA, OP_SSA_LET, 2, &[rhs, body])
+    }
+
+    pub fn ssa_ret(&mut self, v: u32) -> u32 {
+        self.op(DIALECT_SSA, OP_SSA_RET, 0, &[v])
+    }
 }
 
 /// Ergonomic builder for `ProofPool`.
@@ -278,6 +333,11 @@ pub const RULE_MUL_ONE_R: u32 = 5;
 pub const RULE_SUB_SELF: u32 = 6;
 pub const RULE_FST_PAIR: u32 = 7;
 pub const RULE_SND_PAIR: u32 = 8;
+pub const RULE_SSA_ADD: u32 = 9;
+pub const RULE_SSA_SUB: u32 = 10;
+pub const RULE_SSA_MUL: u32 = 11;
+pub const RULE_SSA_NEG: u32 = 12;
+pub const RULE_SSA_RET: u32 = 13;
 
 /// Builds a starter equational `RuleBook` for `core` + `arith`.
 pub fn build_starter_rulebook() -> RuleBook {
@@ -330,6 +390,25 @@ pub fn build_starter_rulebook() -> RuleBook {
     // 8: snd(pair(x, y)) = y
     let spxy = b.snd(pxy);
     rules.push(AxiomRule { lhs: spxy, rhs: y });
+
+    // 9..13: SSA <-> Arith translation validation rules
+    let sadd = b.ssa_add(x, y);
+    rules.push(AxiomRule { lhs: sadd, rhs: xy });
+
+    let ssub = b.ssa_sub(x, y);
+    let asub = b.sub(x, y);
+    rules.push(AxiomRule { lhs: ssub, rhs: asub });
+
+    let smul = b.ssa_mul(x, y);
+    let amul = b.mul(x, y);
+    rules.push(AxiomRule { lhs: smul, rhs: amul });
+
+    let sneg = b.ssa_neg(x);
+    let aneg = b.neg(x);
+    rules.push(AxiomRule { lhs: sneg, rhs: aneg });
+
+    let sret = b.ssa_ret(x);
+    rules.push(AxiomRule { lhs: sret, rhs: x });
 
     RuleBook {
         pats: b.into_pool(),

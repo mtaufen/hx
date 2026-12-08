@@ -3,6 +3,10 @@ pub mod proof;
 #[cfg(not(verus_only))]
 pub mod dialect;
 #[cfg(not(verus_only))]
+pub mod egraph;
+#[cfg(not(verus_only))]
+pub mod lower;
+#[cfg(not(verus_only))]
 pub mod store;
 
 pub use proof::{

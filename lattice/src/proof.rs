@@ -28,6 +28,14 @@ pub const DIALECT_TREE: u32 = 3;
 pub const OP_TREE_LEAF: u32 = 1;
 pub const OP_TREE_APP: u32 = 2;
 
+pub const DIALECT_SSA: u32 = 4;
+pub const OP_SSA_ADD: u32 = 1;
+pub const OP_SSA_SUB: u32 = 2;
+pub const OP_SSA_MUL: u32 = 3;
+pub const OP_SSA_NEG: u32 = 4;
+pub const OP_SSA_LET: u32 = 5;
+pub const OP_SSA_RET: u32 = 6;
+
 pub const MAX_PROOF_STEPS: usize = 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -263,7 +271,21 @@ pub open spec fn spec_beta_valid(pool: &TermPool, lam_app: u32, out_id: u32) -> 
                     }
                 }
             }
-            None => false,
+            None => match spec_is_op2(pool, lam_app, DIALECT_CORE, OP_CORE_LET, 2) {
+                Some((arg_id, body_id)) => {
+                    (arg_id as int) < pool.nodes@.len()
+                        && (body_id as int) < pool.nodes@.len()
+                        && spec_is_subst_bvar(pool, body_id, arg_id, 0, out_id)
+                }
+                None => match spec_is_op2(pool, lam_app, DIALECT_SSA, OP_SSA_LET, 2) {
+                    Some((arg_id, body_id)) => {
+                        (arg_id as int) < pool.nodes@.len()
+                            && (body_id as int) < pool.nodes@.len()
+                            && spec_is_subst_bvar(pool, body_id, arg_id, 0, out_id)
+                    }
+                    None => false,
+                },
+            },
         }
     }
 }
@@ -276,17 +298,21 @@ pub fn check_beta_reduce(pool: &TermPool, lam_app: u32, out_id: u32) -> (res: bo
     ensures
         res == spec_beta_valid(pool, lam_app, out_id),
 {
-    let app_children = match as_op2(pool, lam_app, DIALECT_CORE, OP_CORE_APP, 0) {
-        Some(pair) => pair,
-        None => return false,
-    };
-    let lam_id = app_children.0;
-    let arg_id = app_children.1;
-    let body_id = match as_op1(pool, lam_id, DIALECT_CORE, OP_CORE_LAM, 1) {
-        Some(b) => b,
-        None => return false,
-    };
-    is_subst_bvar(pool, body_id, arg_id, 0, out_id)
+    if let Some(app_children) = as_op2(pool, lam_app, DIALECT_CORE, OP_CORE_APP, 0) {
+        let lam_id = app_children.0;
+        let arg_id = app_children.1;
+        let body_id = match as_op1(pool, lam_id, DIALECT_CORE, OP_CORE_LAM, 1) {
+            Some(b) => b,
+            None => return false,
+        };
+        is_subst_bvar(pool, body_id, arg_id, 0, out_id)
+    } else if let Some((arg_id, body_id)) = as_op2(pool, lam_app, DIALECT_CORE, OP_CORE_LET, 2) {
+        is_subst_bvar(pool, body_id, arg_id, 0, out_id)
+    } else if let Some((arg_id, body_id)) = as_op2(pool, lam_app, DIALECT_SSA, OP_SSA_LET, 2) {
+        is_subst_bvar(pool, body_id, arg_id, 0, out_id)
+    } else {
+        false
+    }
 }
 
 pub open spec fn spec_const_fold_valid(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> bool {
