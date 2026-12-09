@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 use strata::hash::Digest32;
 use strata::strata::{StrataRef, StrataStore};
+use strata::val64::{decode_ref44, encode_ref44, val_tag, Val64, ValTag, KIND_EXT};
 use strata::wire::{WireBudget, WireError};
 
+use crate::cap::CapPtr;
 use crate::proof::{
-    AxiomRule, ProofPool, ProofStep, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_SSA,
-    DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB,
-    OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET, OP_CORE_PAIR, OP_CORE_SND, OP_SSA_ADD,
-    OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG, OP_SSA_RET, OP_SSA_SUB, OP_TREE_APP, OP_TREE_LEAF,
+    AxiomRule, ProofPool, ProofStep, RuleBook, DIALECT_ARITH, DIALECT_CAP, DIALECT_CORE,
+    DIALECT_SSA, DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL,
+    OP_ARITH_NEG, OP_ARITH_SUB, OP_CAP_ALLOC, OP_CAP_ATTEN, OP_CAP_FOT_DEREF, OP_CAP_LOAD,
+    OP_CAP_PTR, OP_CAP_SCRUB, OP_CAP_STORE, OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET,
+    OP_CORE_PAIR, OP_CORE_SND, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG, OP_SSA_RET,
+    OP_SSA_SUB, OP_TREE_APP, OP_TREE_LEAF,
 };
 use crate::term::{TermNode, TermPool, MAX_TERM_DEPTH};
 
@@ -222,6 +226,49 @@ impl TermBuilder {
     pub fn ssa_ret(&mut self, v: u32) -> u32 {
         self.op(DIALECT_SSA, OP_SSA_RET, 0, &[v])
     }
+
+    // ---- Twizzler Object-Relative Capability Dialect Builders ----
+
+    pub fn cap_ptr(&mut self, obj_id: u32, offset: u32, span: u32, perms: u32, generation: u32) -> u32 {
+        let a0 = self.i64(obj_id as i64);
+        let a1 = self.i64(offset as i64);
+        let a2 = self.i64(span as i64);
+        let a3 = self.i64(perms as i64);
+        let a4 = self.i64(generation as i64);
+        self.op(DIALECT_CAP, OP_CAP_PTR, 0, &[a0, a1, a2, a3, a4])
+    }
+
+    pub fn cap_atten(&mut self, cap: u32, sub_off: u32, sub_span: u32, req_perms: u32) -> u32 {
+        let a1 = self.i64(sub_off as i64);
+        let a2 = self.i64(sub_span as i64);
+        let a3 = self.i64(req_perms as i64);
+        self.op(DIALECT_CAP, OP_CAP_ATTEN, 0, &[cap, a1, a2, a3])
+    }
+
+    pub fn cap_load(&mut self, mem: u32, cap: u32, idx: u32) -> u32 {
+        let idx_t = self.i64(idx as i64);
+        self.op(DIALECT_CAP, OP_CAP_LOAD, 0, &[mem, cap, idx_t])
+    }
+
+    pub fn cap_store(&mut self, mem: u32, cap: u32, idx: u32, val: u32) -> u32 {
+        let idx_t = self.i64(idx as i64);
+        self.op(DIALECT_CAP, OP_CAP_STORE, 0, &[mem, cap, idx_t, val])
+    }
+
+    pub fn cap_scrub(&mut self, mem: u32, cap: u32) -> u32 {
+        self.op(DIALECT_CAP, OP_CAP_SCRUB, 0, &[mem, cap])
+    }
+
+    pub fn cap_alloc(&mut self, mem: u32, len: u32, init_val: u32) -> u32 {
+        let len_t = self.i64(len as i64);
+        self.op(DIALECT_CAP, OP_CAP_ALLOC, 0, &[mem, len_t, init_val])
+    }
+
+    pub fn cap_fot_deref(&mut self, mem: u32, src_cap: u32, slot: u32, req_perms: u32) -> u32 {
+        let s_t = self.i64(slot as i64);
+        let p_t = self.i64(req_perms as i64);
+        self.op(DIALECT_CAP, OP_CAP_FOT_DEREF, 0, &[mem, src_cap, s_t, p_t])
+    }
 }
 
 /// Ergonomic builder for `ProofPool`.
@@ -320,6 +367,10 @@ impl ProofBuilder {
 
     pub fn tree_reduce(&mut self, lhs_id: u32, rhs_id: u32) -> u32 {
         self.push(ProofStep::TreeReduce { lhs_id, rhs_id })
+    }
+
+    pub fn cap_reduce(&mut self, lhs_id: u32, rhs_id: u32) -> u32 {
+        self.push(ProofStep::CapReduce { lhs_id, rhs_id })
     }
 }
 
@@ -957,4 +1008,95 @@ pub fn import_term_wire(
     let (store, root, digest, _stats) = StrataStore::import_wire(bytes, budget)?;
     let id = decode_term_strata(&store, root, out_pool)?;
     Ok((digest, id))
+}
+
+/// Encodes a capability's intra-object relative word offset into a canonical `strata` `Ref44` `Val64`.
+pub fn cap_offset_to_val64_ref44(cap: CapPtr) -> Val64 {
+    encode_ref44(KIND_EXT, cap.offset as i64)
+}
+
+/// Decodes an intra-object capability word offset from a `strata` `Ref44` `Val64`.
+pub fn val64_ref44_to_offset(val: Val64) -> Option<u32> {
+    if !matches!(val_tag(val), ValTag::Ref44) {
+        return None;
+    }
+    let (kind, rel) = decode_ref44(val);
+    if kind == KIND_EXT && rel >= 0 && rel <= u32::MAX as i64 {
+        Some(rel as u32)
+    } else {
+        None
+    }
+}
+
+/// Serializes a `CapPtr` (plus optional Twizzler FOT `Digest32`) into a `strata` `StrataStore` record.
+pub fn encode_cap_strata(
+    store: &mut StrataStore,
+    cap: CapPtr,
+    fot_digest: Option<Digest32>,
+) -> Result<StrataRef, StrataCodecError> {
+    let obj_r = store
+        .int(cap.obj_id as i64)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let off_r = store
+        .int(cap.offset as i64)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let sp_r = store
+        .int(cap.span as i64)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let p_r = store
+        .int(cap.perms as i64)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let g_r = store
+        .int(cap.generation as i64)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let d_r = match fot_digest {
+        Some(d) => store
+            .bin(&d)
+            .ok_or(StrataCodecError::StrataAllocFailed)?,
+        None => StrataStore::nil(),
+    };
+    store
+        .record_new(&[
+            (b"obj", obj_r),
+            (b"off", off_r),
+            (b"span", sp_r),
+            (b"perms", p_r),
+            (b"gen", g_r),
+            (b"fot", d_r),
+        ])
+        .ok_or(StrataCodecError::StrataAllocFailed)
+}
+
+pub fn decode_cap_strata(
+    store: &StrataStore,
+    r: StrataRef,
+) -> Result<(CapPtr, Option<Digest32>), StrataCodecError> {
+    let get_u32 = |field: &[u8]| -> Result<u32, StrataCodecError> {
+        let fr = store
+            .record_get(r, field)
+            .ok_or(StrataCodecError::MalformedRecord)?;
+        let v = store.read_i64(fr).ok_or(StrataCodecError::MalformedRecord)?;
+        u32::try_from(v).map_err(|_| StrataCodecError::MalformedRecord)
+    };
+    let cap = CapPtr {
+        obj_id: get_u32(b"obj")?,
+        offset: get_u32(b"off")?,
+        span: get_u32(b"span")?,
+        perms: get_u32(b"perms")?,
+        generation: get_u32(b"gen")?,
+    };
+    let fot_r = store
+        .record_get(r, b"fot")
+        .ok_or(StrataCodecError::MalformedRecord)?;
+    let fot_digest = if let Some(bytes) = store.read_bytes(fot_r) {
+        if bytes.len() != 32 {
+            return Err(StrataCodecError::MalformedRecord);
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        Some(arr)
+    } else {
+        None
+    };
+    Ok((cap, fot_digest))
 }

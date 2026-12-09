@@ -1,4 +1,5 @@
 use vstd::prelude::*;
+use crate::cap::{PERM_READ, PERM_SCRUB, PERM_WRITE};
 use crate::term::{is_subst_bvar, matches_inst, terms_struct_eq, TermNode, TermPool};
 #[cfg(verus_keep_ghost)]
 use crate::term::{
@@ -35,6 +36,15 @@ pub const OP_SSA_MUL: u32 = 3;
 pub const OP_SSA_NEG: u32 = 4;
 pub const OP_SSA_LET: u32 = 5;
 pub const OP_SSA_RET: u32 = 6;
+
+pub const DIALECT_CAP: u32 = 5;
+pub const OP_CAP_PTR: u32 = 1;
+pub const OP_CAP_ATTEN: u32 = 2;
+pub const OP_CAP_LOAD: u32 = 3;
+pub const OP_CAP_STORE: u32 = 4;
+pub const OP_CAP_SCRUB: u32 = 5;
+pub const OP_CAP_ALLOC: u32 = 6;
+pub const OP_CAP_FOT_DEREF: u32 = 7;
 
 pub const MAX_PROOF_STEPS: usize = 1_000_000;
 
@@ -89,6 +99,10 @@ pub enum ProofStep {
         lhs_id: u32,
         rhs_id: u32,
     },
+    CapReduce {
+        lhs_id: u32,
+        rhs_id: u32,
+    },
 }
 
 pub struct ProofPool {
@@ -108,6 +122,201 @@ pub enum ProofError {
     BetaMismatch,
     ConstFoldMismatch,
     TreeReduceMismatch,
+    CapReduceMismatch,
+}
+
+pub open spec fn spec_is_op3(
+    pool: &TermPool,
+    id: u32,
+    dialect: u32,
+    op: u32,
+    bind_mask: u32,
+) -> Option<(u32, u32, u32)> {
+    if !(spec_pool_wf(pool) && (id as int) < pool.nodes@.len()) {
+        None
+    } else {
+        match pool.nodes@[id as int] {
+            TermNode::Op { dialect: d, op: o, bind_mask: b, args_start: s, args_len: l } => {
+                if d == dialect && o == op && b == bind_mask && l == 3
+                    && (s as int) + 3 <= pool.args@.len()
+                {
+                    Some((spec_arg(pool, s, 0), spec_arg(pool, s, 1), spec_arg(pool, s, 2)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+pub open spec fn spec_is_op4(
+    pool: &TermPool,
+    id: u32,
+    dialect: u32,
+    op: u32,
+    bind_mask: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if !(spec_pool_wf(pool) && (id as int) < pool.nodes@.len()) {
+        None
+    } else {
+        match pool.nodes@[id as int] {
+            TermNode::Op { dialect: d, op: o, bind_mask: b, args_start: s, args_len: l } => {
+                if d == dialect && o == op && b == bind_mask && l == 4
+                    && (s as int) + 4 <= pool.args@.len()
+                {
+                    Some((
+                        spec_arg(pool, s, 0),
+                        spec_arg(pool, s, 1),
+                        spec_arg(pool, s, 2),
+                        spec_arg(pool, s, 3),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+pub open spec fn spec_is_op5(
+    pool: &TermPool,
+    id: u32,
+    dialect: u32,
+    op: u32,
+    bind_mask: u32,
+) -> Option<(u32, u32, u32, u32, u32)> {
+    if !(spec_pool_wf(pool) && (id as int) < pool.nodes@.len()) {
+        None
+    } else {
+        match pool.nodes@[id as int] {
+            TermNode::Op { dialect: d, op: o, bind_mask: b, args_start: s, args_len: l } => {
+                if d == dialect && o == op && b == bind_mask && l == 5
+                    && (s as int) + 5 <= pool.args@.len()
+                {
+                    Some((
+                        spec_arg(pool, s, 0),
+                        spec_arg(pool, s, 1),
+                        spec_arg(pool, s, 2),
+                        spec_arg(pool, s, 3),
+                        spec_arg(pool, s, 4),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn as_op3(pool: &TermPool, id: u32, dialect: u32, op: u32, bind_mask: u32) -> (res: Option<(u32, u32, u32)>)
+    requires
+        spec_pool_wf(pool),
+        (id as int) < pool.nodes@.len(),
+    ensures
+        res == spec_is_op3(pool, id, dialect, op, bind_mask),
+        match res {
+            Some((a, b, c)) => (a as int) < (id as int) && (b as int) < (id as int) && (c as int) < (id as int),
+            None => true,
+        },
+{
+    match pool.nodes[id as usize] {
+        TermNode::Op { dialect: d, op: o, bind_mask: b, args_start: s, args_len: l } => {
+            if d == dialect && o == op && b == bind_mask && l == 3 {
+                proof {
+                    lemma_op_child_lt(pool, id, s, l, 0);
+                    lemma_op_child_lt(pool, id, s, l, 1);
+                    lemma_op_child_lt(pool, id, s, l, 2);
+                }
+                let a = pool.args[s as usize];
+                let b_arg = pool.args[(s as usize) + 1];
+                let c = pool.args[(s as usize) + 2];
+                Some((a, b_arg, c))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn as_op4(pool: &TermPool, id: u32, dialect: u32, op: u32, bind_mask: u32) -> (res: Option<(u32, u32, u32, u32)>)
+    requires
+        spec_pool_wf(pool),
+        (id as int) < pool.nodes@.len(),
+    ensures
+        res == spec_is_op4(pool, id, dialect, op, bind_mask),
+        match res {
+            Some((a, b, c, d)) =>
+                (a as int) < (id as int)
+                && (b as int) < (id as int)
+                && (c as int) < (id as int)
+                && (d as int) < (id as int),
+            None => true,
+        },
+{
+    match pool.nodes[id as usize] {
+        TermNode::Op { dialect: d, op: o, bind_mask: b, args_start: s, args_len: l } => {
+            if d == dialect && o == op && b == bind_mask && l == 4 {
+                proof {
+                    lemma_op_child_lt(pool, id, s, l, 0);
+                    lemma_op_child_lt(pool, id, s, l, 1);
+                    lemma_op_child_lt(pool, id, s, l, 2);
+                    lemma_op_child_lt(pool, id, s, l, 3);
+                }
+                let a = pool.args[s as usize];
+                let b_arg = pool.args[(s as usize) + 1];
+                let c = pool.args[(s as usize) + 2];
+                let d_arg = pool.args[(s as usize) + 3];
+                Some((a, b_arg, c, d_arg))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn as_op5(pool: &TermPool, id: u32, dialect: u32, op: u32, bind_mask: u32) -> (res: Option<(u32, u32, u32, u32, u32)>)
+    requires
+        spec_pool_wf(pool),
+        (id as int) < pool.nodes@.len(),
+    ensures
+        res == spec_is_op5(pool, id, dialect, op, bind_mask),
+        match res {
+            Some((a, b, c, d, e)) =>
+                (a as int) < (id as int)
+                && (b as int) < (id as int)
+                && (c as int) < (id as int)
+                && (d as int) < (id as int)
+                && (e as int) < (id as int),
+            None => true,
+        },
+{
+    match pool.nodes[id as usize] {
+        TermNode::Op { dialect: d, op: o, bind_mask: b, args_start: s, args_len: l } => {
+            if d == dialect && o == op && b == bind_mask && l == 5 {
+                proof {
+                    lemma_op_child_lt(pool, id, s, l, 0);
+                    lemma_op_child_lt(pool, id, s, l, 1);
+                    lemma_op_child_lt(pool, id, s, l, 2);
+                    lemma_op_child_lt(pool, id, s, l, 3);
+                    lemma_op_child_lt(pool, id, s, l, 4);
+                }
+                let a = pool.args[s as usize];
+                let b_arg = pool.args[(s as usize) + 1];
+                let c = pool.args[(s as usize) + 2];
+                let d_arg = pool.args[(s as usize) + 3];
+                let e = pool.args[(s as usize) + 4];
+                Some((a, b_arg, c, d_arg, e))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 pub open spec fn spec_is_op2(
@@ -650,6 +859,367 @@ pub fn check_tree_reduce(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> (res: boo
     }
 }
 
+pub open spec fn spec_as_const_i64(pool: &TermPool, id: u32) -> Option<i64> {
+    if !(spec_pool_wf(pool) && (id as int) < pool.nodes@.len()) {
+        None
+    } else {
+        match pool.nodes@[id as int] {
+            TermNode::ConstI64 { val } => Some(val),
+            _ => None,
+        }
+    }
+}
+
+pub fn as_const_i64(pool: &TermPool, id: u32) -> (res: Option<i64>)
+    requires
+        spec_pool_wf(pool),
+        (id as int) < pool.nodes@.len(),
+    ensures
+        res == spec_as_const_i64(pool, id),
+{
+    match pool.nodes[id as usize] {
+        TermNode::ConstI64 { val } => Some(val),
+        _ => None,
+    }
+}
+
+pub open spec fn spec_as_cap_ptr(pool: &TermPool, id: u32) -> Option<(u32, u32, u32, u32, u32)> {
+    match spec_is_op5(pool, id, DIALECT_CAP, OP_CAP_PTR, 0) {
+        Some((a0, a1, a2, a3, a4)) => {
+            match (
+                spec_as_const_i64(pool, a0),
+                spec_as_const_i64(pool, a1),
+                spec_as_const_i64(pool, a2),
+                spec_as_const_i64(pool, a3),
+                spec_as_const_i64(pool, a4),
+            ) {
+                (Some(o), Some(off), Some(sp), Some(p), Some(g)) => {
+                    if 0 <= o && o <= u32::MAX as i64
+                        && 0 <= off && off <= u32::MAX as i64
+                        && 0 <= sp && sp <= u32::MAX as i64
+                        && 0 <= p && p <= 31i64
+                        && 1 <= g && g <= u32::MAX as i64
+                    {
+                        Some((o as u32, off as u32, sp as u32, p as u32, g as u32))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    }
+}
+
+pub fn as_cap_ptr(pool: &TermPool, id: u32) -> (res: Option<(u32, u32, u32, u32, u32)>)
+    requires
+        spec_pool_wf(pool),
+        (id as int) < pool.nodes@.len(),
+    ensures
+        res == spec_as_cap_ptr(pool, id),
+{
+    let (a0, a1, a2, a3, a4) = match as_op5(pool, id, DIALECT_CAP, OP_CAP_PTR, 0) {
+        Some(t) => t,
+        None => return None,
+    };
+    let o = match as_const_i64(pool, a0) {
+        Some(v) if 0 <= v && v <= u32::MAX as i64 => v as u32,
+        _ => return None,
+    };
+    let off = match as_const_i64(pool, a1) {
+        Some(v) if 0 <= v && v <= u32::MAX as i64 => v as u32,
+        _ => return None,
+    };
+    let sp = match as_const_i64(pool, a2) {
+        Some(v) if 0 <= v && v <= u32::MAX as i64 => v as u32,
+        _ => return None,
+    };
+    let p = match as_const_i64(pool, a3) {
+        Some(v) if 0 <= v && v <= 31i64 => v as u32,
+        _ => return None,
+    };
+    let g = match as_const_i64(pool, a4) {
+        Some(v) if 1 <= v && v <= u32::MAX as i64 => v as u32,
+        _ => return None,
+    };
+    Some((o, off, sp, p, g))
+}
+
+/// Verified equational rules for Twizzler-style object-relative capabilities (`DIALECT_CAP`):
+/// 1. Attenuation fusion / evaluation: `atten(cap_ptr(o, off, sp, p, g), so, ss, rp) ≡ cap_ptr(o, off + so, ss, rp, g)`
+/// 2. Attenuation load commutation: `load(mem, atten(c, so, ss, rp), idx) ≡ load(mem, c, so + idx)`
+/// 3. Load-after-store forwarding (same capability + same idx): `load(store(mem, c, idx, v), c, idx) ≡ v`
+/// 4. Disjoint load-after-store commutation (`o1 != o2` or `off1 + idx1 != off2 + idx2`)
+/// 5. Dead store elimination before `secure_scrub`: `scrub(store(mem, c1, idx, v), c2) ≡ scrub(mem, c2)`
+pub open spec fn spec_cap_reduce_valid(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> bool {
+    if !(spec_pool_wf(pool)
+        && (lhs_id as int) < pool.nodes@.len()
+        && (rhs_id as int) < pool.nodes@.len())
+    {
+        false
+    } else if let Some((c_id, so_id, ss_id, rp_id)) = spec_is_op4(pool, lhs_id, DIALECT_CAP, OP_CAP_ATTEN, 0) {
+        match (
+            spec_as_cap_ptr(pool, c_id),
+            spec_as_const_i64(pool, so_id),
+            spec_as_const_i64(pool, ss_id),
+            spec_as_const_i64(pool, rp_id),
+            spec_as_cap_ptr(pool, rhs_id),
+        ) {
+            (
+                Some((o1, off1, sp1, p1, g1)),
+                Some(so),
+                Some(ss),
+                Some(rp),
+                Some((o2, off2, sp2, p2, g2)),
+            ) => {
+                0 <= so && 0 <= ss && 0 <= rp && rp <= 31
+                    && (((rp as u32) & p1) == (rp as u32))
+                    && so + ss <= sp1 as int
+                    && (off1 as int) + so <= u32::MAX as int
+                    && o2 == o1
+                    && off2 as int == (off1 as int) + so
+                    && sp2 as int == ss
+                    && p2 == (rp as u32)
+                    && g2 == g1
+            }
+            _ => false,
+        }
+    } else if let Some((mem_id, cap_id, idx_id)) = spec_is_op3(pool, lhs_id, DIALECT_CAP, OP_CAP_LOAD, 0) {
+        // Rule 2: load(mem, atten(c, so, ss, rp), idx) ≡ load(mem, c, so + idx)
+        let rule2 = match (
+            spec_is_op4(pool, cap_id, DIALECT_CAP, OP_CAP_ATTEN, 0),
+            spec_as_const_i64(pool, idx_id),
+            spec_is_op3(pool, rhs_id, DIALECT_CAP, OP_CAP_LOAD, 0),
+        ) {
+            (Some((c_inner, so_id, ss_id, rp_id)), Some(idx), Some((rmem, rc, ridx_id))) => {
+                match (
+                    spec_as_const_i64(pool, so_id),
+                    spec_as_const_i64(pool, ss_id),
+                    spec_as_const_i64(pool, rp_id),
+                    spec_as_const_i64(pool, ridx_id),
+                ) {
+                    (Some(so), Some(ss), Some(rp), Some(ridx)) => {
+                        0 <= so && so <= u32::MAX as i64
+                            && 0 <= ss && ss <= u32::MAX as i64
+                            && 0 <= rp && rp <= 31
+                            && (((rp as u32) & PERM_READ) != 0u32)
+                            && 0 <= idx && idx < ss
+                            && ridx == so + idx
+                            && (rmem as int) < pool.nodes@.len()
+                            && (rc as int) < pool.nodes@.len()
+                            && spec_terms_struct_eq(pool, mem_id, pool, rmem)
+                            && spec_terms_struct_eq(pool, c_inner, pool, rc)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        // Rule 3 & 4: load(store(mem, c1, i1, v), c2, i2)
+        let rule34 = match (
+            spec_is_op4(pool, mem_id, DIALECT_CAP, OP_CAP_STORE, 0),
+            spec_as_const_i64(pool, idx_id),
+        ) {
+            (Some((inner_mem, c1, i1_id, val_id)), Some(i2)) => {
+                match (
+                    spec_as_cap_ptr(pool, c1),
+                    spec_as_const_i64(pool, i1_id),
+                    spec_as_cap_ptr(pool, cap_id),
+                ) {
+                    (Some((o1, off1, sp1, p1, g1)), Some(i1), Some((o2, off2, sp2, p2, g2))) => {
+                        let valid_wr = (p1 & PERM_WRITE) != 0u32 && 0 <= i1 && i1 < sp1 as int;
+                        let valid_rd = (p2 & PERM_READ) != 0u32 && 0 <= i2 && i2 < sp2 as int;
+                        let same_fwd = valid_wr && valid_rd
+                            && o1 == o2 && g1 == g2
+                            && off1 <= off2
+                            && (off2 as int) + (sp2 as int) <= (off1 as int) + (sp1 as int)
+                            && (off1 as int) + i1 == (off2 as int) + i2
+                            && (val_id as int) < pool.nodes@.len()
+                            && spec_terms_struct_eq(pool, rhs_id, pool, val_id);
+                        let disjoint_comm = valid_wr && valid_rd
+                            && (o1 != o2 || ((off1 as int) + i1 != (off2 as int) + i2))
+                            && match spec_is_op3(pool, rhs_id, DIALECT_CAP, OP_CAP_LOAD, 0) {
+                                Some((rm, rc2, ri2)) => {
+                                    (rm as int) < pool.nodes@.len()
+                                        && (rc2 as int) < pool.nodes@.len()
+                                        && (ri2 as int) < pool.nodes@.len()
+                                        && spec_terms_struct_eq(pool, inner_mem, pool, rm)
+                                        && spec_terms_struct_eq(pool, cap_id, pool, rc2)
+                                        && spec_terms_struct_eq(pool, idx_id, pool, ri2)
+                                }
+                                None => false,
+                            };
+                        same_fwd || disjoint_comm
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        rule2 || rule34
+    } else if let Some((mem_id, scrub_cap)) = spec_is_op2(pool, lhs_id, DIALECT_CAP, OP_CAP_SCRUB, 0) {
+        // Rule 5: scrub(store(mem, c1, i1, val), c2) ≡ scrub(mem, c2)
+        match (
+            spec_is_op4(pool, mem_id, DIALECT_CAP, OP_CAP_STORE, 0),
+            spec_is_op2(pool, rhs_id, DIALECT_CAP, OP_CAP_SCRUB, 0),
+        ) {
+            (Some((inner_mem, c1, i1_id, _val_id)), Some((rm, rc2))) => {
+                match (
+                    spec_as_cap_ptr(pool, c1),
+                    spec_as_const_i64(pool, i1_id),
+                    spec_as_cap_ptr(pool, scrub_cap),
+                ) {
+                    (Some((o1, off1, sp1, p1, _g1)), Some(i1), Some((o2, off2, sp2, p2, _g2))) => {
+                        o1 == o2
+                            && off2 == 0u32
+                            && (p1 & PERM_WRITE) != 0u32
+                            && (p2 & PERM_SCRUB) != 0u32
+                            && 0 <= i1 && i1 < sp1 as int
+                            && (off1 as int) + i1 < sp2 as int
+                            && (rm as int) < pool.nodes@.len()
+                            && (rc2 as int) < pool.nodes@.len()
+                            && spec_terms_struct_eq(pool, inner_mem, pool, rm)
+                            && spec_terms_struct_eq(pool, scrub_cap, pool, rc2)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+pub fn check_cap_reduce(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> (res: bool)
+    requires
+        spec_pool_wf(pool),
+        (lhs_id as int) < pool.nodes@.len(),
+        (rhs_id as int) < pool.nodes@.len(),
+    ensures
+        res == spec_cap_reduce_valid(pool, lhs_id, rhs_id),
+{
+    if let Some((c_id, so_id, ss_id, rp_id)) = as_op4(pool, lhs_id, DIALECT_CAP, OP_CAP_ATTEN, 0) {
+        let (o1, off1, sp1, p1, g1) = match as_cap_ptr(pool, c_id) {
+            Some(t) => t,
+            None => return false,
+        };
+        let so = match as_const_i64(pool, so_id) {
+            Some(v) if 0 <= v => v,
+            _ => return false,
+        };
+        let ss = match as_const_i64(pool, ss_id) {
+            Some(v) if 0 <= v => v,
+            _ => return false,
+        };
+        let rp = match as_const_i64(pool, rp_id) {
+            Some(v) if 0 <= v && v <= 31 => v,
+            _ => return false,
+        };
+        let (o2, off2, sp2, p2, g2) = match as_cap_ptr(pool, rhs_id) {
+            Some(t) => t,
+            None => return false,
+        };
+        ((rp as u32) & p1) == (rp as u32)
+            && so <= sp1 as i64
+            && ss <= (sp1 as i64) - so
+            && (off1 as i64) + so <= u32::MAX as i64
+            && o2 == o1
+            && (off2 as i64) == (off1 as i64) + so
+            && (sp2 as i64) == ss
+            && p2 == (rp as u32)
+            && g2 == g1
+    } else if let Some((mem_id, cap_id, idx_id)) = as_op3(pool, lhs_id, DIALECT_CAP, OP_CAP_LOAD, 0) {
+        let rule2 = if let (Some((c_inner, so_id, ss_id, rp_id)), Some(idx), Some((rmem, rc, ridx_id))) = (
+            as_op4(pool, cap_id, DIALECT_CAP, OP_CAP_ATTEN, 0),
+            as_const_i64(pool, idx_id),
+            as_op3(pool, rhs_id, DIALECT_CAP, OP_CAP_LOAD, 0),
+        ) {
+            if let (Some(so), Some(ss), Some(rp), Some(ridx)) = (
+                as_const_i64(pool, so_id),
+                as_const_i64(pool, ss_id),
+                as_const_i64(pool, rp_id),
+                as_const_i64(pool, ridx_id),
+            ) {
+                0 <= so && so <= u32::MAX as i64
+                    && 0 <= ss && ss <= u32::MAX as i64
+                    && 0 <= rp && rp <= 31
+                    && (((rp as u32) & PERM_READ) != 0u32)
+                    && 0 <= idx && idx < ss
+                    && ridx == so + idx
+                    && terms_struct_eq(pool, mem_id, pool, rmem)
+                    && terms_struct_eq(pool, c_inner, pool, rc)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let rule34 = if let (Some((inner_mem, c1, i1_id, val_id)), Some(i2)) = (
+            as_op4(pool, mem_id, DIALECT_CAP, OP_CAP_STORE, 0),
+            as_const_i64(pool, idx_id),
+        ) {
+            if let (Some((o1, off1, sp1, p1, g1)), Some(i1), Some((o2, off2, sp2, p2, g2))) = (
+                as_cap_ptr(pool, c1),
+                as_const_i64(pool, i1_id),
+                as_cap_ptr(pool, cap_id),
+            ) {
+                let valid_wr = (p1 & PERM_WRITE) != 0u32 && 0 <= i1 && i1 < sp1 as i64;
+                let valid_rd = (p2 & PERM_READ) != 0u32 && 0 <= i2 && i2 < sp2 as i64;
+                let same_fwd = valid_wr && valid_rd
+                    && o1 == o2 && g1 == g2
+                    && off1 <= off2
+                    && (off2 as i64) + (sp2 as i64) <= (off1 as i64) + (sp1 as i64)
+                    && (off1 as i64) + i1 == (off2 as i64) + i2
+                    && terms_struct_eq(pool, rhs_id, pool, val_id);
+                let disjoint_comm = valid_wr && valid_rd
+                    && (o1 != o2 || ((off1 as i64) + i1 != (off2 as i64) + i2))
+                    && match as_op3(pool, rhs_id, DIALECT_CAP, OP_CAP_LOAD, 0) {
+                        Some((rm, rc2, ri2)) => {
+                            terms_struct_eq(pool, inner_mem, pool, rm)
+                                && terms_struct_eq(pool, cap_id, pool, rc2)
+                                && terms_struct_eq(pool, idx_id, pool, ri2)
+                        }
+                        None => false,
+                    };
+                same_fwd || disjoint_comm
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        rule2 || rule34
+    } else if let Some((mem_id, scrub_cap)) = as_op2(pool, lhs_id, DIALECT_CAP, OP_CAP_SCRUB, 0) {
+        if let (Some((inner_mem, c1, i1_id, _val_id)), Some((rm, rc2))) = (
+            as_op4(pool, mem_id, DIALECT_CAP, OP_CAP_STORE, 0),
+            as_op2(pool, rhs_id, DIALECT_CAP, OP_CAP_SCRUB, 0),
+        ) {
+            if let (Some((o1, off1, sp1, p1, _g1)), Some(i1), Some((o2, off2, sp2, p2, _g2))) = (
+                as_cap_ptr(pool, c1),
+                as_const_i64(pool, i1_id),
+                as_cap_ptr(pool, scrub_cap),
+            ) {
+                o1 == o2
+                    && off2 == 0u32
+                    && (p1 & PERM_WRITE) != 0u32
+                    && (p2 & PERM_SCRUB) != 0u32
+                    && 0 <= i1 && i1 < sp1 as i64
+                    && (off1 as i64) + i1 < sp2 as i64
+                    && terms_struct_eq(pool, inner_mem, pool, rm)
+                    && terms_struct_eq(pool, scrub_cap, pool, rc2)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
 #[verifier::opaque]
 pub open spec fn spec_sub_step(proofs: &ProofPool, start: u32, k: int) -> u32 {
     proofs.sub_steps@[(start as int) + k]
@@ -778,6 +1348,9 @@ pub open spec fn spec_proof_valid(
             }
             ProofStep::TreeReduce { lhs_id, rhs_id } => {
                 lhs == lhs_id && rhs == rhs_id && spec_tree_reduce_valid(pool, lhs_id, rhs_id)
+            }
+            ProofStep::CapReduce { lhs_id, rhs_id } => {
+                lhs == lhs_id && rhs == rhs_id && spec_cap_reduce_valid(pool, lhs_id, rhs_id)
             }
         }
     }
@@ -1102,6 +1675,15 @@ fn verify_step_memo(
             }
             if !check_tree_reduce(pool, lhs_id, rhs_id) {
                 return Err(ProofError::TreeReduceMismatch);
+            }
+            (lhs_id, rhs_id)
+        }
+        ProofStep::CapReduce { lhs_id, rhs_id } => {
+            if (lhs_id as usize) >= n_nodes || (rhs_id as usize) >= n_nodes {
+                return Err(ProofError::OutOfBounds);
+            }
+            if !check_cap_reduce(pool, lhs_id, rhs_id) {
+                return Err(ProofError::CapReduceMismatch);
             }
             (lhs_id, rhs_id)
         }

@@ -5,11 +5,13 @@ use slate::{
     WhereClause, ValueType,
 };
 
+use crate::cap::{PERM_READ, PERM_SCRUB, PERM_WRITE};
 use crate::dialect::ProofBuilder;
 use crate::proof::{
-    verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_TREE,
-    OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB,
-    OP_CORE_APP, OP_CORE_LAM, OP_TREE_APP, OP_TREE_LEAF,
+    verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CAP, DIALECT_CORE,
+    DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG,
+    OP_ARITH_SUB, OP_CAP_ATTEN, OP_CAP_LOAD, OP_CAP_PTR, OP_CAP_SCRUB, OP_CAP_STORE, OP_CORE_APP,
+    OP_CORE_LAM, OP_TREE_APP, OP_TREE_LEAF,
 };
 use crate::term::{TermNode, TermPool};
 
@@ -65,6 +67,10 @@ pub enum EdgeJustif {
         rhs_nid: ENodeId,
     },
     Tree {
+        lhs_nid: ENodeId,
+        rhs_nid: ENodeId,
+    },
+    Cap {
         lhs_nid: ENodeId,
         rhs_nid: ENodeId,
     },
@@ -200,22 +206,32 @@ impl EGraph {
     ) -> ENodeId {
         if let Some(&existing) = self.hashcons.get(&key) {
             // Even if canonical key already exists, if `term_id` differs from `existing`'s term_id
-            // (e.g. congruence over already-merged children!), create a concrete ENode for `term_id`
-            // and merge it with `existing` via Cong so proofs stay 100% exact!
+            // (e.g. congruence over already-merged children!), reuse an existing node in the same
+            // class if one already has `term_id`; otherwise create a concrete ENode and merge via Cong.
             if self.enodes[existing as usize].term_id == term_id {
                 return existing;
             }
+            let cls = self.find_mut(existing);
+            if let Some(cd) = self.classes.get(&cls) {
+                for &cand in &cd.nodes {
+                    if self.enodes[cand as usize].term_id == term_id {
+                        return cand;
+                    }
+                }
+            }
             let nid = self.push_raw_enode(term_id, dialect, op, bind_mask, orig_children.clone(), kind);
-            let pairs: Vec<(ENodeId, ENodeId)> = orig_children
-                .into_iter()
-                .zip(self.enodes[existing as usize].orig_children.iter().copied())
+            let pairs: Vec<(ENodeId, ENodeId)> = self.enodes[existing as usize]
+                .orig_children
+                .iter()
+                .copied()
+                .zip(orig_children)
                 .collect();
             self.union_with_justif(
-                nid,
                 existing,
+                nid,
                 EdgeJustif::Cong {
-                    lhs_nid: nid,
-                    rhs_nid: existing,
+                    lhs_nid: existing,
+                    rhs_nid: nid,
                     child_pairs: pairs,
                 },
             );
@@ -383,7 +399,9 @@ impl EGraph {
     }
 
     /// Restores the congruence invariant after unions (`Cong` edges recorded cleanly).
-    pub fn rebuild(&mut self) {
+    /// Returns `true` if any congruence union occurred.
+    pub fn rebuild(&mut self) -> bool {
+        let mut any_union = false;
         while !self.pending_merges.is_empty() {
             let todo = std::mem::take(&mut self.pending_merges);
             let mut work_classes = HashSet::new();
@@ -401,27 +419,30 @@ impl EGraph {
                 let key = self.canonical_key_for_record(&rec);
                 if let Some(&existing) = self.hashcons.get(&key) {
                     if self.find_mut(existing) != self.find_mut(pnid) {
-                        let pairs: Vec<(ENodeId, ENodeId)> = rec
+                        let pairs: Vec<(ENodeId, ENodeId)> = self.enodes[existing as usize]
                             .orig_children
                             .iter()
                             .copied()
-                            .zip(self.enodes[existing as usize].orig_children.iter().copied())
+                            .zip(rec.orig_children.iter().copied())
                             .collect();
-                        self.union_with_justif(
-                            pnid,
+                        if self.union_with_justif(
                             existing,
+                            pnid,
                             EdgeJustif::Cong {
-                                lhs_nid: pnid,
-                                rhs_nid: existing,
+                                lhs_nid: existing,
+                                rhs_nid: pnid,
                                 child_pairs: pairs,
                             },
-                        );
+                        ) {
+                            any_union = true;
+                        }
                     }
                 } else {
                     self.hashcons.insert(key, pnid);
                 }
             }
         }
+        any_union
     }
 
     /// Matches `pat_pool[pat_id]` against `eclass` (concrete `ENode` witnesses), returning
@@ -754,15 +775,387 @@ impl EGraph {
                 {
                     merges_this_iter += self.try_tree_reduce_enode(nid);
                 }
+                // 2d. Twizzler Capability Reductions (DIALECT_CAP)
+                if rec.dialect == DIALECT_CAP && rec.bind_mask == 0 {
+                    merges_this_iter += self.try_cap_reduce_enode(nid);
+                }
             }
 
-            self.rebuild();
+            let rebuilt_merges = self.rebuild();
             total_merges += merges_this_iter;
-            if merges_this_iter == 0 {
+            if merges_this_iter == 0 && !rebuilt_merges {
                 break;
             }
         }
         total_merges
+    }
+
+    fn try_cap_reduce_enode(&mut self, nid: ENodeId) -> usize {
+        let mut merges = 0usize;
+        let rec = self.enodes[nid as usize].clone();
+        match (rec.op, rec.orig_children.as_slice()) {
+            // Rule 1: atten(cap_ptr(o, off, sp, p, g), so, ss, rp) -> cap_ptr(o, off + so, ss, rp, g)
+            (OP_CAP_ATTEN, &[c_arg, so_arg, ss_arg, rp_arg]) => {
+                let c_cls = self.find_mut(c_arg);
+                let so_cls = self.find_mut(so_arg);
+                let ss_cls = self.find_mut(ss_arg);
+                let rp_cls = self.find_mut(rp_arg);
+                let (Some(so_nid), Some(ss_nid), Some(rp_nid)) = (
+                    self.find_const_i64_in_class(so_cls),
+                    self.find_const_i64_in_class(ss_cls),
+                    self.find_const_i64_in_class(rp_cls),
+                ) else {
+                    return 0;
+                };
+                let (
+                    ENodeKind::ConstI64(so),
+                    ENodeKind::ConstI64(ss),
+                    ENodeKind::ConstI64(rp),
+                ) = (
+                    self.enodes[so_nid as usize].kind.clone(),
+                    self.enodes[ss_nid as usize].kind.clone(),
+                    self.enodes[rp_nid as usize].kind.clone(),
+                )
+                else {
+                    return 0;
+                };
+                if so < 0 || ss < 0 || rp < 0 || rp > 31 {
+                    return 0;
+                }
+                let cap_nids: Vec<ENodeId> = self.classes[&c_cls].nodes.clone();
+                for cnid in cap_nids {
+                    if let Some((o, off, sp, p, g)) = self.as_cap_ptr_enode(cnid) {
+                        if ((rp as u32) & p) == (rp as u32)
+                            && so <= sp as i64
+                            && ss <= (sp as i64) - so
+                            && (off as i64) + so <= u32::MAX as i64
+                        {
+                            let lhs_nid = self.add_op(
+                                DIALECT_CAP,
+                                OP_CAP_ATTEN,
+                                0,
+                                &[cnid, so_nid, ss_nid, rp_nid],
+                            );
+                            if self.find_mut(lhs_nid) != self.find_mut(nid) {
+                                continue;
+                            }
+                            let rhs_nid =
+                                self.add_cap_ptr_enode(o, (off as i64 + so) as u32, ss as u32, rp as u32, g);
+                            if self.union_with_justif(
+                                lhs_nid,
+                                rhs_nid,
+                                EdgeJustif::Cap { lhs_nid, rhs_nid },
+                            ) {
+                                merges += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // Rule 2, 3, 4: load(mem, cap, idx)
+            (OP_CAP_LOAD, &[mem_arg, cap_arg, idx_arg]) => {
+                let mem_cls = self.find_mut(mem_arg);
+                let cap_cls = self.find_mut(cap_arg);
+                let idx_cls = self.find_mut(idx_arg);
+                let Some(idx_nid) = self.find_const_i64_in_class(idx_cls) else {
+                    return 0;
+                };
+                let ENodeKind::ConstI64(idx) = self.enodes[idx_nid as usize].kind else {
+                    return 0;
+                };
+                let mem_rep = self.classes[&mem_cls].nodes[0];
+
+                // Rule 2: load(mem, atten(c, so, ss, rp), idx) -> load(mem, c, so + idx)
+                let atten_nids: Vec<ENodeId> = self.classes[&cap_cls]
+                    .nodes
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let r = &self.enodes[id as usize];
+                        matches!(r.kind, ENodeKind::Op)
+                            && r.dialect == DIALECT_CAP
+                            && r.op == OP_CAP_ATTEN
+                            && r.orig_children.len() == 4
+                    })
+                    .collect();
+                for anid in atten_nids {
+                    let ach = self.enodes[anid as usize].orig_children.clone();
+                    let so_cls = self.find_mut(ach[1]);
+                    let ss_cls = self.find_mut(ach[2]);
+                    let rp_cls = self.find_mut(ach[3]);
+                    if let (Some(so_n), Some(ss_n), Some(rp_n)) = (
+                        self.find_const_i64_in_class(so_cls),
+                        self.find_const_i64_in_class(ss_cls),
+                        self.find_const_i64_in_class(rp_cls),
+                    ) {
+                        if let (
+                            ENodeKind::ConstI64(so),
+                            ENodeKind::ConstI64(ss),
+                            ENodeKind::ConstI64(rp),
+                        ) = (
+                            self.enodes[so_n as usize].kind.clone(),
+                            self.enodes[ss_n as usize].kind.clone(),
+                            self.enodes[rp_n as usize].kind.clone(),
+                        ) {
+                            if 0 <= so
+                                && so <= u32::MAX as i64
+                                && 0 <= ss
+                                && ss <= u32::MAX as i64
+                                && 0 <= rp
+                                && rp <= 31
+                                && ((rp as u32) & PERM_READ) != 0
+                                && 0 <= idx
+                                && idx < ss
+                            {
+                                let exact_atten = self.add_op(
+                                    DIALECT_CAP,
+                                    OP_CAP_ATTEN,
+                                    0,
+                                    &[ach[0], so_n, ss_n, rp_n],
+                                );
+                                let lhs_nid = self.add_op(
+                                    DIALECT_CAP,
+                                    OP_CAP_LOAD,
+                                    0,
+                                    &[mem_rep, exact_atten, idx_nid],
+                                );
+                                if self.find_mut(lhs_nid) == self.find_mut(nid) {
+                                    let ridx_n = self.add_i64(so + idx);
+                                    let rhs_nid = self.add_op(
+                                        DIALECT_CAP,
+                                        OP_CAP_LOAD,
+                                        0,
+                                        &[mem_rep, ach[0], ridx_n],
+                                    );
+                                    if self.union_with_justif(
+                                        lhs_nid,
+                                        rhs_nid,
+                                        EdgeJustif::Cap { lhs_nid, rhs_nid },
+                                    ) {
+                                        merges += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Rule 3 & 4: load(store(inner_mem, c1, i1, val), c2, idx)
+                let store_nids: Vec<ENodeId> = self.classes[&mem_cls]
+                    .nodes
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let r = &self.enodes[id as usize];
+                        matches!(r.kind, ENodeKind::Op)
+                            && r.dialect == DIALECT_CAP
+                            && r.op == OP_CAP_STORE
+                            && r.orig_children.len() == 4
+                    })
+                    .collect();
+                let cap2_nids: Vec<ENodeId> = self.classes[&cap_cls].nodes.clone();
+                for snid in store_nids {
+                    let sch = self.enodes[snid as usize].orig_children.clone();
+                    let c1_cls = self.find_mut(sch[1]);
+                    let i1_cls = self.find_mut(sch[2]);
+                    let Some(i1_nid) = self.find_const_i64_in_class(i1_cls) else {
+                        continue;
+                    };
+                    let ENodeKind::ConstI64(i1) = self.enodes[i1_nid as usize].kind else {
+                        continue;
+                    };
+                    let c1_nids: Vec<ENodeId> = self.classes[&c1_cls].nodes.clone();
+                    for &c1n in &c1_nids {
+                        let Some((o1, off1, sp1, p1, g1)) = self.as_cap_ptr_enode(c1n) else {
+                            continue;
+                        };
+                        if (p1 & PERM_WRITE) == 0 || i1 < 0 || i1 >= sp1 as i64 {
+                            continue;
+                        }
+                        for &c2n in &cap2_nids {
+                            let Some((o2, off2, sp2, p2, g2)) = self.as_cap_ptr_enode(c2n) else {
+                                continue;
+                            };
+                            if (p2 & PERM_READ) == 0 || idx < 0 || idx >= sp2 as i64 {
+                                continue;
+                            }
+                            let exact_store = self.add_op(
+                                DIALECT_CAP,
+                                OP_CAP_STORE,
+                                0,
+                                &[sch[0], c1n, i1_nid, sch[3]],
+                            );
+                            let lhs_nid = self.add_op(
+                                DIALECT_CAP,
+                                OP_CAP_LOAD,
+                                0,
+                                &[exact_store, c2n, idx_nid],
+                            );
+                            if self.find_mut(lhs_nid) != self.find_mut(nid) {
+                                continue;
+                            }
+                            if o1 == o2
+                                && g1 == g2
+                                && off1 <= off2
+                                && (off2 as i64) + (sp2 as i64) <= (off1 as i64) + (sp1 as i64)
+                                && (off1 as i64) + i1 == (off2 as i64) + idx
+                            {
+                                let rhs_nid = sch[3];
+                                if self.union_with_justif(
+                                    lhs_nid,
+                                    rhs_nid,
+                                    EdgeJustif::Cap { lhs_nid, rhs_nid },
+                                ) {
+                                    merges += 1;
+                                }
+                            } else if o1 != o2 || ((off1 as i64) + i1 != (off2 as i64) + idx) {
+                                let rhs_nid = self.add_op(
+                                    DIALECT_CAP,
+                                    OP_CAP_LOAD,
+                                    0,
+                                    &[sch[0], c2n, idx_nid],
+                                );
+                                if self.union_with_justif(
+                                    lhs_nid,
+                                    rhs_nid,
+                                    EdgeJustif::Cap { lhs_nid, rhs_nid },
+                                ) {
+                                    merges += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Rule 5: scrub(store(inner_mem, c1, i1, val), c2) -> scrub(inner_mem, c2)
+            (OP_CAP_SCRUB, &[mem_arg, scrub_cap_arg]) => {
+                let mem_cls = self.find_mut(mem_arg);
+                let sc_cls = self.find_mut(scrub_cap_arg);
+                let store_nids: Vec<ENodeId> = self.classes[&mem_cls]
+                    .nodes
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let r = &self.enodes[id as usize];
+                        matches!(r.kind, ENodeKind::Op)
+                            && r.dialect == DIALECT_CAP
+                            && r.op == OP_CAP_STORE
+                            && r.orig_children.len() == 4
+                    })
+                    .collect();
+                let c2_nids: Vec<ENodeId> = self.classes[&sc_cls].nodes.clone();
+                for snid in store_nids {
+                    let sch = self.enodes[snid as usize].orig_children.clone();
+                    let c1_cls = self.find_mut(sch[1]);
+                    let i1_cls = self.find_mut(sch[2]);
+                    let Some(i1_nid) = self.find_const_i64_in_class(i1_cls) else {
+                        continue;
+                    };
+                    let ENodeKind::ConstI64(i1) = self.enodes[i1_nid as usize].kind else {
+                        continue;
+                    };
+                    let c1_nids: Vec<ENodeId> = self.classes[&c1_cls].nodes.clone();
+                    for &c1n in &c1_nids {
+                        let Some((o1, off1, sp1, p1, _g1)) = self.as_cap_ptr_enode(c1n) else {
+                            continue;
+                        };
+                        if (p1 & PERM_WRITE) == 0 || i1 < 0 || i1 >= sp1 as i64 {
+                            continue;
+                        }
+                        for &c2n in &c2_nids {
+                            let Some((o2, off2, sp2, p2, _g2)) = self.as_cap_ptr_enode(c2n) else {
+                                continue;
+                            };
+                            if o1 == o2
+                                && off2 == 0
+                                && (p2 & PERM_SCRUB) != 0
+                                && (off1 as i64) + i1 < sp2 as i64
+                            {
+                                let exact_store = self.add_op(
+                                    DIALECT_CAP,
+                                    OP_CAP_STORE,
+                                    0,
+                                    &[sch[0], c1n, i1_nid, sch[3]],
+                                );
+                                let lhs_nid =
+                                    self.add_op(DIALECT_CAP, OP_CAP_SCRUB, 0, &[exact_store, c2n]);
+                                if self.find_mut(lhs_nid) != self.find_mut(nid) {
+                                    continue;
+                                }
+                                let rhs_nid =
+                                    self.add_op(DIALECT_CAP, OP_CAP_SCRUB, 0, &[sch[0], c2n]);
+                                if self.union_with_justif(
+                                    lhs_nid,
+                                    rhs_nid,
+                                    EdgeJustif::Cap { lhs_nid, rhs_nid },
+                                ) {
+                                    merges += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        merges
+    }
+
+    fn as_cap_ptr_enode(&self, nid: ENodeId) -> Option<(u32, u32, u32, u32, u32)> {
+        let r = &self.enodes[nid as usize];
+        if !matches!(r.kind, ENodeKind::Op)
+            || r.dialect != DIALECT_CAP
+            || r.op != OP_CAP_PTR
+            || r.bind_mask != 0
+            || r.orig_children.len() != 5
+        {
+            return None;
+        }
+        let val_of = |cnid: ENodeId| -> Option<i64> {
+            let cls = self.find(cnid);
+            let n = self.find_const_i64_in_class(cls)?;
+            if let ENodeKind::ConstI64(v) = self.enodes[n as usize].kind {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        let o = val_of(r.orig_children[0])?;
+        let off = val_of(r.orig_children[1])?;
+        let sp = val_of(r.orig_children[2])?;
+        let p = val_of(r.orig_children[3])?;
+        let g = val_of(r.orig_children[4])?;
+        if 0 <= o
+            && o <= u32::MAX as i64
+            && 0 <= off
+            && off <= u32::MAX as i64
+            && 0 <= sp
+            && sp <= u32::MAX as i64
+            && 0 <= p
+            && p <= 31
+            && 1 <= g
+            && g <= u32::MAX as i64
+        {
+            // Ensure the children are literally ConstI64 (not nested exprs) so `check_cap_reduce` agrees.
+            if matches!(self.enodes[r.orig_children[0] as usize].kind, ENodeKind::ConstI64(_))
+                && matches!(self.enodes[r.orig_children[1] as usize].kind, ENodeKind::ConstI64(_))
+                && matches!(self.enodes[r.orig_children[2] as usize].kind, ENodeKind::ConstI64(_))
+                && matches!(self.enodes[r.orig_children[3] as usize].kind, ENodeKind::ConstI64(_))
+                && matches!(self.enodes[r.orig_children[4] as usize].kind, ENodeKind::ConstI64(_))
+            {
+                return Some((o as u32, off as u32, sp as u32, p as u32, g as u32));
+            }
+        }
+        None
+    }
+
+    fn add_cap_ptr_enode(&mut self, o: u32, off: u32, sp: u32, p: u32, g: u32) -> ENodeId {
+        let a0 = self.add_i64(o as i64);
+        let a1 = self.add_i64(off as i64);
+        let a2 = self.add_i64(sp as i64);
+        let a3 = self.add_i64(p as i64);
+        let a4 = self.add_i64(g as i64);
+        self.add_op(DIALECT_CAP, OP_CAP_PTR, 0, &[a0, a1, a2, a3, a4])
     }
 
     fn find_const_i64_in_class(&self, class_id: EClassId) -> Option<ENodeId> {
@@ -1124,6 +1517,17 @@ impl EGraph {
                 }
                 EdgeJustif::Tree { lhs_nid, rhs_nid } => {
                     let p = pb.tree_reduce(
+                        self.enodes[lhs_nid as usize].term_id,
+                        self.enodes[rhs_nid as usize].term_id,
+                    );
+                    if u == lhs_nid && v == rhs_nid {
+                        p
+                    } else {
+                        pb.symm(p)
+                    }
+                }
+                EdgeJustif::Cap { lhs_nid, rhs_nid } => {
+                    let p = pb.cap_reduce(
                         self.enodes[lhs_nid as usize].term_id,
                         self.enodes[rhs_nid as usize].term_id,
                     );

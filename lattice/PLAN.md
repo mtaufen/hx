@@ -18,19 +18,20 @@
 
 Every milestone must pass `cargo verus verify` (zero `assume`/`admit`) and `cargo test` with zero warnings.
 
-### Phase L1 — Dialect-Generic `Val64` Term Kernel & Verus Proof Checker *(Current)*
+### Phase L1 — Dialect-Generic `Val64` Term Kernel & Verus Proof Checker *(Completed)*
 - `src/term.rs`: Verus-verified flat acyclic `TermPool` (`Op`, `BVar`, `Meta`, `ConstI64`, `ConstSym`), capture-avoiding `shift_bvar`/`subst_bvar0`, `instantiate_meta`, hash-consing, and canonical `strata` `Val64` + BLAKE3 serialization.
 - `src/proof.rs`: Verus-verified equational proof-certificate checker (`ProofPool`, `ProofStep`, `RuleBook`) with proved soundness (`verify_proof == Ok((lhs, rhs)) ==> spec_derivable_eq`) and verified Tree Calculus (`Δ`) + `arith` constant-folding reductions.
-- `src/dialect.rs`: Starter dialects (`core`, `arith`, `tree`) + `slate` persistence (`LatticeStore`) storing hashed terms, dialect specs, and verified proofs.
+- `src/dialect.rs` + `src/store.rs`: Starter dialects (`core`, `arith`, `tree`) + `slate` persistence (`LatticeStore`) storing hashed terms, dialect specs, and verified proofs.
 
-### Phase L2 — `slate`-Native Proof-Producing Slotted E-Graph (`egglog`)
+### Phase L2 — `slate`-Native Proof-Producing Slotted E-Graph (`egglog`) *(Completed)*
 - Congruence closure (union-find with proof-forest / explain tracking), slotted binder alpha-normalization, e-matching compiled onto `slate` WCOJ + semi-naive fixpoint rules, and minimal proof-certificate extraction verified by L1.
 
-### Phase L3 — Pyrosome-Style Modular Dialect Verification & Lowering Targets
-- Composable dialect definitions & lowering passes (`core` → `anf` → `ssa/scf` → **Target 1: verified bytecode VM**, **Target 2: WebAssembly `wasm32`**), with automatic per-rule equivalence checking via L2 and bounded-saturation gap diagnostics.
+### Phase L3 — Pyrosome-Style Modular Dialect Verification & Lowering Targets *(Completed)*
+- Composable dialect definitions & lowering passes (`core` → pure Tree Calculus `Δ` via bracket abstraction `{I, K, S}`, and `arith` → linear ANF `ssa` register chains), with complete translation-validation proof certificates verified by `verify_proof`.
 
-### Phase L4 — Surface Syntax, Macro/Dialect Tower & In-Language Proofs
-- Programmable homoiconic reader/expander tower (Red/Racket-inspired syntax deferred cleanly on top of the verified core), allowing users to write programs, custom dialects, and equational proofs in-language whose verified lemmas extend L2's rewrite database.
+### Phase L4 — Twizzler Capability Dialect (`cap`) & Surface Macro/Dialect Tower
+- **L4a *(Completed)*:** Twizzler-style object-relative capability/FOT kernel (`src/cap.rs`), `DIALECT_CAP` + `ProofStep::CapReduce` (`attenuation` fusion, read-only slice load-after-store forwarding, cross-object commutation, dead-store-before-`secure_scrub` elimination), `strata::val64::Ref44` capability offset & FOT Merkle codecs, e-graph optimization, and `eval_cap_expr`.
+- **L4b *(Next)*:** Programmable homoiconic reader/expander tower (Red/Racket-inspired surface syntax on top of the verified core), allowing users to write programs, custom dialects, and equational proofs in-language whose verified lemmas extend L2's rewrite database.
 
 ### Phase L5 — Self-Hosting Bootstrap & Native Machine Code Backends
 - Self-host the reader, macro expander, e-graph engine, and WASM/`aarch64`/`x86_64` lowering dialects in the language itself, with Verus-checked translation-validation certificates stored in `slate`.

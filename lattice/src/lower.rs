@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 
+use crate::cap::{attenuate, CapError, CapHeap, CapPtr};
 use crate::dialect::{
     eval_arith_with_proof, tree_eval_with_proof, ProofBuilder, TermBuilder, RULE_SSA_ADD,
     RULE_SSA_MUL, RULE_SSA_NEG, RULE_SSA_RET, RULE_SSA_SUB,
 };
 use crate::proof::{
-    verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_SSA,
-    DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB, OP_CORE_APP,
-    OP_CORE_LAM, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG, OP_SSA_RET, OP_SSA_SUB,
-    OP_TREE_APP,
+    verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CAP, DIALECT_CORE,
+    DIALECT_SSA, DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB,
+    OP_CAP_ALLOC, OP_CAP_ATTEN, OP_CAP_FOT_DEREF, OP_CAP_LOAD, OP_CAP_PTR, OP_CAP_SCRUB,
+    OP_CAP_STORE, OP_CORE_APP, OP_CORE_LAM, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG,
+    OP_SSA_RET, OP_SSA_SUB, OP_TREE_APP,
 };
 use crate::term::{TermNode, TermPool};
 
@@ -572,5 +574,176 @@ pub fn eval_arith_env(pool: &TermPool, id: u32, sym_env: &HashMap<u32, i64>) -> 
             _ => Err(format!("unsupported arith op {}", op)),
         },
         _ => Err("unexpected node in eval_arith_env".to_string()),
+    }
+}
+
+// ============================================================================
+// L4a: Capability-Checked Twizzler Region Execution (`DIALECT_CAP` -> `CapHeap`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapVal {
+    Int(i64),
+    Cap(CapPtr),
+    Mem,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapExecError {
+    Cap(CapError),
+    TypeMismatch(&'static str),
+}
+
+impl From<CapError> for CapExecError {
+    fn from(e: CapError) -> Self {
+        CapExecError::Cap(e)
+    }
+}
+
+/// Evaluates a `DIALECT_CAP` + `DIALECT_ARITH` program over a Verus-verified `CapHeap`.
+pub fn eval_cap_expr(
+    pool: &TermPool,
+    id: u32,
+    heap: &mut CapHeap,
+) -> Result<CapVal, CapExecError> {
+    match pool.nodes[id as usize] {
+        TermNode::ConstI64 { val } => Ok(CapVal::Int(val)),
+        TermNode::ConstSym { .. } => Ok(CapVal::Mem),
+        TermNode::Op {
+            dialect: DIALECT_ARITH,
+            op,
+            bind_mask: 0,
+            args_start,
+            args_len,
+        } => match (op, args_len) {
+            (OP_ARITH_NEG, 1) => {
+                let CapVal::Int(a) = eval_cap_expr(pool, pool.args[args_start as usize], heap)? else {
+                    return Err(CapExecError::TypeMismatch("expected Int"));
+                };
+                Ok(CapVal::Int(-a))
+            }
+            (OP_ARITH_ADD, 2) | (OP_ARITH_SUB, 2) | (OP_ARITH_MUL, 2) => {
+                let CapVal::Int(a) = eval_cap_expr(pool, pool.args[args_start as usize], heap)? else {
+                    return Err(CapExecError::TypeMismatch("expected Int"));
+                };
+                let CapVal::Int(b) = eval_cap_expr(pool, pool.args[(args_start as usize) + 1], heap)? else {
+                    return Err(CapExecError::TypeMismatch("expected Int"));
+                };
+                Ok(CapVal::Int(match op {
+                    OP_ARITH_ADD => a + b,
+                    OP_ARITH_SUB => a - b,
+                    OP_ARITH_MUL => a * b,
+                    _ => unreachable!(),
+                }))
+            }
+            _ => Err(CapExecError::TypeMismatch("unsupported arith op")),
+        },
+        TermNode::Op {
+            dialect: DIALECT_CAP,
+            op,
+            bind_mask: 0,
+            args_start,
+            args_len,
+        } => {
+            let arg = |k: usize| pool.args[(args_start as usize) + k];
+            match (op, args_len) {
+                (OP_CAP_PTR, 5) => {
+                    let mut get_u32 = |k: usize| -> Result<u32, CapExecError> {
+                        let CapVal::Int(v) = eval_cap_expr(pool, arg(k), heap)? else {
+                            return Err(CapExecError::TypeMismatch("expected Int in cap_ptr"));
+                        };
+                        u32::try_from(v).map_err(|_| CapExecError::Cap(CapError::OutOfBounds))
+                    };
+                    Ok(CapVal::Cap(CapPtr {
+                        obj_id: get_u32(0)?,
+                        offset: get_u32(1)?,
+                        span: get_u32(2)?,
+                        perms: get_u32(3)?,
+                        generation: get_u32(4)?,
+                    }))
+                }
+                (OP_CAP_ATTEN, 4) => {
+                    let CapVal::Cap(c) = eval_cap_expr(pool, arg(0), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Cap in atten"));
+                    };
+                    let CapVal::Int(so) = eval_cap_expr(pool, arg(1), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int sub_off"));
+                    };
+                    let CapVal::Int(ss) = eval_cap_expr(pool, arg(2), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int sub_span"));
+                    };
+                    let CapVal::Int(rp) = eval_cap_expr(pool, arg(3), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int req_perms"));
+                    };
+                    let so_u = u32::try_from(so).map_err(|_| CapError::OutOfBounds)?;
+                    let ss_u = u32::try_from(ss).map_err(|_| CapError::OutOfBounds)?;
+                    let rp_u = u32::try_from(rp).map_err(|_| CapError::PermissionDenied)?;
+                    Ok(CapVal::Cap(attenuate(c, so_u, ss_u, rp_u)?))
+                }
+                (OP_CAP_ALLOC, 3) => {
+                    let _mem = eval_cap_expr(pool, arg(0), heap)?;
+                    let CapVal::Int(len) = eval_cap_expr(pool, arg(1), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int len"));
+                    };
+                    let CapVal::Int(init) = eval_cap_expr(pool, arg(2), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int init"));
+                    };
+                    let len_u = usize::try_from(len).map_err(|_| CapError::CapacityExceeded)?;
+                    Ok(CapVal::Cap(heap.alloc_region(len_u, init as u64)?))
+                }
+                (OP_CAP_LOAD, 3) => {
+                    let _mem = eval_cap_expr(pool, arg(0), heap)?;
+                    let CapVal::Cap(c) = eval_cap_expr(pool, arg(1), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Cap in load"));
+                    };
+                    let CapVal::Int(idx) = eval_cap_expr(pool, arg(2), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int idx"));
+                    };
+                    let idx_u = u32::try_from(idx).map_err(|_| CapError::OutOfBounds)?;
+                    let w = heap.cap_load(c, idx_u)?;
+                    Ok(CapVal::Int(w as i64))
+                }
+                (OP_CAP_STORE, 4) => {
+                    let _mem = eval_cap_expr(pool, arg(0), heap)?;
+                    let CapVal::Cap(c) = eval_cap_expr(pool, arg(1), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Cap in store"));
+                    };
+                    let CapVal::Int(idx) = eval_cap_expr(pool, arg(2), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int idx"));
+                    };
+                    let CapVal::Int(val) = eval_cap_expr(pool, arg(3), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int val"));
+                    };
+                    let idx_u = u32::try_from(idx).map_err(|_| CapError::OutOfBounds)?;
+                    heap.cap_store(c, idx_u, val as u64)?;
+                    Ok(CapVal::Mem)
+                }
+                (OP_CAP_SCRUB, 2) => {
+                    let _mem = eval_cap_expr(pool, arg(0), heap)?;
+                    let CapVal::Cap(c) = eval_cap_expr(pool, arg(1), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Cap in scrub"));
+                    };
+                    heap.secure_scrub_region(c)?;
+                    Ok(CapVal::Mem)
+                }
+                (OP_CAP_FOT_DEREF, 4) => {
+                    let _mem = eval_cap_expr(pool, arg(0), heap)?;
+                    let CapVal::Cap(c) = eval_cap_expr(pool, arg(1), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Cap in fot_deref"));
+                    };
+                    let CapVal::Int(slot) = eval_cap_expr(pool, arg(2), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int slot"));
+                    };
+                    let CapVal::Int(rp) = eval_cap_expr(pool, arg(3), heap)? else {
+                        return Err(CapExecError::TypeMismatch("expected Int perms"));
+                    };
+                    let slot_u = u32::try_from(slot).map_err(|_| CapError::OutOfBounds)?;
+                    let rp_u = u32::try_from(rp).map_err(|_| CapError::PermissionDenied)?;
+                    Ok(CapVal::Cap(heap.deref_fot(c, slot_u, rp_u)?))
+                }
+                _ => Err(CapExecError::TypeMismatch("unsupported cap op")),
+            }
+        }
+        _ => Err(CapExecError::TypeMismatch("unexpected node in eval_cap_expr")),
     }
 }
