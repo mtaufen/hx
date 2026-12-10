@@ -2,17 +2,19 @@ use std::collections::HashMap;
 
 use crate::cap::{attenuate, CapError, CapHeap, CapPtr};
 use crate::dialect::{
-    eval_arith_with_proof, tree_eval_with_proof, ProofBuilder, TermBuilder, RULE_SSA_ADD,
-    RULE_SSA_MUL, RULE_SSA_NEG, RULE_SSA_RET, RULE_SSA_SUB,
+    eval_arith_with_proof, tree_eval_with_proof, triage_eval_with_proof, ProofBuilder, TermBuilder,
+    RULE_SSA_ADD, RULE_SSA_MUL, RULE_SSA_NEG, RULE_SSA_RET, RULE_SSA_SUB,
 };
+use crate::egraph::EGraph;
 use crate::proof::{
-    verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CAP, DIALECT_CORE,
-    DIALECT_SSA, DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB,
-    OP_CAP_ALLOC, OP_CAP_ATTEN, OP_CAP_FOT_DEREF, OP_CAP_LOAD, OP_CAP_PTR, OP_CAP_SCRUB,
-    OP_CAP_STORE, OP_CORE_APP, OP_CORE_LAM, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG,
-    OP_SSA_RET, OP_SSA_SUB, OP_TREE_APP,
+    verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CAP,
+    DIALECT_CORE, DIALECT_SSA, DIALECT_TREE, DIALECT_TRIAGE, OP_ARITH_ADD, OP_ARITH_MUL,
+    OP_ARITH_NEG, OP_ARITH_SUB, OP_CAP_ALLOC, OP_CAP_ATTEN, OP_CAP_FOT_DEREF, OP_CAP_LOAD,
+    OP_CAP_PTR, OP_CAP_SCRUB, OP_CAP_STORE, OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET,
+    OP_CORE_PAIR, OP_CORE_SND, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG, OP_SSA_RET,
+    OP_SSA_SUB, OP_TREE_APP, OP_TRIAGE_APP,
 };
-use crate::term::{TermNode, TermPool};
+use crate::term::{terms_struct_eq, TermNode, TermPool};
 
 // ============================================================================
 // L3a: Verified Bracket Abstraction (Core λ-Calculus -> Pure Tree Calculus Δ)
@@ -174,6 +176,260 @@ fn materialize_abs(t: &AbsTerm, pool: &mut TermPool) -> u32 {
 pub fn lower_core_to_tree(pool: &mut TermPool, term_id: u32) -> Result<u32, String> {
     let abs = to_abs_term(pool, term_id, 0)?;
     Ok(materialize_abs(&abs, pool))
+}
+
+// ============================================================================
+// L4b: 5-Rule Triage Calculus (`▽`) Denotation & Jet Soundness Oracle
+// ============================================================================
+
+fn mk_triage_k(pool: &mut TermPool) -> u32 {
+    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let k = b.triage_k();
+    *pool = b.into_pool();
+    k
+}
+
+fn mk_triage_i(pool: &mut TermPool) -> u32 {
+    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let i = b.triage_i();
+    *pool = b.into_pool();
+    i
+}
+
+fn mk_triage_s(pool: &mut TermPool) -> u32 {
+    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let s = b.triage_s();
+    *pool = b.into_pool();
+    s
+}
+
+fn mk_triage_fst_comb(pool: &mut TermPool) -> u32 {
+    let mut tb = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let out = tb.triage_fst_comb();
+    *pool = tb.into_pool();
+    out
+}
+
+fn mk_triage_snd_comb(pool: &mut TermPool) -> u32 {
+    let mut tb = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let out = tb.triage_snd_comb();
+    *pool = tb.into_pool();
+    out
+}
+
+fn to_triage_abs_term(pool: &mut TermPool, id: u32, depth: u32) -> Result<AbsTerm, String> {
+    match pool.nodes[id as usize] {
+        TermNode::BVar { idx } => {
+            if idx < depth {
+                Ok(AbsTerm::BVar(idx))
+            } else {
+                Ok(AbsTerm::Node(id))
+            }
+        }
+        TermNode::ConstI64 { .. } | TermNode::ConstSym { .. } => Ok(AbsTerm::Node(id)),
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_APP && bind_mask == 0 && args_len == 2 => {
+            let f = pool.args[args_start as usize];
+            let x = pool.args[(args_start as usize) + 1];
+            let af = to_triage_abs_term(pool, f, depth)?;
+            let ax = to_triage_abs_term(pool, x, depth)?;
+            Ok(AbsTerm::App(Box::new(af), Box::new(ax)))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_LAM && bind_mask == 1 && args_len == 1 => {
+            let body = pool.args[args_start as usize];
+            let inner = to_triage_abs_term(pool, body, depth + 1)?;
+            Ok(abstract_triage_var(&inner, pool))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_LET && bind_mask == 2 && args_len == 2 => {
+            let val = pool.args[args_start as usize];
+            let body = pool.args[(args_start as usize) + 1];
+            let aval = to_triage_abs_term(pool, val, depth)?;
+            let abody = to_triage_abs_term(pool, body, depth + 1)?;
+            let lam = abstract_triage_var(&abody, pool);
+            Ok(AbsTerm::App(Box::new(lam), Box::new(aval)))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_PAIR && bind_mask == 0 && args_len == 2 => {
+            let a = pool.args[args_start as usize];
+            let b = pool.args[(args_start as usize) + 1];
+            let aa = to_triage_abs_term(pool, a, depth)?;
+            let ab = to_triage_abs_term(pool, b, depth)?;
+            let mut tb = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+            let d = tb.nabla();
+            *pool = tb.into_pool();
+            Ok(AbsTerm::App(
+                Box::new(AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(aa))),
+                Box::new(ab),
+            ))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_FST && bind_mask == 0 && args_len == 1 => {
+            let p = pool.args[args_start as usize];
+            let ap = to_triage_abs_term(pool, p, depth)?;
+            let fst_c = mk_triage_fst_comb(pool);
+            Ok(AbsTerm::App(Box::new(AbsTerm::Node(fst_c)), Box::new(ap)))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_CORE && op == OP_CORE_SND && bind_mask == 0 && args_len == 1 => {
+            let p = pool.args[args_start as usize];
+            let ap = to_triage_abs_term(pool, p, depth)?;
+            let snd_c = mk_triage_snd_comb(pool);
+            Ok(AbsTerm::App(Box::new(AbsTerm::Node(snd_c)), Box::new(ap)))
+        }
+        TermNode::Op {
+            dialect,
+            op,
+            bind_mask,
+            args_start,
+            args_len,
+        } if dialect == DIALECT_TRIAGE && op == OP_TRIAGE_APP && bind_mask == 0 && args_len == 2 => {
+            let f = pool.args[args_start as usize];
+            let x = pool.args[(args_start as usize) + 1];
+            let af = to_triage_abs_term(pool, f, depth)?;
+            let ax = to_triage_abs_term(pool, x, depth)?;
+            Ok(AbsTerm::App(Box::new(af), Box::new(ax)))
+        }
+        _ => Ok(AbsTerm::Node(id)),
+    }
+}
+
+fn abstract_triage_var(t: &AbsTerm, pool: &mut TermPool) -> AbsTerm {
+    match t {
+        AbsTerm::BVar(0) => AbsTerm::Node(mk_triage_i(pool)),
+        AbsTerm::BVar(idx) => {
+            let k = mk_triage_k(pool);
+            AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(AbsTerm::BVar(*idx - 1)))
+        }
+        AbsTerm::Node(id) => {
+            let k = mk_triage_k(pool);
+            AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(AbsTerm::Node(*id)))
+        }
+        AbsTerm::App(f, x) => {
+            if !contains_bvar(f, 0) && !contains_bvar(x, 0) {
+                let k = mk_triage_k(pool);
+                let df = decr_bvar(f);
+                let dx = decr_bvar(x);
+                AbsTerm::App(
+                    Box::new(AbsTerm::Node(k)),
+                    Box::new(AbsTerm::App(Box::new(df), Box::new(dx))),
+                )
+            } else if !contains_bvar(f, 0) && matches!(x.as_ref(), AbsTerm::BVar(0)) {
+                decr_bvar(f)
+            } else {
+                let s = mk_triage_s(pool);
+                let af = abstract_triage_var(f, pool);
+                let ax = abstract_triage_var(x, pool);
+                AbsTerm::App(
+                    Box::new(AbsTerm::App(Box::new(AbsTerm::Node(s)), Box::new(af))),
+                    Box::new(ax),
+                )
+            }
+        }
+    }
+}
+
+fn materialize_triage_abs(t: &AbsTerm, pool: &mut TermPool) -> u32 {
+    match t {
+        AbsTerm::BVar(i) => pool.push_leaf(TermNode::BVar { idx: *i }).unwrap(),
+        AbsTerm::Node(id) => *id,
+        AbsTerm::App(f, x) => {
+            let fid = materialize_triage_abs(f, pool);
+            let xid = materialize_triage_abs(x, pool);
+            pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[fid, xid]).unwrap()
+        }
+    }
+}
+
+/// Denotes a `DIALECT_CORE` term (`lam`/`app`/`let`/`pair`/`fst`/`snd`) into the 5-rule
+/// Triage Calculus (`DIALECT_TRIAGE`, `▽`).
+pub fn denote_core_to_triage(pool: &mut TermPool, core_id: u32) -> Result<u32, String> {
+    let abs = to_triage_abs_term(pool, core_id, 0)?;
+    Ok(materialize_triage_abs(&abs, pool))
+}
+
+/// Certifies a fast-path equivalence (`lhs_core ≡ rhs_core`) against the 5-rule Triage (`▽`)
+/// denotational semantics!
+///
+/// 1. Fast compilation path (`core`/`arith`/`ssa`) proves `lhs_core ≡ rhs_core` directly in
+///    `EGraph::prove_equiv` (no `▽` expansion during normal compilation).
+/// 2. Semantic oracle denotes both `lhs_core` and `rhs_core` into 5-rule `DIALECT_TRIAGE`,
+///    applies `sample_triage_args`, reduces both via `triage_eval_with_proof`, verifies both
+///    `TriageReduce` proof trees via `verify_proof`, and confirms identical Triage normal forms.
+pub fn verify_jet_against_triage(
+    pool: &mut TermPool,
+    rules: &RuleBook,
+    lhs_core: u32,
+    rhs_core: u32,
+    sample_triage_args: &[u32],
+    triage_fuel: usize,
+) -> Result<(EGraph, ProofPool, u32, u32, u32), String> {
+    let mut eg = EGraph::new();
+    let l_nid = eg.add_term(pool, lhs_core);
+    let r_nid = eg.add_term(pool, rhs_core);
+    let (fast_proofs, fast_root) = eg
+        .prove_equiv(rules, l_nid, r_nid, 12)
+        .map_err(|e| format!("fast proof error: {:?}", e))?
+        .ok_or_else(|| "fast e-graph could not prove lhs_core ≡ rhs_core".to_string())?;
+
+    let mut lhs_t = denote_core_to_triage(pool, lhs_core)?;
+    let mut rhs_t = denote_core_to_triage(pool, rhs_core)?;
+    for &arg in sample_triage_args {
+        lhs_t = pool
+            .push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[lhs_t, arg])
+            .ok_or_else(|| "pool full".to_string())?;
+        rhs_t = pool
+            .push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[rhs_t, arg])
+            .ok_or_else(|| "pool full".to_string())?;
+    }
+
+    let mut pb_l = ProofBuilder::new();
+    let (lhs_nf, pl_root) = triage_eval_with_proof(pool, &mut pb_l, lhs_t, triage_fuel);
+    let pl_pool = pb_l.into_pool();
+    verify_proof(rules, pool, &pl_pool, pl_root)
+        .map_err(|e| format!("lhs triage proof error: {:?}", e))?;
+
+    let mut pb_r = ProofBuilder::new();
+    let (rhs_nf, pr_root) = triage_eval_with_proof(pool, &mut pb_r, rhs_t, triage_fuel);
+    let pr_pool = pb_r.into_pool();
+    verify_proof(rules, pool, &pr_pool, pr_root)
+        .map_err(|e| format!("rhs triage proof error: {:?}", e))?;
+
+    if !terms_struct_eq(pool, lhs_nf, pool, rhs_nf) {
+        return Err("triage normal forms diverge!".to_string());
+    }
+    Ok((eg, fast_proofs, fast_root, lhs_nf, rhs_nf))
 }
 
 /// Normalizes a pure `core` application `(f @ args[0] @ ... @ args[k-1])` using β-reduction

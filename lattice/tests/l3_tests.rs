@@ -168,6 +168,9 @@ fn test_end_to_end_egraph_opt_then_ssa_lowering_with_verified_proof_and_slate_st
             lattice::proof::ProofStep::CapReduce { lhs_id, rhs_id } => {
                 pb.cap_reduce(lhs_id, rhs_id)
             }
+            lattice::proof::ProofStep::TriageReduce { lhs_id, rhs_id } => {
+                pb.triage_reduce(lhs_id, rhs_id)
+            }
         };
         let _ = (base_sub, base_env);
         map1.push(mapped);
@@ -217,6 +220,9 @@ fn test_end_to_end_egraph_opt_then_ssa_lowering_with_verified_proof_and_slate_st
             }
             lattice::proof::ProofStep::CapReduce { lhs_id, rhs_id } => {
                 pb.cap_reduce(lhs_id, rhs_id)
+            }
+            lattice::proof::ProofStep::TriageReduce { lhs_id, rhs_id } => {
+                pb.triage_reduce(lhs_id, rhs_id)
             }
         };
         map2.push(mapped);

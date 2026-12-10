@@ -46,6 +46,10 @@ pub const OP_CAP_SCRUB: u32 = 5;
 pub const OP_CAP_ALLOC: u32 = 6;
 pub const OP_CAP_FOT_DEREF: u32 = 7;
 
+pub const DIALECT_TRIAGE: u32 = 6;
+pub const OP_TRIAGE_LEAF: u32 = 1;
+pub const OP_TRIAGE_APP: u32 = 2;
+
 pub const MAX_PROOF_STEPS: usize = 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +107,10 @@ pub enum ProofStep {
         lhs_id: u32,
         rhs_id: u32,
     },
+    TriageReduce {
+        lhs_id: u32,
+        rhs_id: u32,
+    },
 }
 
 pub struct ProofPool {
@@ -123,6 +131,7 @@ pub enum ProofError {
     ConstFoldMismatch,
     TreeReduceMismatch,
     CapReduceMismatch,
+    TriageReduceMismatch,
 }
 
 pub open spec fn spec_is_op3(
@@ -859,6 +868,258 @@ pub fn check_tree_reduce(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> (res: boo
     }
 }
 
+/// 5-Rule Triage Calculus (Bader) over `DIALECT_TRIAGE`:
+/// 1. `((▽ ▽) y) z ≡ y`
+/// 2. `((▽ (▽ x)) y) z ≡ (y z) (x z)`
+/// 3a. `((▽ ((▽ w) x)) y) ▽ ≡ w`
+/// 3b. `((▽ ((▽ w) x)) y) (▽ u) ≡ x u`
+/// 3c. `((▽ ((▽ w) x)) y) ((▽ u) v) ≡ (y u) v`
+pub open spec fn spec_triage_reduce_valid(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> bool {
+    if !(spec_pool_wf(pool)
+        && (lhs_id as int) < pool.nodes@.len()
+        && (rhs_id as int) < pool.nodes@.len())
+    {
+        false
+    } else {
+        match spec_is_op2(pool, lhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+            Some((f2, z)) => {
+                if !((f2 as int) < pool.nodes@.len() && (z as int) < pool.nodes@.len()) {
+                    false
+                } else {
+                    match spec_is_op2(pool, f2, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                        Some((f1, y)) => {
+                            if !((f1 as int) < pool.nodes@.len() && (y as int) < pool.nodes@.len()) {
+                                false
+                            } else {
+                                match spec_is_op2(pool, f1, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                    Some((leaf, a)) => {
+                                        if !((leaf as int) < pool.nodes@.len()
+                                            && (a as int) < pool.nodes@.len()
+                                            && spec_is_op0(pool, leaf, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0))
+                                        {
+                                            false
+                                        } else if spec_is_op0(pool, a, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+                                            // Rule 1: ((▽ ▽) y) z ≡ y
+                                            spec_terms_struct_eq(pool, rhs_id, pool, y)
+                                        } else {
+                                            match spec_is_op2(pool, a, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                Some((a_left, x)) => {
+                                                    if !((a_left as int) < pool.nodes@.len()
+                                                        && (x as int) < pool.nodes@.len())
+                                                    {
+                                                        false
+                                                    } else if spec_is_op0(pool, a_left, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+                                                        // Rule 2: ((▽ (▽ x)) y) z ≡ (y z) (x z)
+                                                        match spec_is_op2(pool, rhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                            Some((r_left, r_right)) => {
+                                                                if !((r_left as int) < pool.nodes@.len()
+                                                                    && (r_right as int) < pool.nodes@.len())
+                                                                {
+                                                                    false
+                                                                } else {
+                                                                    match (
+                                                                        spec_is_op2(pool, r_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0),
+                                                                        spec_is_op2(pool, r_right, DIALECT_TRIAGE, OP_TRIAGE_APP, 0),
+                                                                    ) {
+                                                                        (Some((ry, rz1)), Some((rx, rz2))) => {
+                                                                            (ry as int) < pool.nodes@.len()
+                                                                                && (rz1 as int) < pool.nodes@.len()
+                                                                                && (rx as int) < pool.nodes@.len()
+                                                                                && (rz2 as int) < pool.nodes@.len()
+                                                                                && spec_terms_struct_eq(pool, ry, pool, y)
+                                                                                && spec_terms_struct_eq(pool, rz1, pool, z)
+                                                                                && spec_terms_struct_eq(pool, rx, pool, x)
+                                                                                && spec_terms_struct_eq(pool, rz2, pool, z)
+                                                                        }
+                                                                        _ => false,
+                                                                    }
+                                                                }
+                                                            }
+                                                            None => false,
+                                                        }
+                                                    } else {
+                                                        // a = ((▽ w) x)
+                                                        match spec_is_op2(pool, a_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                            Some((a_leaf, w)) => {
+                                                                if !((a_leaf as int) < pool.nodes@.len()
+                                                                    && (w as int) < pool.nodes@.len()
+                                                                    && spec_is_op0(pool, a_leaf, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0))
+                                                                {
+                                                                    false
+                                                                } else if spec_is_op0(pool, z, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+                                                                    // Rule 3a: ... ▽ ≡ w
+                                                                    spec_terms_struct_eq(pool, rhs_id, pool, w)
+                                                                } else {
+                                                                    match spec_is_op2(pool, z, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                                        Some((z_left, z_arg)) => {
+                                                                            if !((z_left as int) < pool.nodes@.len()
+                                                                                && (z_arg as int) < pool.nodes@.len())
+                                                                            {
+                                                                                false
+                                                                            } else if spec_is_op0(pool, z_left, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+                                                                                // Rule 3b: ... (▽ u) ≡ x u
+                                                                                match spec_is_op2(pool, rhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                                                    Some((rx, ru)) => {
+                                                                                        (rx as int) < pool.nodes@.len()
+                                                                                            && (ru as int) < pool.nodes@.len()
+                                                                                            && spec_terms_struct_eq(pool, rx, pool, x)
+                                                                                            && spec_terms_struct_eq(pool, ru, pool, z_arg)
+                                                                                    }
+                                                                                    None => false,
+                                                                                }
+                                                                            } else {
+                                                                                // Rule 3c: ... ((▽ u) v) ≡ (y u) v
+                                                                                match spec_is_op2(pool, z_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                                                    Some((z_leaf, u)) => {
+                                                                                        if !((z_leaf as int) < pool.nodes@.len()
+                                                                                            && (u as int) < pool.nodes@.len()
+                                                                                            && spec_is_op0(pool, z_leaf, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0))
+                                                                                        {
+                                                                                            false
+                                                                                        } else {
+                                                                                            match spec_is_op2(pool, rhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                                                                Some((r_left, rv)) => {
+                                                                                                    if !((r_left as int) < pool.nodes@.len()
+                                                                                                        && (rv as int) < pool.nodes@.len())
+                                                                                                    {
+                                                                                                        false
+                                                                                                    } else {
+                                                                                                        match spec_is_op2(pool, r_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                                                                                                            Some((ry, ru)) => {
+                                                                                                                (ry as int) < pool.nodes@.len()
+                                                                                                                    && (ru as int) < pool.nodes@.len()
+                                                                                                                    && spec_terms_struct_eq(pool, ry, pool, y)
+                                                                                                                    && spec_terms_struct_eq(pool, ru, pool, u)
+                                                                                                                    && spec_terms_struct_eq(pool, rv, pool, z_arg)
+                                                                                                            }
+                                                                                                            None => false,
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                                None => false,
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                    None => false,
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        None => false,
+                                                                    }
+                                                                }
+                                                            }
+                                                            None => false,
+                                                        }
+                                                    }
+                                                }
+                                                None => false,
+                                            }
+                                        }
+                                    }
+                                    None => false,
+                                }
+                            }
+                        }
+                        None => false,
+                    }
+                }
+            }
+            None => false,
+        }
+    }
+}
+
+pub fn check_triage_reduce(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> (res: bool)
+    requires
+        spec_pool_wf(pool),
+        (lhs_id as int) < pool.nodes@.len(),
+        (rhs_id as int) < pool.nodes@.len(),
+    ensures
+        res == spec_triage_reduce_valid(pool, lhs_id, rhs_id),
+{
+    let (f2, z) = match as_op2(pool, lhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+        Some(p) => p,
+        None => return false,
+    };
+    let (f1, y) = match as_op2(pool, f2, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+        Some(p) => p,
+        None => return false,
+    };
+    let (leaf, a) = match as_op2(pool, f1, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+        Some(p) => p,
+        None => return false,
+    };
+    if !is_op0(pool, leaf, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+        return false;
+    }
+    if is_op0(pool, a, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+        return terms_struct_eq(pool, rhs_id, pool, y);
+    }
+    let (a_left, x) = match as_op2(pool, a, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+        Some(p) => p,
+        None => return false,
+    };
+    if is_op0(pool, a_left, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+        let (r_left, r_right) = match as_op2(pool, rhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+            Some(p) => p,
+            None => return false,
+        };
+        let (ry, rz1) = match as_op2(pool, r_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+            Some(p) => p,
+            None => return false,
+        };
+        let (rx, rz2) = match as_op2(pool, r_right, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+            Some(p) => p,
+            None => return false,
+        };
+        terms_struct_eq(pool, ry, pool, y)
+            && terms_struct_eq(pool, rz1, pool, z)
+            && terms_struct_eq(pool, rx, pool, x)
+            && terms_struct_eq(pool, rz2, pool, z)
+    } else {
+        let (a_leaf, w) = match as_op2(pool, a_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+            Some(p) => p,
+            None => return false,
+        };
+        if !is_op0(pool, a_leaf, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+            return false;
+        }
+        if is_op0(pool, z, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+            return terms_struct_eq(pool, rhs_id, pool, w);
+        }
+        let (z_left, z_arg) = match as_op2(pool, z, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+            Some(p) => p,
+            None => return false,
+        };
+        if is_op0(pool, z_left, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+            let (rx, ru) = match as_op2(pool, rhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                Some(p) => p,
+                None => return false,
+            };
+            terms_struct_eq(pool, rx, pool, x) && terms_struct_eq(pool, ru, pool, z_arg)
+        } else {
+            let (z_leaf, u) = match as_op2(pool, z_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                Some(p) => p,
+                None => return false,
+            };
+            if !is_op0(pool, z_leaf, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
+                return false;
+            }
+            let (r_left, rv) = match as_op2(pool, rhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                Some(p) => p,
+                None => return false,
+            };
+            let (ry, ru) = match as_op2(pool, r_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+                Some(p) => p,
+                None => return false,
+            };
+            terms_struct_eq(pool, ry, pool, y)
+                && terms_struct_eq(pool, ru, pool, u)
+                && terms_struct_eq(pool, rv, pool, z_arg)
+        }
+    }
+}
+
 pub open spec fn spec_as_const_i64(pool: &TermPool, id: u32) -> Option<i64> {
     if !(spec_pool_wf(pool) && (id as int) < pool.nodes@.len()) {
         None
@@ -1352,6 +1613,9 @@ pub open spec fn spec_proof_valid(
             ProofStep::CapReduce { lhs_id, rhs_id } => {
                 lhs == lhs_id && rhs == rhs_id && spec_cap_reduce_valid(pool, lhs_id, rhs_id)
             }
+            ProofStep::TriageReduce { lhs_id, rhs_id } => {
+                lhs == lhs_id && rhs == rhs_id && spec_triage_reduce_valid(pool, lhs_id, rhs_id)
+            }
         }
     }
 }
@@ -1684,6 +1948,15 @@ fn verify_step_memo(
             }
             if !check_cap_reduce(pool, lhs_id, rhs_id) {
                 return Err(ProofError::CapReduceMismatch);
+            }
+            (lhs_id, rhs_id)
+        }
+        ProofStep::TriageReduce { lhs_id, rhs_id } => {
+            if (lhs_id as usize) >= n_nodes || (rhs_id as usize) >= n_nodes {
+                return Err(ProofError::OutOfBounds);
+            }
+            if !check_triage_reduce(pool, lhs_id, rhs_id) {
+                return Err(ProofError::TriageReduceMismatch);
             }
             (lhs_id, rhs_id)
         }

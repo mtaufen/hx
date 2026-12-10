@@ -9,9 +9,10 @@ use crate::cap::{PERM_READ, PERM_SCRUB, PERM_WRITE};
 use crate::dialect::ProofBuilder;
 use crate::proof::{
     verify_proof, ProofError, ProofPool, RuleBook, DIALECT_ARITH, DIALECT_CAP, DIALECT_CORE,
-    DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG,
-    OP_ARITH_SUB, OP_CAP_ATTEN, OP_CAP_LOAD, OP_CAP_PTR, OP_CAP_SCRUB, OP_CAP_STORE, OP_CORE_APP,
-    OP_CORE_LAM, OP_TREE_APP, OP_TREE_LEAF,
+    DIALECT_TREE, DIALECT_TRIAGE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL,
+    OP_ARITH_NEG, OP_ARITH_SUB, OP_CAP_ATTEN, OP_CAP_LOAD, OP_CAP_PTR, OP_CAP_SCRUB,
+    OP_CAP_STORE, OP_CORE_APP, OP_CORE_LAM, OP_TREE_APP, OP_TREE_LEAF, OP_TRIAGE_APP,
+    OP_TRIAGE_LEAF,
 };
 use crate::term::{TermNode, TermPool};
 
@@ -71,6 +72,10 @@ pub enum EdgeJustif {
         rhs_nid: ENodeId,
     },
     Cap {
+        lhs_nid: ENodeId,
+        rhs_nid: ENodeId,
+    },
+    Triage {
         lhs_nid: ENodeId,
         rhs_nid: ENodeId,
     },
@@ -775,7 +780,15 @@ impl EGraph {
                 {
                     merges_this_iter += self.try_tree_reduce_enode(nid);
                 }
-                // 2d. Twizzler Capability Reductions (DIALECT_CAP)
+                // 2d. 5-Rule Triage Calculus (▽) TriageReduce
+                if rec.dialect == DIALECT_TRIAGE
+                    && rec.op == OP_TRIAGE_APP
+                    && rec.bind_mask == 0
+                    && rec.orig_children.len() == 2
+                {
+                    merges_this_iter += self.try_triage_reduce_enode(nid);
+                }
+                // 2e. Twizzler Capability Reductions (DIALECT_CAP)
                 if rec.dialect == DIALECT_CAP && rec.bind_mask == 0 {
                     merges_this_iter += self.try_cap_reduce_enode(nid);
                 }
@@ -1341,7 +1354,304 @@ impl EGraph {
         merges
     }
 
-    /// Extracts the lowest-AST-size term in `class_id`'s equivalence class, returning
+    fn is_triage_leaf_enode(&self, nid: ENodeId) -> bool {
+        let r = &self.enodes[nid as usize];
+        matches!(r.kind, ENodeKind::Op)
+            && r.dialect == DIALECT_TRIAGE
+            && r.op == OP_TRIAGE_LEAF
+            && r.bind_mask == 0
+            && r.orig_children.is_empty()
+    }
+
+    fn try_triage_reduce_enode(&mut self, z_app_nid: ENodeId) -> usize {
+        let mut merges = 0usize;
+        let f2_c = self.find_mut(self.enodes[z_app_nid as usize].orig_children[0]);
+        let z_orig = self.enodes[z_app_nid as usize].orig_children[1];
+        let z_c = self.find_mut(z_orig);
+        let f2_nids: Vec<ENodeId> = self.classes[&f2_c]
+            .nodes
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let r = &self.enodes[id as usize];
+                matches!(r.kind, ENodeKind::Op)
+                    && r.dialect == DIALECT_TRIAGE
+                    && r.op == OP_TRIAGE_APP
+                    && r.bind_mask == 0
+                    && r.orig_children.len() == 2
+            })
+            .collect();
+        for f2_nid in f2_nids {
+            let f1_c = self.find_mut(self.enodes[f2_nid as usize].orig_children[0]);
+            let y_nid = self.enodes[f2_nid as usize].orig_children[1];
+            let f1_nids: Vec<ENodeId> = self.classes[&f1_c]
+                .nodes
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let r = &self.enodes[id as usize];
+                    matches!(r.kind, ENodeKind::Op)
+                        && r.dialect == DIALECT_TRIAGE
+                        && r.op == OP_TRIAGE_APP
+                        && r.bind_mask == 0
+                        && r.orig_children.len() == 2
+                })
+                .collect();
+            for f1_nid in f1_nids {
+                let leaf_c = self.find_mut(self.enodes[f1_nid as usize].orig_children[0]);
+                let a_c = self.find_mut(self.enodes[f1_nid as usize].orig_children[1]);
+                let Some(leaf_nid) = self.classes[&leaf_c]
+                    .nodes
+                    .iter()
+                    .copied()
+                    .find(|&id| self.is_triage_leaf_enode(id))
+                else {
+                    continue;
+                };
+                let a_nids: Vec<ENodeId> = self.classes[&a_c].nodes.clone();
+                for a_nid in a_nids {
+                    if self.is_triage_leaf_enode(a_nid) {
+                        // Rule 1: ((▽ ▽) y) z -> y
+                        let tf1 = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[leaf_nid, a_nid]);
+                        let tf2 = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[tf1, y_nid]);
+                        let lhs_nid = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[tf2, z_orig]);
+                        if self.find_mut(lhs_nid) == self.find_mut(z_app_nid)
+                            && self.union_with_justif(
+                                lhs_nid,
+                                y_nid,
+                                EdgeJustif::Triage {
+                                    lhs_nid,
+                                    rhs_nid: y_nid,
+                                },
+                            )
+                        {
+                            merges += 1;
+                        }
+                    } else if matches!(self.enodes[a_nid as usize].kind, ENodeKind::Op)
+                        && self.enodes[a_nid as usize].dialect == DIALECT_TRIAGE
+                        && self.enodes[a_nid as usize].op == OP_TRIAGE_APP
+                        && self.enodes[a_nid as usize].orig_children.len() == 2
+                    {
+                        let al_c = self.find_mut(self.enodes[a_nid as usize].orig_children[0]);
+                        let x_nid = self.enodes[a_nid as usize].orig_children[1];
+                        if let Some(al_leaf) = self.classes[&al_c]
+                            .nodes
+                            .iter()
+                            .copied()
+                            .find(|&id| self.is_triage_leaf_enode(id))
+                        {
+                            // Rule 2: ((▽ (▽ x)) y) z -> (y z) (x z)
+                            let exact_a =
+                                self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[al_leaf, x_nid]);
+                            let tf1 =
+                                self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[leaf_nid, exact_a]);
+                            let tf2 = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[tf1, y_nid]);
+                            let lhs_nid =
+                                self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[tf2, z_orig]);
+                            let yz = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[y_nid, z_orig]);
+                            let xz = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[x_nid, z_orig]);
+                            let rhs_nid = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[yz, xz]);
+                            if self.find_mut(lhs_nid) == self.find_mut(z_app_nid)
+                                && self.union_with_justif(
+                                    lhs_nid,
+                                    rhs_nid,
+                                    EdgeJustif::Triage { lhs_nid, rhs_nid },
+                                )
+                            {
+                                merges += 1;
+                            }
+                        } else {
+                            // Rules 3a-3c: ((▽ ((▽ w) x)) y) z
+                            let al_nids: Vec<ENodeId> = self.classes[&al_c]
+                                .nodes
+                                .iter()
+                                .copied()
+                                .filter(|&id| {
+                                    let r = &self.enodes[id as usize];
+                                    matches!(r.kind, ENodeKind::Op)
+                                        && r.dialect == DIALECT_TRIAGE
+                                        && r.op == OP_TRIAGE_APP
+                                        && r.orig_children.len() == 2
+                                })
+                                .collect();
+                            let z_nids: Vec<ENodeId> = self.classes[&z_c].nodes.clone();
+                            for al_nid in al_nids {
+                                let all_c =
+                                    self.find_mut(self.enodes[al_nid as usize].orig_children[0]);
+                                let w_nid = self.enodes[al_nid as usize].orig_children[1];
+                                let Some(all_leaf) = self.classes[&all_c]
+                                    .nodes
+                                    .iter()
+                                    .copied()
+                                    .find(|&id| self.is_triage_leaf_enode(id))
+                                else {
+                                    continue;
+                                };
+                                let exact_al = self.add_op(
+                                    DIALECT_TRIAGE,
+                                    OP_TRIAGE_APP,
+                                    0,
+                                    &[all_leaf, w_nid],
+                                );
+                                let exact_a = self.add_op(
+                                    DIALECT_TRIAGE,
+                                    OP_TRIAGE_APP,
+                                    0,
+                                    &[exact_al, x_nid],
+                                );
+                                let tf1 = self.add_op(
+                                    DIALECT_TRIAGE,
+                                    OP_TRIAGE_APP,
+                                    0,
+                                    &[leaf_nid, exact_a],
+                                );
+                                let tf2 =
+                                    self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[tf1, y_nid]);
+
+                                for &zn in &z_nids {
+                                    if self.is_triage_leaf_enode(zn) {
+                                        // Rule 3a: ... ▽ -> w
+                                        let lhs_nid = self.add_op(
+                                            DIALECT_TRIAGE,
+                                            OP_TRIAGE_APP,
+                                            0,
+                                            &[tf2, zn],
+                                        );
+                                        if self.find_mut(lhs_nid) == self.find_mut(z_app_nid)
+                                            && self.union_with_justif(
+                                                lhs_nid,
+                                                w_nid,
+                                                EdgeJustif::Triage {
+                                                    lhs_nid,
+                                                    rhs_nid: w_nid,
+                                                },
+                                            )
+                                        {
+                                            merges += 1;
+                                        }
+                                    } else if matches!(self.enodes[zn as usize].kind, ENodeKind::Op)
+                                        && self.enodes[zn as usize].dialect == DIALECT_TRIAGE
+                                        && self.enodes[zn as usize].op == OP_TRIAGE_APP
+                                        && self.enodes[zn as usize].orig_children.len() == 2
+                                    {
+                                        let zl_c = self.find_mut(
+                                            self.enodes[zn as usize].orig_children[0],
+                                        );
+                                        let z_arg = self.enodes[zn as usize].orig_children[1];
+                                        if let Some(zl_leaf) = self.classes[&zl_c]
+                                            .nodes
+                                            .iter()
+                                            .copied()
+                                            .find(|&id| self.is_triage_leaf_enode(id))
+                                        {
+                                            // Rule 3b: ... (▽ u) -> x u
+                                            let exact_z = self.add_op(
+                                                DIALECT_TRIAGE,
+                                                OP_TRIAGE_APP,
+                                                0,
+                                                &[zl_leaf, z_arg],
+                                            );
+                                            let lhs_nid = self.add_op(
+                                                DIALECT_TRIAGE,
+                                                OP_TRIAGE_APP,
+                                                0,
+                                                &[tf2, exact_z],
+                                            );
+                                            let rhs_nid = self.add_op(
+                                                DIALECT_TRIAGE,
+                                                OP_TRIAGE_APP,
+                                                0,
+                                                &[x_nid, z_arg],
+                                            );
+                                            if self.find_mut(lhs_nid) == self.find_mut(z_app_nid)
+                                                && self.union_with_justif(
+                                                    lhs_nid,
+                                                    rhs_nid,
+                                                    EdgeJustif::Triage { lhs_nid, rhs_nid },
+                                                )
+                                            {
+                                                merges += 1;
+                                            }
+                                        } else {
+                                            // Rule 3c: ... ((▽ u) v) -> (y u) v
+                                            let zl_nids: Vec<ENodeId> = self.classes[&zl_c]
+                                                .nodes
+                                                .iter()
+                                                .copied()
+                                                .filter(|&id| {
+                                                    let r = &self.enodes[id as usize];
+                                                    matches!(r.kind, ENodeKind::Op)
+                                                        && r.dialect == DIALECT_TRIAGE
+                                                        && r.op == OP_TRIAGE_APP
+                                                        && r.orig_children.len() == 2
+                                                })
+                                                .collect();
+                                            for zl_nid in zl_nids {
+                                                let zll_c = self.find_mut(
+                                                    self.enodes[zl_nid as usize].orig_children[0],
+                                                );
+                                                let u_nid =
+                                                    self.enodes[zl_nid as usize].orig_children[1];
+                                                let Some(zll_leaf) = self.classes[&zll_c]
+                                                    .nodes
+                                                    .iter()
+                                                    .copied()
+                                                    .find(|&id| self.is_triage_leaf_enode(id))
+                                                else {
+                                                    continue;
+                                                };
+                                                let exact_zl = self.add_op(
+                                                    DIALECT_TRIAGE,
+                                                    OP_TRIAGE_APP,
+                                                    0,
+                                                    &[zll_leaf, u_nid],
+                                                );
+                                                let exact_z = self.add_op(
+                                                    DIALECT_TRIAGE,
+                                                    OP_TRIAGE_APP,
+                                                    0,
+                                                    &[exact_zl, z_arg],
+                                                );
+                                                let lhs_nid = self.add_op(
+                                                    DIALECT_TRIAGE,
+                                                    OP_TRIAGE_APP,
+                                                    0,
+                                                    &[tf2, exact_z],
+                                                );
+                                                let yu = self.add_op(
+                                                    DIALECT_TRIAGE,
+                                                    OP_TRIAGE_APP,
+                                                    0,
+                                                    &[y_nid, u_nid],
+                                                );
+                                                let rhs_nid = self.add_op(
+                                                    DIALECT_TRIAGE,
+                                                    OP_TRIAGE_APP,
+                                                    0,
+                                                    &[yu, z_arg],
+                                                );
+                                                if self.find_mut(lhs_nid)
+                                                    == self.find_mut(z_app_nid)
+                                                    && self.union_with_justif(
+                                                        lhs_nid,
+                                                        rhs_nid,
+                                                        EdgeJustif::Triage { lhs_nid, rhs_nid },
+                                                    )
+                                                {
+                                                    merges += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        merges
+    }
     /// `(best_nid, best_term_id)` (breaking cycles cleanly via fixed-point cost DP).
     pub fn extract_best(&mut self, class_id: EClassId) -> (ENodeId, u32) {
         let mut best_cost: HashMap<EClassId, (usize, ENodeId)> = HashMap::new();
@@ -1537,6 +1847,17 @@ impl EGraph {
                         pb.symm(p)
                     }
                 }
+                EdgeJustif::Triage { lhs_nid, rhs_nid } => {
+                    let p = pb.triage_reduce(
+                        self.enodes[lhs_nid as usize].term_id,
+                        self.enodes[rhs_nid as usize].term_id,
+                    );
+                    if u == lhs_nid && v == rhs_nid {
+                        p
+                    } else {
+                        pb.symm(p)
+                    }
+                }
                 EdgeJustif::Cong {
                     lhs_nid,
                     rhs_nid,
@@ -1587,6 +1908,28 @@ impl EGraph {
         debug_assert_eq!(pl, self.enodes[root_nid as usize].term_id);
         debug_assert_eq!(pr, best_tid);
         Ok((best_tid, proofs, proof_root))
+    }
+
+    /// Saturates up to `max_iters` and, if `a_nid` and `b_nid` become equivalent, returns a
+    /// Verus-verified `(ProofPool, proof_step_id)` proving `a ≡ b`.
+    pub fn prove_equiv(
+        &mut self,
+        rules: &RuleBook,
+        a_nid: ENodeId,
+        b_nid: ENodeId,
+        max_iters: usize,
+    ) -> Result<Option<(ProofPool, u32)>, ProofError> {
+        self.saturate(rules, max_iters);
+        if self.find_mut(a_nid) != self.find_mut(b_nid) {
+            return Ok(None);
+        }
+        let mut pb = ProofBuilder::new();
+        let proof_root = self.explain(a_nid, b_nid, &mut pb);
+        let proofs = pb.into_pool();
+        let (pl, pr) = verify_proof(rules, &self.pool, &proofs, proof_root)?;
+        debug_assert_eq!(pl, self.enodes[a_nid as usize].term_id);
+        debug_assert_eq!(pr, self.enodes[b_nid as usize].term_id);
+        Ok(Some((proofs, proof_root)))
     }
 
     // ========================================================================

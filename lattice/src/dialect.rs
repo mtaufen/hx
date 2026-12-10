@@ -7,11 +7,11 @@ use strata::wire::{WireBudget, WireError};
 use crate::cap::CapPtr;
 use crate::proof::{
     AxiomRule, ProofPool, ProofStep, RuleBook, DIALECT_ARITH, DIALECT_CAP, DIALECT_CORE,
-    DIALECT_SSA, DIALECT_TREE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL,
-    OP_ARITH_NEG, OP_ARITH_SUB, OP_CAP_ALLOC, OP_CAP_ATTEN, OP_CAP_FOT_DEREF, OP_CAP_LOAD,
-    OP_CAP_PTR, OP_CAP_SCRUB, OP_CAP_STORE, OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM, OP_CORE_LET,
-    OP_CORE_PAIR, OP_CORE_SND, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG, OP_SSA_RET,
-    OP_SSA_SUB, OP_TREE_APP, OP_TREE_LEAF,
+    DIALECT_SSA, DIALECT_TREE, DIALECT_TRIAGE, OP_ARITH_ADD, OP_ARITH_EQ, OP_ARITH_LT,
+    OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB, OP_CAP_ALLOC, OP_CAP_ATTEN, OP_CAP_FOT_DEREF,
+    OP_CAP_LOAD, OP_CAP_PTR, OP_CAP_SCRUB, OP_CAP_STORE, OP_CORE_APP, OP_CORE_FST, OP_CORE_LAM,
+    OP_CORE_LET, OP_CORE_PAIR, OP_CORE_SND, OP_SSA_ADD, OP_SSA_LET, OP_SSA_MUL, OP_SSA_NEG,
+    OP_SSA_RET, OP_SSA_SUB, OP_TREE_APP, OP_TREE_LEAF, OP_TRIAGE_APP, OP_TRIAGE_LEAF,
 };
 use crate::term::{TermNode, TermPool, MAX_TERM_DEPTH};
 
@@ -201,6 +201,87 @@ impl TermBuilder {
         self.tapp(ddkb, d_prime)
     }
 
+    // ---- 5-Rule Triage Calculus (`▽`) Builders ----
+
+    pub fn nabla(&mut self) -> u32 {
+        self.op(DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0, &[])
+    }
+
+    pub fn napp(&mut self, fun: u32, arg: u32) -> u32 {
+        self.op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[fun, arg])
+    }
+
+    /// 3-way structural match on `target`:
+    /// `(((▽ ((▽ on_leaf) on_stem)) on_fork) target)`
+    pub fn triage(&mut self, on_leaf: u32, on_stem: u32, on_fork: u32, target: u32) -> u32 {
+        let d = self.nabla();
+        let dw = self.napp(d, on_leaf);
+        let dwx = self.napp(dw, on_stem);
+        let d_dwx = self.napp(d, dwx);
+        let d_dwx_y = self.napp(d_dwx, on_fork);
+        self.napp(d_dwx_y, target)
+    }
+
+    /// Triage K = ▽ ▽
+    pub fn triage_k(&mut self) -> u32 {
+        let d = self.nabla();
+        self.napp(d, d)
+    }
+
+    /// Triage I = (▽ (▽ K)) K
+    pub fn triage_i(&mut self) -> u32 {
+        let d = self.nabla();
+        let k = self.napp(d, d);
+        let dk = self.napp(d, k);
+        self.napp(dk, k)
+    }
+
+    /// Triage composition B f g = (▽ (▽ g)) (K f)
+    pub fn triage_b_comp(&mut self, f: u32, g: u32) -> u32 {
+        let d = self.nabla();
+        let dg = self.napp(d, g);
+        let ddg = self.napp(d, dg);
+        let k = self.triage_k();
+        let kf = self.napp(k, f);
+        self.napp(ddg, kf)
+    }
+
+    /// Triage S combinator built strictly from `▽`
+    pub fn triage_s(&mut self) -> u32 {
+        let d = self.nabla();
+        let k = self.triage_k();
+        let b = self.triage_b_comp(d, d);
+        let d_prime = self.triage_b_comp(b, k);
+        let kb = self.napp(k, b);
+        let dkb = self.napp(d, kb);
+        let ddkb = self.napp(d, dkb);
+        self.napp(ddkb, d_prime)
+    }
+
+    /// Triage 1-step `fst` on `Fork(a, b) = (▽ a) b`:
+    /// `(▽ (▽ ▽ ▽)) (▽ ▽)` — on Fork(u, v) reduces to `(K u) v -> u`.
+    pub fn triage_fst_comb(&mut self) -> u32 {
+        let d = self.nabla();
+        let k = self.triage_k();
+        let dw = self.napp(d, d);
+        let dwx = self.napp(dw, d);
+        let d_dwx = self.napp(d, dwx);
+        self.napp(d_dwx, k)
+    }
+
+    /// Triage 1-step `snd` on `Fork(a, b) = (▽ a) b`:
+    /// `(▽ (▽ ▽ ▽)) (K I)` — on Fork(u, v) reduces to `((K I) u) v -> I v -> v`.
+    pub fn triage_snd_comb(&mut self) -> u32 {
+        let d = self.nabla();
+        let k = self.triage_k();
+        let i = self.triage_i();
+        let ki = self.napp(k, i);
+        let dw = self.napp(d, d);
+        let dwx = self.napp(dw, d);
+        let d_dwx = self.napp(d, dwx);
+        self.napp(d_dwx, ki)
+    }
+
     // ---- SSA / Machine-IR Dialect Builders ----
 
     pub fn ssa_add(&mut self, a: u32, b: u32) -> u32 {
@@ -371,6 +452,10 @@ impl ProofBuilder {
 
     pub fn cap_reduce(&mut self, lhs_id: u32, rhs_id: u32) -> u32 {
         self.push(ProofStep::CapReduce { lhs_id, rhs_id })
+    }
+
+    pub fn triage_reduce(&mut self, lhs_id: u32, rhs_id: u32) -> u32 {
+        self.push(ProofStep::TriageReduce { lhs_id, rhs_id })
     }
 }
 
@@ -725,6 +810,226 @@ pub fn tree_eval_with_proof(
     let mut proof = pb.refl(id);
     for _ in 0..fuel {
         let Some((next, step_p)) = tree_step_with_proof(pool, pb, cur) else {
+            break;
+        };
+        cur = next;
+        proof = pb.trans(proof, step_p);
+    }
+    (cur, proof)
+}
+
+/// One step of 5-rule Triage Calculus (`▽`) reduction with a `ProofStep::TriageReduce` witness.
+pub fn triage_step_with_proof(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+) -> Option<(u32, u32)> {
+    let TermNode::Op {
+        dialect: DIALECT_TRIAGE,
+        op: OP_TRIAGE_APP,
+        bind_mask: 0,
+        args_start: s2,
+        args_len: 2,
+    } = pool.nodes[id as usize]
+    else {
+        return None;
+    };
+    let f2 = pool.args[s2 as usize];
+    let z = pool.args[s2 as usize + 1];
+
+    if let TermNode::Op {
+        dialect: DIALECT_TRIAGE,
+        op: OP_TRIAGE_APP,
+        bind_mask: 0,
+        args_start: s1,
+        args_len: 2,
+    } = pool.nodes[f2 as usize]
+    {
+        let f1 = pool.args[s1 as usize];
+        let y = pool.args[s1 as usize + 1];
+        if let TermNode::Op {
+            dialect: DIALECT_TRIAGE,
+            op: OP_TRIAGE_APP,
+            bind_mask: 0,
+            args_start: s0,
+            args_len: 2,
+        } = pool.nodes[f1 as usize]
+        {
+            let leaf = pool.args[s0 as usize];
+            let a = pool.args[s0 as usize + 1];
+            if matches!(
+                pool.nodes[leaf as usize],
+                TermNode::Op {
+                    dialect: DIALECT_TRIAGE,
+                    op: OP_TRIAGE_LEAF,
+                    bind_mask: 0,
+                    args_len: 0,
+                    ..
+                }
+            ) {
+                // Rule 1: ▽ ▽ y z -> y
+                if matches!(
+                    pool.nodes[a as usize],
+                    TermNode::Op {
+                        dialect: DIALECT_TRIAGE,
+                        op: OP_TRIAGE_LEAF,
+                        bind_mask: 0,
+                        args_len: 0,
+                        ..
+                    }
+                ) {
+                    let p = pb.triage_reduce(id, y);
+                    return Some((y, p));
+                }
+                if let TermNode::Op {
+                    dialect: DIALECT_TRIAGE,
+                    op: OP_TRIAGE_APP,
+                    bind_mask: 0,
+                    args_start: sa,
+                    args_len: 2,
+                } = pool.nodes[a as usize]
+                {
+                    let a_left = pool.args[sa as usize];
+                    let x = pool.args[sa as usize + 1];
+                    // Rule 2: ▽ (▽ x) y z -> (y z) (x z)
+                    if matches!(
+                        pool.nodes[a_left as usize],
+                        TermNode::Op {
+                            dialect: DIALECT_TRIAGE,
+                            op: OP_TRIAGE_LEAF,
+                            bind_mask: 0,
+                            args_len: 0,
+                            ..
+                        }
+                    ) {
+                        let yz = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[y, z])?;
+                        let xz = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[x, z])?;
+                        let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[yz, xz])?;
+                        let p = pb.triage_reduce(id, out);
+                        return Some((out, p));
+                    }
+                    // Rules 3a-3c: ▽ (▽ w x) y z
+                    if let TermNode::Op {
+                        dialect: DIALECT_TRIAGE,
+                        op: OP_TRIAGE_APP,
+                        bind_mask: 0,
+                        args_start: sal,
+                        args_len: 2,
+                    } = pool.nodes[a_left as usize]
+                    {
+                        let a_leaf = pool.args[sal as usize];
+                        let w = pool.args[sal as usize + 1];
+                        if matches!(
+                            pool.nodes[a_leaf as usize],
+                            TermNode::Op {
+                                dialect: DIALECT_TRIAGE,
+                                op: OP_TRIAGE_LEAF,
+                                bind_mask: 0,
+                                args_len: 0,
+                                ..
+                            }
+                        ) {
+                            // Rule 3a: z = ▽ -> w
+                            if matches!(
+                                pool.nodes[z as usize],
+                                TermNode::Op {
+                                    dialect: DIALECT_TRIAGE,
+                                    op: OP_TRIAGE_LEAF,
+                                    bind_mask: 0,
+                                    args_len: 0,
+                                    ..
+                                }
+                            ) {
+                                let p = pb.triage_reduce(id, w);
+                                return Some((w, p));
+                            }
+                            if let TermNode::Op {
+                                dialect: DIALECT_TRIAGE,
+                                op: OP_TRIAGE_APP,
+                                bind_mask: 0,
+                                args_start: sz,
+                                args_len: 2,
+                            } = pool.nodes[z as usize]
+                            {
+                                let z_left = pool.args[sz as usize];
+                                let z_arg = pool.args[sz as usize + 1];
+                                // Rule 3b: z = (▽ u) -> x u
+                                if matches!(
+                                    pool.nodes[z_left as usize],
+                                    TermNode::Op {
+                                        dialect: DIALECT_TRIAGE,
+                                        op: OP_TRIAGE_LEAF,
+                                        bind_mask: 0,
+                                        args_len: 0,
+                                        ..
+                                    }
+                                ) {
+                                    let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[x, z_arg])?;
+                                    let p = pb.triage_reduce(id, out);
+                                    return Some((out, p));
+                                }
+                                // Rule 3c: z = ((▽ u) v) -> (y u) v
+                                if let TermNode::Op {
+                                    dialect: DIALECT_TRIAGE,
+                                    op: OP_TRIAGE_APP,
+                                    bind_mask: 0,
+                                    args_start: szl,
+                                    args_len: 2,
+                                } = pool.nodes[z_left as usize]
+                                {
+                                    let z_leaf = pool.args[szl as usize];
+                                    let u = pool.args[szl as usize + 1];
+                                    if matches!(
+                                        pool.nodes[z_leaf as usize],
+                                        TermNode::Op {
+                                            dialect: DIALECT_TRIAGE,
+                                            op: OP_TRIAGE_LEAF,
+                                            bind_mask: 0,
+                                            args_len: 0,
+                                            ..
+                                        }
+                                    ) {
+                                        let yu = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[y, u])?;
+                                        let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[yu, z_arg])?;
+                                        let p = pb.triage_reduce(id, out);
+                                        return Some((out, p));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Normal-order congruence: reduce left child first, then argument (needed for 3a-3c dispatch).
+    if let Some((nf2, pf2)) = triage_step_with_proof(pool, pb, f2) {
+        let pz = pb.refl(z);
+        let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[nf2, z])?;
+        let cong = pb.cong(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[pf2, pz], id, out);
+        return Some((out, cong));
+    }
+    if let Some((nz, pz)) = triage_step_with_proof(pool, pb, z) {
+        let pf2 = pb.refl(f2);
+        let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[f2, nz])?;
+        let cong = pb.cong(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[pf2, pz], id, out);
+        return Some((out, cong));
+    }
+    None
+}
+
+/// Reduces a 5-rule Triage Calculus (`▽`) term up to `fuel` steps, returning `(normal_id, proof_step_id)`.
+pub fn triage_eval_with_proof(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+    fuel: usize,
+) -> (u32, u32) {
+    let mut cur = id;
+    let mut proof = pb.refl(id);
+    for _ in 0..fuel {
+        let Some((next, step_p)) = triage_step_with_proof(pool, pb, cur) else {
             break;
         };
         cur = next;

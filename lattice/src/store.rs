@@ -73,6 +73,21 @@ impl<S: slate::Storage> LatticeStore<S> {
         db.define_attr(":proof/rhs-eid", AttrSchema::new(ValueType::Ref));
         db.define_attr(":proof/steps", AttrSchema::new(ValueType::Int));
         db.define_attr(":proof/verified", AttrSchema::new(ValueType::Bool));
+
+        // Unison-style mutable name bindings -> immutable content-addressed BLAKE3 hashes
+        db.define_attr(
+            ":name/sym",
+            AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+        );
+        db.define_attr(":name/hash", AttrSchema::new(ValueType::Bin));
+
+        // Persisted equational rewrite rules
+        db.define_attr(
+            ":rule/name",
+            AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+        );
+        db.define_attr(":rule/lhs-hash", AttrSchema::new(ValueType::Bin));
+        db.define_attr(":rule/rhs-hash", AttrSchema::new(ValueType::Bin));
         Ok(Self { db })
     }
 
@@ -231,5 +246,159 @@ impl<S: slate::Storage> LatticeStore<S> {
 
     pub fn hash_term(pool: &TermPool, id: u32) -> Result<[u8; 32], LatticeStoreError> {
         Ok(hash_term_blake3(pool, id)?)
+    }
+
+    fn read_str_val(&self, raw: u64) -> Option<String> {
+        self.read_bin_val(raw)
+            .and_then(|b| String::from_utf8(b).ok())
+    }
+
+    /// Content-addresses `pool[id]` and binds `name -> digest` in SlateDB (Unison-style).
+    pub fn define_name(
+        &mut self,
+        name: &str,
+        pool: &TermPool,
+        id: u32,
+    ) -> Result<[u8; 32], LatticeStoreError> {
+        let digest = self.put_term(pool, id)?;
+        let mut tx = TxBuilder::new();
+        let tmp = -1;
+        tx.push_assert(EntityArg::Temp(tmp), ":name/sym", TxVal::Str(name.to_string()));
+        tx.push_assert(EntityArg::Temp(tmp), ":name/hash", TxVal::Bin(digest.to_vec()));
+        self.db.transact(tx)?;
+        Ok(digest)
+    }
+
+    /// Resolves a named definition into `out_pool`, returning `(digest, term_id)`.
+    pub fn resolve_name(
+        &self,
+        name: &str,
+        out_pool: &mut TermPool,
+    ) -> Result<Option<([u8; 32], u32)>, LatticeStoreError> {
+        let a_sym = self.db.attr_id(":name/sym").ok_or(LatticeStoreError::NotFound)?;
+        let a_hash = self.db.attr_id(":name/hash").ok_or(LatticeStoreError::NotFound)?;
+        for ent in self.db.scan_ave_attr(a_sym)? {
+            if self.read_str_val(ent.v).as_deref() == Some(name) {
+                for he in self.db.scan_eav(ent.e, Some(a_hash))? {
+                    if let Some(hb) = self.read_bin_val(he.v) {
+                        if hb.len() == 32 {
+                            let mut digest = [0u8; 32];
+                            digest.copy_from_slice(&hb);
+                            let tid = self.get_term(&digest, out_pool)?;
+                            return Ok(Some((digest, tid)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a hex hash prefix (like Unison `#abcd...`) against stored `:term/hash` entries.
+    pub fn resolve_hash_prefix(
+        &self,
+        hex_prefix: &str,
+        out_pool: &mut TermPool,
+    ) -> Result<Option<([u8; 32], u32)>, LatticeStoreError> {
+        let a_hash = self.db.attr_id(":term/hash").ok_or(LatticeStoreError::NotFound)?;
+        let prefix_lower = hex_prefix.to_ascii_lowercase();
+        let mut found: Option<[u8; 32]> = None;
+        for ent in self.db.scan_ave_attr(a_hash)? {
+            if let Some(bytes) = self.read_bin_val(ent.v) {
+                if bytes.len() == 32 {
+                    let mut hex = String::with_capacity(64);
+                    for b in &bytes {
+                        use std::fmt::Write;
+                        let _ = write!(&mut hex, "{:02x}", b);
+                    }
+                    if hex.starts_with(&prefix_lower) {
+                        if found.is_some() {
+                            return Err(LatticeStoreError::CorruptEntry);
+                        }
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&bytes);
+                        found = Some(arr);
+                    }
+                }
+            }
+        }
+        match found {
+            Some(d) => Ok(Some((d, self.get_term(&d, out_pool)?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Persists an equational rewrite rule `lhs = rhs` under `rule_name`.
+    pub fn put_rule(
+        &mut self,
+        rule_name: &str,
+        pool: &TermPool,
+        lhs_id: u32,
+        rhs_id: u32,
+    ) -> Result<([u8; 32], [u8; 32]), LatticeStoreError> {
+        let lhs_hash = self.put_term(pool, lhs_id)?;
+        let rhs_hash = self.put_term(pool, rhs_id)?;
+        let mut tx = TxBuilder::new();
+        let tmp = -1;
+        tx.push_assert(
+            EntityArg::Temp(tmp),
+            ":rule/name",
+            TxVal::Str(rule_name.to_string()),
+        );
+        tx.push_assert(
+            EntityArg::Temp(tmp),
+            ":rule/lhs-hash",
+            TxVal::Bin(lhs_hash.to_vec()),
+        );
+        tx.push_assert(
+            EntityArg::Temp(tmp),
+            ":rule/rhs-hash",
+            TxVal::Bin(rhs_hash.to_vec()),
+        );
+        self.db.transact(tx)?;
+        Ok((lhs_hash, rhs_hash))
+    }
+
+    /// Loads all persisted rules into `out_book` (sharing `out_book.pool` or `pool`).
+    pub fn load_rules(&self, out_pool: &mut TermPool) -> Result<Vec<(String, u32, u32)>, LatticeStoreError> {
+        let a_name = self.db.attr_id(":rule/name").ok_or(LatticeStoreError::NotFound)?;
+        let a_lhs = self
+            .db
+            .attr_id(":rule/lhs-hash")
+            .ok_or(LatticeStoreError::NotFound)?;
+        let a_rhs = self
+            .db
+            .attr_id(":rule/rhs-hash")
+            .ok_or(LatticeStoreError::NotFound)?;
+        let mut out = Vec::new();
+        for ent in self.db.scan_ave_attr(a_name)? {
+            let Some(name) = self.read_str_val(ent.v) else {
+                continue;
+            };
+            let lhs_b = self
+                .db
+                .scan_eav(ent.e, Some(a_lhs))?
+                .into_iter()
+                .next()
+                .and_then(|e| self.read_bin_val(e.v));
+            let rhs_b = self
+                .db
+                .scan_eav(ent.e, Some(a_rhs))?
+                .into_iter()
+                .next()
+                .and_then(|e| self.read_bin_val(e.v));
+            if let (Some(lb), Some(rb)) = (lhs_b, rhs_b) {
+                if lb.len() == 32 && rb.len() == 32 {
+                    let mut lh = [0u8; 32];
+                    let mut rh = [0u8; 32];
+                    lh.copy_from_slice(&lb);
+                    rh.copy_from_slice(&rb);
+                    let lhs_tid = self.get_term(&lh, out_pool)?;
+                    let rhs_tid = self.get_term(&rh, out_pool)?;
+                    out.push((name, lhs_tid, rhs_tid));
+                }
+            }
+        }
+        Ok(out)
     }
 }
