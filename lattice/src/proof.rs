@@ -113,6 +113,7 @@ pub enum ProofStep {
     },
 }
 
+#[derive(Clone, Debug)]
 pub struct ProofPool {
     pub steps: Vec<ProofStep>,
     pub sub_steps: Vec<u32>,

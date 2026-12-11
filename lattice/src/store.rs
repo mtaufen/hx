@@ -5,9 +5,12 @@ use slate::{
 use strata::strata::StrataRef;
 use strata::val64::Val64;
 
-use crate::dialect::{export_term_wire, hash_term_blake3, import_term_wire, StrataCodecError};
-use crate::proof::{verify_proof, ProofError, ProofPool, RuleBook};
-use crate::term::{TermNode, TermPool};
+use crate::dialect::{
+    export_term_wire, hash_term_blake3, import_term_wire, import_term_wire_bounded,
+    StrataCodecError,
+};
+use crate::proof::{verify_proof, ProofError, ProofPool, ProofStep, RuleBook};
+use crate::term::{check_pool_wf, TermNode, TermPool};
 
 #[derive(Debug)]
 pub enum LatticeStoreError {
@@ -400,5 +403,492 @@ impl<S: slate::Storage> LatticeStore<S> {
             }
         }
         Ok(out)
+    }
+
+    /// Exports an `Arboricx`-style portable content-addressed bundle (`STRATA01` wire + optional
+    /// Verus-checkable `ProofCert`) bounded by `max_nodes` and `max_bytes`.
+    pub fn export_bundle(
+        &self,
+        name: &str,
+        cert: Option<ProofCert>,
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> Result<TermBundle, LatticeStoreError> {
+        let mut tmp = TermPool::new();
+        let Some((root_digest, tid)) = self.resolve_name(name, &mut tmp)? else {
+            return Err(LatticeStoreError::NotFound);
+        };
+        if tmp.nodes.len() > max_nodes {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let (d, term_wire) = export_term_wire(&tmp, tid)?;
+        if d != root_digest || term_wire.len() > max_bytes {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let bundle = TermBundle {
+            name: name.to_string(),
+            root_digest,
+            term_wire,
+            cert,
+        };
+        let encoded = bundle.to_bytes()?;
+        if encoded.len() > max_bytes {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Ok(bundle)
+    }
+
+    /// Imports a portable `TermBundle`, verifying:
+    /// 1. `max_nodes` & `max_bytes` anti-bloat caps,
+    /// 2. `STRATA01` canonical BLAKE3 Merkle digest,
+    /// 3. Any attached `ProofCert` via the Verus-verified `verify_proof` kernel.
+    pub fn import_bundle(
+        &mut self,
+        bundle: &TermBundle,
+        rules: &RuleBook,
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> Result<[u8; 32], LatticeStoreError> {
+        if bundle.term_wire.len() > max_bytes || bundle.name.len() > 1024 {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let mut pool = TermPool::new();
+        let max_arena_words = (max_bytes / 4).max(4096).min(u32::MAX as usize) as u32;
+        let (digest, tid) = import_term_wire_bounded(
+            &bundle.term_wire,
+            &mut pool,
+            max_nodes as u32,
+            max_arena_words,
+        )?;
+        if digest != bundle.root_digest || pool.nodes.len() > max_nodes {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        if let Some(cert) = &bundle.cert {
+            if cert.pool.nodes.len() > max_nodes
+                || cert.proofs.steps.len() > max_nodes.saturating_mul(8)
+                || !check_pool_wf(&cert.pool)
+            {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            let (pl, pr) = verify_proof(rules, &cert.pool, &cert.proofs, cert.proof_root)?;
+            if pl != cert.lhs_tid || pr != cert.rhs_tid {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            let lh = hash_term_blake3(&cert.pool, pl)?;
+            let rh = hash_term_blake3(&cert.pool, pr)?;
+            if lh != cert.lhs_digest || rh != cert.rhs_digest {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            if lh != bundle.root_digest && rh != bundle.root_digest {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            self.put_verified_proof(rules, &cert.pool, &cert.proofs, cert.proof_root)?;
+        }
+        self.define_name(&bundle.name, &pool, tid)
+    }
+}
+
+/// Self-contained Verus-verifiable equivalence certificate bundled with a `TermBundle`.
+#[derive(Clone, Debug)]
+pub struct ProofCert {
+    pub pool: TermPool,
+    pub proofs: ProofPool,
+    pub proof_root: u32,
+    pub lhs_tid: u32,
+    pub rhs_tid: u32,
+    pub lhs_digest: [u8; 32],
+    pub rhs_digest: [u8; 32],
+}
+
+impl ProofCert {
+    pub fn build(
+        rules: &RuleBook,
+        pool: TermPool,
+        proofs: ProofPool,
+        proof_root: u32,
+    ) -> Result<Self, LatticeStoreError> {
+        let (lhs_tid, rhs_tid) = verify_proof(rules, &pool, &proofs, proof_root)?;
+        let lhs_digest = hash_term_blake3(&pool, lhs_tid)?;
+        let rhs_digest = hash_term_blake3(&pool, rhs_tid)?;
+        Ok(Self {
+            pool,
+            proofs,
+            proof_root,
+            lhs_tid,
+            rhs_tid,
+            lhs_digest,
+            rhs_digest,
+        })
+    }
+}
+
+/// Portable content-addressed bundle (`Arboricx`-style) over `STRATA01` + `ProofCert`.
+#[derive(Clone, Debug)]
+pub struct TermBundle {
+    pub name: String,
+    pub root_digest: [u8; 32],
+    pub term_wire: Vec<u8>,
+    pub cert: Option<ProofCert>,
+}
+
+const BUNDLE_MAGIC: &[u8; 8] = b"LATBND01";
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn get_u32(b: &[u8], pos: &mut usize) -> Result<u32, LatticeStoreError> {
+    if *pos + 4 > b.len() {
+        return Err(LatticeStoreError::CorruptEntry);
+    }
+    let v = u32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+fn get_i64(b: &[u8], pos: &mut usize) -> Result<i64, LatticeStoreError> {
+    if *pos + 8 > b.len() {
+        return Err(LatticeStoreError::CorruptEntry);
+    }
+    let v = i64::from_le_bytes(b[*pos..*pos + 8].try_into().unwrap());
+    *pos += 8;
+    Ok(v)
+}
+fn get_bytes<'a>(b: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], LatticeStoreError> {
+    if *pos + len > b.len() {
+        return Err(LatticeStoreError::CorruptEntry);
+    }
+    let slice = &b[*pos..*pos + len];
+    *pos += len;
+    Ok(slice)
+}
+
+impl TermBundle {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, LatticeStoreError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(BUNDLE_MAGIC);
+        put_u32(&mut out, self.name.len() as u32);
+        out.extend_from_slice(self.name.as_bytes());
+        out.extend_from_slice(&self.root_digest);
+        put_u32(&mut out, self.term_wire.len() as u32);
+        out.extend_from_slice(&self.term_wire);
+        match &self.cert {
+            None => out.push(0),
+            Some(c) => {
+                out.push(1);
+                put_u32(&mut out, c.proof_root);
+                put_u32(&mut out, c.lhs_tid);
+                put_u32(&mut out, c.rhs_tid);
+                out.extend_from_slice(&c.lhs_digest);
+                out.extend_from_slice(&c.rhs_digest);
+                put_u32(&mut out, c.pool.nodes.len() as u32);
+                for n in &c.pool.nodes {
+                    match *n {
+                        TermNode::ConstI64 { val } => {
+                            out.push(0);
+                            put_i64(&mut out, val);
+                        }
+                        TermNode::ConstSym { sym } => {
+                            out.push(1);
+                            put_u32(&mut out, sym);
+                        }
+                        TermNode::BVar { idx } => {
+                            out.push(2);
+                            put_u32(&mut out, idx);
+                        }
+                        TermNode::Meta { id } => {
+                            out.push(3);
+                            put_u32(&mut out, id);
+                        }
+                        TermNode::Op {
+                            dialect,
+                            op,
+                            bind_mask,
+                            args_start,
+                            args_len,
+                        } => {
+                            out.push(4);
+                            put_u32(&mut out, dialect);
+                            put_u32(&mut out, op);
+                            put_u32(&mut out, bind_mask);
+                            put_u32(&mut out, args_start);
+                            put_u32(&mut out, args_len);
+                        }
+                    }
+                }
+                put_u32(&mut out, c.pool.args.len() as u32);
+                for &a in &c.pool.args {
+                    put_u32(&mut out, a);
+                }
+                put_u32(&mut out, c.proofs.steps.len() as u32);
+                for s in &c.proofs.steps {
+                    match *s {
+                        ProofStep::Refl { term } => {
+                            out.push(0);
+                            put_u32(&mut out, term);
+                        }
+                        ProofStep::Symm { sub } => {
+                            out.push(1);
+                            put_u32(&mut out, sub);
+                        }
+                        ProofStep::Trans { left, right } => {
+                            out.push(2);
+                            put_u32(&mut out, left);
+                            put_u32(&mut out, right);
+                        }
+                        ProofStep::Cong {
+                            dialect,
+                            op,
+                            bind_mask,
+                            steps_start,
+                            steps_len,
+                            lhs_op,
+                            rhs_op,
+                        } => {
+                            out.push(3);
+                            put_u32(&mut out, dialect);
+                            put_u32(&mut out, op);
+                            put_u32(&mut out, bind_mask);
+                            put_u32(&mut out, steps_start);
+                            put_u32(&mut out, steps_len);
+                            put_u32(&mut out, lhs_op);
+                            put_u32(&mut out, rhs_op);
+                        }
+                        ProofStep::AxiomInst {
+                            rule_id,
+                            env_start,
+                            env_len,
+                            lhs_id,
+                            rhs_id,
+                        } => {
+                            out.push(4);
+                            put_u32(&mut out, rule_id);
+                            put_u32(&mut out, env_start);
+                            put_u32(&mut out, env_len);
+                            put_u32(&mut out, lhs_id);
+                            put_u32(&mut out, rhs_id);
+                        }
+                        ProofStep::BetaReduce { lam_app, out_id } => {
+                            out.push(5);
+                            put_u32(&mut out, lam_app);
+                            put_u32(&mut out, out_id);
+                        }
+                        ProofStep::ConstFold { lhs_id, rhs_id } => {
+                            out.push(6);
+                            put_u32(&mut out, lhs_id);
+                            put_u32(&mut out, rhs_id);
+                        }
+                        ProofStep::TreeReduce { lhs_id, rhs_id } => {
+                            out.push(7);
+                            put_u32(&mut out, lhs_id);
+                            put_u32(&mut out, rhs_id);
+                        }
+                        ProofStep::CapReduce { lhs_id, rhs_id } => {
+                            out.push(8);
+                            put_u32(&mut out, lhs_id);
+                            put_u32(&mut out, rhs_id);
+                        }
+                        ProofStep::TriageReduce { lhs_id, rhs_id } => {
+                            out.push(9);
+                            put_u32(&mut out, lhs_id);
+                            put_u32(&mut out, rhs_id);
+                        }
+                    }
+                }
+                put_u32(&mut out, c.proofs.sub_steps.len() as u32);
+                for &ss in &c.proofs.sub_steps {
+                    put_u32(&mut out, ss);
+                }
+                put_u32(&mut out, c.proofs.env_args.len() as u32);
+                for &(k, v) in &c.proofs.env_args {
+                    put_u32(&mut out, k);
+                    put_u32(&mut out, v);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn from_bytes(
+        bytes: &[u8],
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> Result<Self, LatticeStoreError> {
+        if bytes.len() > max_bytes || bytes.len() < 8 || &bytes[0..8] != BUNDLE_MAGIC {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let mut pos = 8usize;
+        let name_len = get_u32(bytes, &mut pos)? as usize;
+        if name_len > 1024 {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let name_b = get_bytes(bytes, &mut pos, name_len)?;
+        let name = String::from_utf8(name_b.to_vec()).map_err(|_| LatticeStoreError::CorruptEntry)?;
+        let rd_slice = get_bytes(bytes, &mut pos, 32)?;
+        let mut root_digest = [0u8; 32];
+        root_digest.copy_from_slice(rd_slice);
+        let wire_len = get_u32(bytes, &mut pos)? as usize;
+        if wire_len > max_bytes {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let term_wire = get_bytes(bytes, &mut pos, wire_len)?.to_vec();
+        let has_cert = *get_bytes(bytes, &mut pos, 1)?.first().unwrap();
+        let cert = if has_cert == 0 {
+            None
+        } else if has_cert == 1 {
+            let proof_root = get_u32(bytes, &mut pos)?;
+            let lhs_tid = get_u32(bytes, &mut pos)?;
+            let rhs_tid = get_u32(bytes, &mut pos)?;
+            let mut lhs_digest = [0u8; 32];
+            lhs_digest.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+            let mut rhs_digest = [0u8; 32];
+            rhs_digest.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+
+            let n_nodes = get_u32(bytes, &mut pos)? as usize;
+            if n_nodes > max_nodes {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            let mut pool = TermPool::new();
+            pool.nodes.reserve(n_nodes);
+            for _ in 0..n_nodes {
+                let tag = *get_bytes(bytes, &mut pos, 1)?.first().unwrap();
+                let node = match tag {
+                    0 => TermNode::ConstI64 {
+                        val: get_i64(bytes, &mut pos)?,
+                    },
+                    1 => TermNode::ConstSym {
+                        sym: get_u32(bytes, &mut pos)?,
+                    },
+                    2 => TermNode::BVar {
+                        idx: get_u32(bytes, &mut pos)?,
+                    },
+                    3 => TermNode::Meta {
+                        id: get_u32(bytes, &mut pos)?,
+                    },
+                    4 => TermNode::Op {
+                        dialect: get_u32(bytes, &mut pos)?,
+                        op: get_u32(bytes, &mut pos)?,
+                        bind_mask: get_u32(bytes, &mut pos)?,
+                        args_start: get_u32(bytes, &mut pos)?,
+                        args_len: get_u32(bytes, &mut pos)?,
+                    },
+                    _ => return Err(LatticeStoreError::CorruptEntry),
+                };
+                pool.nodes.push(node);
+            }
+            let n_args = get_u32(bytes, &mut pos)? as usize;
+            if n_args > max_nodes.saturating_mul(8) {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            pool.args.reserve(n_args);
+            for _ in 0..n_args {
+                pool.args.push(get_u32(bytes, &mut pos)?);
+            }
+
+            let n_steps = get_u32(bytes, &mut pos)? as usize;
+            if n_steps > max_nodes.saturating_mul(8) {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            let mut proofs = ProofPool {
+                steps: Vec::with_capacity(n_steps),
+                sub_steps: Vec::new(),
+                env_args: Vec::new(),
+            };
+            for _ in 0..n_steps {
+                let tag = *get_bytes(bytes, &mut pos, 1)?.first().unwrap();
+                let step = match tag {
+                    0 => ProofStep::Refl {
+                        term: get_u32(bytes, &mut pos)?,
+                    },
+                    1 => ProofStep::Symm {
+                        sub: get_u32(bytes, &mut pos)?,
+                    },
+                    2 => ProofStep::Trans {
+                        left: get_u32(bytes, &mut pos)?,
+                        right: get_u32(bytes, &mut pos)?,
+                    },
+                    3 => ProofStep::Cong {
+                        dialect: get_u32(bytes, &mut pos)?,
+                        op: get_u32(bytes, &mut pos)?,
+                        bind_mask: get_u32(bytes, &mut pos)?,
+                        steps_start: get_u32(bytes, &mut pos)?,
+                        steps_len: get_u32(bytes, &mut pos)?,
+                        lhs_op: get_u32(bytes, &mut pos)?,
+                        rhs_op: get_u32(bytes, &mut pos)?,
+                    },
+                    4 => ProofStep::AxiomInst {
+                        rule_id: get_u32(bytes, &mut pos)?,
+                        env_start: get_u32(bytes, &mut pos)?,
+                        env_len: get_u32(bytes, &mut pos)?,
+                        lhs_id: get_u32(bytes, &mut pos)?,
+                        rhs_id: get_u32(bytes, &mut pos)?,
+                    },
+                    5 => ProofStep::BetaReduce {
+                        lam_app: get_u32(bytes, &mut pos)?,
+                        out_id: get_u32(bytes, &mut pos)?,
+                    },
+                    6 => ProofStep::ConstFold {
+                        lhs_id: get_u32(bytes, &mut pos)?,
+                        rhs_id: get_u32(bytes, &mut pos)?,
+                    },
+                    7 => ProofStep::TreeReduce {
+                        lhs_id: get_u32(bytes, &mut pos)?,
+                        rhs_id: get_u32(bytes, &mut pos)?,
+                    },
+                    8 => ProofStep::CapReduce {
+                        lhs_id: get_u32(bytes, &mut pos)?,
+                        rhs_id: get_u32(bytes, &mut pos)?,
+                    },
+                    9 => ProofStep::TriageReduce {
+                        lhs_id: get_u32(bytes, &mut pos)?,
+                        rhs_id: get_u32(bytes, &mut pos)?,
+                    },
+                    _ => return Err(LatticeStoreError::CorruptEntry),
+                };
+                proofs.steps.push(step);
+            }
+            let n_sub = get_u32(bytes, &mut pos)? as usize;
+            if n_sub > max_nodes.saturating_mul(16) {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            proofs.sub_steps.reserve(n_sub);
+            for _ in 0..n_sub {
+                proofs.sub_steps.push(get_u32(bytes, &mut pos)?);
+            }
+            let n_env = get_u32(bytes, &mut pos)? as usize;
+            if n_env > max_nodes.saturating_mul(8) {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            proofs.env_args.reserve(n_env);
+            for _ in 0..n_env {
+                let k = get_u32(bytes, &mut pos)?;
+                let v = get_u32(bytes, &mut pos)?;
+                proofs.env_args.push((k, v));
+            }
+            if !check_pool_wf(&pool) {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            Some(ProofCert {
+                pool,
+                proofs,
+                proof_root,
+                lhs_tid,
+                rhs_tid,
+                lhs_digest,
+                rhs_digest,
+            })
+        } else {
+            return Err(LatticeStoreError::CorruptEntry);
+        };
+        if pos != bytes.len() {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Ok(Self {
+            name,
+            root_digest,
+            term_wire,
+            cert,
+        })
     }
 }

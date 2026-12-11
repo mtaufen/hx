@@ -237,6 +237,7 @@ impl TermBuilder {
     }
 
     /// Triage composition B f g = (▽ (▽ g)) (K f)
+    /// Reduces: (B f g) z -> ((K f) z) (g z) -> f (g z)
     pub fn triage_b_comp(&mut self, f: u32, g: u32) -> u32 {
         let d = self.nabla();
         let dg = self.napp(d, g);
@@ -244,6 +245,17 @@ impl TermBuilder {
         let k = self.triage_k();
         let kf = self.napp(k, f);
         self.napp(ddg, kf)
+    }
+
+    /// Triage flip/right-const combinator C_const f g = (▽ (▽ (K g))) f
+    /// Reduces: (C_const f g) z -> (f z) ((K g) z) -> (f z) g
+    pub fn triage_c_comp(&mut self, f: u32, g: u32) -> u32 {
+        let d = self.nabla();
+        let k = self.triage_k();
+        let kg = self.napp(k, g);
+        let dkg = self.napp(d, kg);
+        let ddkg = self.napp(d, dkg);
+        self.napp(ddkg, f)
     }
 
     /// Triage S combinator built strictly from `▽`
@@ -818,11 +830,36 @@ pub fn tree_eval_with_proof(
     (cur, proof)
 }
 
+/// One step of 5-rule Triage Calculus (`▽`) reduction with DAG memoization over `TermPool` IDs.
+pub fn triage_step_with_proof_memo(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+    memo: &mut std::collections::HashMap<u32, Option<(u32, u32)>>,
+) -> Option<(u32, u32)> {
+    if let Some(&cached) = memo.get(&id) {
+        return cached;
+    }
+    let res = triage_step_with_proof_inner(pool, pb, id, memo);
+    memo.insert(id, res);
+    res
+}
+
 /// One step of 5-rule Triage Calculus (`▽`) reduction with a `ProofStep::TriageReduce` witness.
 pub fn triage_step_with_proof(
     pool: &mut TermPool,
     pb: &mut ProofBuilder,
     id: u32,
+) -> Option<(u32, u32)> {
+    let mut memo = std::collections::HashMap::new();
+    triage_step_with_proof_memo(pool, pb, id, &mut memo)
+}
+
+fn triage_step_with_proof_inner(
+    pool: &mut TermPool,
+    pb: &mut ProofBuilder,
+    id: u32,
+    memo: &mut std::collections::HashMap<u32, Option<(u32, u32)>>,
 ) -> Option<(u32, u32)> {
     let TermNode::Op {
         dialect: DIALECT_TRIAGE,
@@ -1004,13 +1041,13 @@ pub fn triage_step_with_proof(
     }
 
     // Normal-order congruence: reduce left child first, then argument (needed for 3a-3c dispatch).
-    if let Some((nf2, pf2)) = triage_step_with_proof(pool, pb, f2) {
+    if let Some((nf2, pf2)) = triage_step_with_proof_memo(pool, pb, f2, memo) {
         let pz = pb.refl(z);
         let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[nf2, z])?;
         let cong = pb.cong(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[pf2, pz], id, out);
         return Some((out, cong));
     }
-    if let Some((nz, pz)) = triage_step_with_proof(pool, pb, z) {
+    if let Some((nz, pz)) = triage_step_with_proof_memo(pool, pb, z, memo) {
         let pf2 = pb.refl(f2);
         let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[f2, nz])?;
         let cong = pb.cong(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[pf2, pz], id, out);
@@ -1019,7 +1056,8 @@ pub fn triage_step_with_proof(
     None
 }
 
-/// Reduces a 5-rule Triage Calculus (`▽`) term up to `fuel` steps, returning `(normal_id, proof_step_id)`.
+/// Reduces a 5-rule Triage Calculus (`▽`) term up to `fuel` steps using DAG memoization,
+/// returning `(normal_id, proof_step_id)`.
 pub fn triage_eval_with_proof(
     pool: &mut TermPool,
     pb: &mut ProofBuilder,
@@ -1028,8 +1066,9 @@ pub fn triage_eval_with_proof(
 ) -> (u32, u32) {
     let mut cur = id;
     let mut proof = pb.refl(id);
+    let mut memo = std::collections::HashMap::new();
     for _ in 0..fuel {
-        let Some((next, step_p)) = triage_step_with_proof(pool, pb, cur) else {
+        let Some((next, step_p)) = triage_step_with_proof_memo(pool, pb, cur, &mut memo) else {
             break;
         };
         cur = next;
@@ -1305,10 +1344,19 @@ pub fn import_term_wire(
     bytes: &[u8],
     out_pool: &mut TermPool,
 ) -> Result<(Digest32, u32), StrataCodecError> {
+    import_term_wire_bounded(bytes, out_pool, 1_000_000, 4_000_000)
+}
+
+pub fn import_term_wire_bounded(
+    bytes: &[u8],
+    out_pool: &mut TermPool,
+    max_expanded_nodes: u32,
+    max_arena_words: u32,
+) -> Result<(Digest32, u32), StrataCodecError> {
     let budget = WireBudget {
-        max_expanded_nodes: 1_000_000,
+        max_expanded_nodes: max_expanded_nodes as u64,
         max_depth: (MAX_TERM_DEPTH + 16) as u32,
-        max_arena_words: 4_000_000,
+        max_arena_words: max_arena_words as usize,
     };
     let (store, root, digest, _stats) = StrataStore::import_wire(bytes, budget)?;
     let id = decode_term_strata(&store, root, out_pool)?;

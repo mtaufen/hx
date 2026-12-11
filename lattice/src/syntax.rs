@@ -4,7 +4,7 @@ use slate::MemStorage;
 
 use crate::dialect::TermBuilder;
 use crate::egraph::EGraph;
-use crate::lower::verify_jet_against_triage;
+use crate::lower::{denote_core_to_triage, verify_jet_against_triage};
 use crate::proof::{
     AxiomRule, RuleBook, DIALECT_ARITH, DIALECT_CORE, DIALECT_TREE, DIALECT_TRIAGE, OP_ARITH_ADD,
     OP_ARITH_EQ, OP_ARITH_LT, OP_ARITH_MUL, OP_ARITH_NEG, OP_ARITH_SUB, OP_CORE_APP, OP_CORE_FST,
@@ -203,6 +203,11 @@ pub enum EvalOutput {
         rhs_hash: [u8; 32],
         fast_steps: usize,
         triage_nf_hash: [u8; 32],
+    },
+    CheckedPred {
+        pred_hash: [u8; 32],
+        term_hash: [u8; 32],
+        steps: usize,
     },
     Expr {
         term_id: u32,
@@ -503,12 +508,34 @@ impl LatticeSession {
                                 .push_op(DIALECT_ARITH, OP_ARITH_LT, 0, &[a, b])
                                 .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()));
                         }
+                        "Δ" if items.len() == 2 => {
+                            let d = self
+                                .pool
+                                .push_op(DIALECT_TREE, OP_TREE_LEAF, 0, &[])
+                                .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()))?;
+                            let x = self.elaborate_with_metas(&items[1], locals, metas)?;
+                            return self
+                                .pool
+                                .push_op(DIALECT_TREE, OP_TREE_APP, 0, &[d, x])
+                                .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()));
+                        }
                         "tapp" | "Δ" if items.len() == 3 => {
                             let f = self.elaborate_with_metas(&items[1], locals, metas)?;
                             let x = self.elaborate_with_metas(&items[2], locals, metas)?;
                             return self
                                 .pool
                                 .push_op(DIALECT_TREE, OP_TREE_APP, 0, &[f, x])
+                                .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()));
+                        }
+                        "▽" | "nabla" if items.len() == 2 => {
+                            let d = self
+                                .pool
+                                .push_op(DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0, &[])
+                                .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()))?;
+                            let x = self.elaborate_with_metas(&items[1], locals, metas)?;
+                            return self
+                                .pool
+                                .push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[d, x])
                                 .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()));
                         }
                         "napp" | "▽" if items.len() == 3 => {
@@ -529,6 +556,135 @@ impl LatticeSession {
                                 TermPool::new(),
                             ));
                             let tid = tb.triage(w, x, y, z);
+                            self.pool = tb.into_pool();
+                            return Ok(tid);
+                        }
+                        "match" if items.len() == 5 => {
+                            // (match target (leaf e_leaf) ((stem u) e_stem) ((fork u v) e_fork))
+                            let target = self.elaborate_with_metas(&items[1], locals, metas)?;
+                            let Sexp::List(leaf_arm) = &items[2] else {
+                                return Err(SyntaxError::Elaborate("expected (leaf body)".into()));
+                            };
+                            if leaf_arm.len() != 2 || leaf_arm[0].as_sym_name() != Some("leaf") {
+                                return Err(SyntaxError::Elaborate("expected (leaf body)".into()));
+                            }
+                            let on_leaf = self.elaborate_with_metas(&leaf_arm[1], locals, metas)?;
+
+                            let Sexp::List(stem_arm) = &items[3] else {
+                                return Err(SyntaxError::Elaborate(
+                                    "expected ((stem u) body)".into(),
+                                ));
+                            };
+                            let Sexp::List(stem_pat) = &stem_arm.get(0).ok_or_else(|| {
+                                SyntaxError::Elaborate("expected ((stem u) body)".into())
+                            })?
+                            else {
+                                return Err(SyntaxError::Elaborate(
+                                    "expected ((stem u) body)".into(),
+                                ));
+                            };
+                            if stem_arm.len() != 2
+                                || stem_pat.len() != 2
+                                || stem_pat[0].as_sym_name() != Some("stem")
+                            {
+                                return Err(SyntaxError::Elaborate(
+                                    "expected ((stem u) body)".into(),
+                                ));
+                            }
+                            let Sexp::Sym {
+                                name: u_name,
+                                scopes: u_scopes,
+                            } = &stem_pat[1]
+                            else {
+                                return Err(SyntaxError::Elaborate(
+                                    "stem binder must be symbol".into(),
+                                ));
+                            };
+                            let lvl_u = locals.len() as u32;
+                            locals.push(LocalBinding {
+                                name: u_name.clone(),
+                                scopes: u_scopes.clone(),
+                                level: lvl_u,
+                            });
+                            let stem_body = self.elaborate_with_metas(&stem_arm[1], locals, metas)?;
+                            locals.pop();
+                            let stem_lam = self
+                                .pool
+                                .push_op(DIALECT_CORE, OP_CORE_LAM, 1, &[stem_body])
+                                .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()))?;
+                            let on_stem = denote_core_to_triage(&mut self.pool, stem_lam)
+                                .map_err(SyntaxError::Elaborate)?;
+
+                            let Sexp::List(fork_arm) = &items[4] else {
+                                return Err(SyntaxError::Elaborate(
+                                    "expected ((fork u v) body)".into(),
+                                ));
+                            };
+                            let Sexp::List(fork_pat) = &fork_arm.get(0).ok_or_else(|| {
+                                SyntaxError::Elaborate("expected ((fork u v) body)".into())
+                            })?
+                            else {
+                                return Err(SyntaxError::Elaborate(
+                                    "expected ((fork u v) body)".into(),
+                                ));
+                            };
+                            if fork_arm.len() != 2
+                                || fork_pat.len() != 3
+                                || fork_pat[0].as_sym_name() != Some("fork")
+                            {
+                                return Err(SyntaxError::Elaborate(
+                                    "expected ((fork u v) body)".into(),
+                                ));
+                            }
+                            let Sexp::Sym {
+                                name: fu_name,
+                                scopes: fu_scopes,
+                            } = &fork_pat[1]
+                            else {
+                                return Err(SyntaxError::Elaborate(
+                                    "fork binder must be symbol".into(),
+                                ));
+                            };
+                            let Sexp::Sym {
+                                name: fv_name,
+                                scopes: fv_scopes,
+                            } = &fork_pat[2]
+                            else {
+                                return Err(SyntaxError::Elaborate(
+                                    "fork binder must be symbol".into(),
+                                ));
+                            };
+                            let lvl1 = locals.len() as u32;
+                            locals.push(LocalBinding {
+                                name: fu_name.clone(),
+                                scopes: fu_scopes.clone(),
+                                level: lvl1,
+                            });
+                            let lvl2 = locals.len() as u32;
+                            locals.push(LocalBinding {
+                                name: fv_name.clone(),
+                                scopes: fv_scopes.clone(),
+                                level: lvl2,
+                            });
+                            let fork_body = self.elaborate_with_metas(&fork_arm[1], locals, metas)?;
+                            locals.pop();
+                            locals.pop();
+                            let fork_lam_inner = self
+                                .pool
+                                .push_op(DIALECT_CORE, OP_CORE_LAM, 1, &[fork_body])
+                                .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()))?;
+                            let fork_lam = self
+                                .pool
+                                .push_op(DIALECT_CORE, OP_CORE_LAM, 1, &[fork_lam_inner])
+                                .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()))?;
+                            let on_fork = denote_core_to_triage(&mut self.pool, fork_lam)
+                                .map_err(SyntaxError::Elaborate)?;
+
+                            let mut tb = TermBuilder::from_pool(std::mem::replace(
+                                &mut self.pool,
+                                TermPool::new(),
+                            ));
+                            let tid = tb.triage(on_leaf, on_stem, on_fork, target);
                             self.pool = tb.into_pool();
                             return Ok(tid);
                         }
@@ -652,9 +808,12 @@ impl LatticeSession {
                         self.store.put_rule(&name, &self.pool, lhs_tid, rhs_tid)?;
                         return Ok(EvalOutput::Rule { name, rule_id });
                     }
-                    "prove" => {
+                    "prove" | "assert-eq" => {
                         if items.len() != 3 {
-                            return Err(SyntaxError::Proof("expected (prove lhs rhs)".into()));
+                            return Err(SyntaxError::Proof(format!(
+                                "expected ({} lhs rhs)",
+                                head
+                            )));
                         }
                         let lhs_tid = self.elaborate(&items[1])?;
                         let rhs_tid = self.elaborate(&items[2])?;
@@ -674,6 +833,42 @@ impl LatticeSession {
                         return Ok(EvalOutput::Proved {
                             lhs_hash,
                             rhs_hash,
+                            steps,
+                        });
+                    }
+                    "check-pred" => {
+                        if items.len() != 3 {
+                            return Err(SyntaxError::Proof(
+                                "expected (check-pred pred expr)".into(),
+                            ));
+                        }
+                        let pred_tid = self.elaborate(&items[1])?;
+                        let term_tid = self.elaborate(&items[2])?;
+                        let app_tid = self
+                            .pool
+                            .push_op(DIALECT_CORE, OP_CORE_APP, 0, &[pred_tid, term_tid])
+                            .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()))?;
+                        let one_tid = self
+                            .pool
+                            .push_leaf(TermNode::ConstI64 { val: 1 })
+                            .ok_or_else(|| SyntaxError::Elaborate("TermPool full".into()))?;
+                        let mut eg = EGraph::new();
+                        let app_nid = eg.add_term(&self.pool, app_tid);
+                        let one_nid = eg.add_term(&self.pool, one_tid);
+                        let (proofs, root) = eg
+                            .prove_equiv(&self.rules, app_nid, one_nid, 12)
+                            .map_err(|e| SyntaxError::Proof(format!("{:?}", e)))?
+                            .ok_or_else(|| {
+                                SyntaxError::Proof("predicate check failed (did not reduce to 1)".into())
+                            })?;
+                        let steps = proofs.steps.len();
+                        self.store
+                            .put_verified_proof(&self.rules, &eg.pool, &proofs, root)?;
+                        let pred_hash = self.store.put_term(&self.pool, pred_tid)?;
+                        let term_hash = self.store.put_term(&self.pool, term_tid)?;
+                        return Ok(EvalOutput::CheckedPred {
+                            pred_hash,
+                            term_hash,
                             steps,
                         });
                     }

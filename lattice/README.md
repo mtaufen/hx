@@ -14,7 +14,7 @@
   - **Core λ-Calculus → Pure Tree Calculus (`Δ`) & 5-Rule Triage (`▽`):** Bracket abstraction (`lower_core_to_tree`, `denote_core_to_triage`) eliminating binders via combinators built strictly from `Δ` or `▽`, with machine-checked equivalence certificates (`lower_and_prove_core_app_equiv`) and jet soundness oracle (`verify_jet_against_triage`: proves fast compilation equivalences directly in `core`/`arith` while cross-checking denotational equivalence under 5-rule `▽` Triage).
   - **Arith → SSA (`DIALECT_SSA`):** Linear ANF `OP_SSA_LET` register-chain lowering (`lower_arith_to_ssa_with_proof`) with complete `ProofPool` translation-validation proofs checked by `verify_proof` and deterministic `eval_ssa` execution.
   - **Capability-Checked Execution (`DIALECT_CAP`):** Deterministic interpreter (`eval_cap_expr`) running `DIALECT_CAP` + `DIALECT_ARITH` programs directly on `CapHeap`.
-- **`src/syntax.rs` (Phase L4b):** S-expression reader (`read_sexps`), Flatt sets-of-scopes hygienic macro expander (`defmacro`), surface elaborator (`lam`, `let`, `pair`/`fst`/`snd`, `+`/`-`/`*`/`neg`, `Δ`/`tapp`, `▽`/`napp`/`triage`, `#hash` prefix resolution), and `LatticeSession` supporting `(def)`, `(rule)`, `(prove)`, and `(prove-jet)`.
+- **`src/syntax.rs` (Phase L4b):** S-expression reader (`read_sexps`), Flatt sets-of-scopes hygienic macro expander (`defmacro`), surface elaborator (`lam`, `let`, `pair`/`fst`/`snd`, `+`/`-`/`*`/`neg`, `Δ`/`tapp`, `▽`/`napp`/`triage`, `(match ... (leaf ...) ((stem u) ...) ((fork u v) ...))`, `#hash` prefix resolution, named defs, `?meta` vars), and `LatticeSession` supporting `(def)`, `(rule)`, `(prove)`, `(assert-eq)`, `(check-pred)`, and `(prove-jet)`.
 
 ## Verification & Tests
 

@@ -63,6 +63,69 @@ pub open spec fn spec_pool_wf(pool: &TermPool) -> bool {
             ==> #[trigger] spec_node_wf(pool.nodes@, pool.args@, i))
 }
 
+pub fn check_pool_wf(pool: &TermPool) -> (res: bool)
+    ensures
+        res == spec_pool_wf(pool),
+{
+    if pool.nodes.len() > (u32::MAX as usize) || pool.args.len() > (u32::MAX as usize) {
+        return false;
+    }
+    let n = pool.nodes.len();
+    let m = pool.args.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == pool.nodes@.len(),
+            m == pool.args@.len(),
+            forall |j: int| 0 <= j && j < (i as int)
+                ==> #[trigger] spec_node_wf(pool.nodes@, pool.args@, j),
+        decreases n - i,
+    {
+        match pool.nodes[i] {
+            TermNode::Op { args_start, args_len, .. } => {
+                let s = args_start as usize;
+                let l = args_len as usize;
+                if s > m || l > m - s {
+                    assert(!spec_node_wf(pool.nodes@, pool.args@, i as int));
+                    return false;
+                }
+                let end = s + l;
+                let mut k: usize = s;
+                while k < end
+                    invariant
+                        s <= k <= end,
+                        s == args_start as usize,
+                        l == args_len as usize,
+                        end == (args_start as int) + (args_len as int),
+                        end <= m,
+                        0 <= i < n,
+                        n == pool.nodes@.len(),
+                        m == pool.args@.len(),
+                        match pool.nodes@[i as int] {
+                            TermNode::Op { args_start: a_s, args_len: a_l, .. } =>
+                                a_s == args_start && a_l == args_len,
+                            _ => false,
+                        },
+                        forall |j: int| (args_start as int) <= j && j < (k as int)
+                            ==> (#[trigger] pool.args@[j] as int) < (i as int),
+                    decreases end - k,
+                {
+                    if (pool.args[k] as usize) >= i {
+                        assert((args_start as int) <= (k as int) && (k as int) < (args_start as int) + (args_len as int));
+                        assert(!spec_node_wf(pool.nodes@, pool.args@, i as int));
+                        return false;
+                    }
+                    k += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
 #[verifier::opaque]
 pub open spec fn spec_arg(pool: &TermPool, start: u32, k: int) -> u32 {
     pool.args@[(start as int) + k]

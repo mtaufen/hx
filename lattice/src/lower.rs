@@ -219,13 +219,7 @@ fn mk_triage_snd_comb(pool: &mut TermPool) -> u32 {
 
 fn to_triage_abs_term(pool: &mut TermPool, id: u32, depth: u32) -> Result<AbsTerm, String> {
     match pool.nodes[id as usize] {
-        TermNode::BVar { idx } => {
-            if idx < depth {
-                Ok(AbsTerm::BVar(idx))
-            } else {
-                Ok(AbsTerm::Node(id))
-            }
-        }
+        TermNode::BVar { idx } => Ok(AbsTerm::BVar(idx)),
         TermNode::ConstI64 { .. } | TermNode::ConstSym { .. } => Ok(AbsTerm::Node(id)),
         TermNode::Op {
             dialect,
@@ -325,6 +319,13 @@ fn to_triage_abs_term(pool: &mut TermPool, id: u32, depth: u32) -> Result<AbsTer
     }
 }
 
+fn mk_triage_nabla(pool: &mut TermPool) -> u32 {
+    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
+    let d = b.nabla();
+    *pool = b.into_pool();
+    d
+}
+
 fn abstract_triage_var(t: &AbsTerm, pool: &mut TermPool) -> AbsTerm {
     match t {
         AbsTerm::BVar(0) => AbsTerm::Node(mk_triage_i(pool)),
@@ -337,7 +338,9 @@ fn abstract_triage_var(t: &AbsTerm, pool: &mut TermPool) -> AbsTerm {
             AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(AbsTerm::Node(*id)))
         }
         AbsTerm::App(f, x) => {
-            if !contains_bvar(f, 0) && !contains_bvar(x, 0) {
+            let has_f = contains_bvar(f, 0);
+            let has_x = contains_bvar(x, 0);
+            if !has_f && !has_x {
                 let k = mk_triage_k(pool);
                 let df = decr_bvar(f);
                 let dx = decr_bvar(x);
@@ -345,8 +348,29 @@ fn abstract_triage_var(t: &AbsTerm, pool: &mut TermPool) -> AbsTerm {
                     Box::new(AbsTerm::Node(k)),
                     Box::new(AbsTerm::App(Box::new(df), Box::new(dx))),
                 )
-            } else if !contains_bvar(f, 0) && matches!(x.as_ref(), AbsTerm::BVar(0)) {
+            } else if !has_f && matches!(x.as_ref(), AbsTerm::BVar(0)) {
+                // Eta reduction: λv. f v ==> f
                 decr_bvar(f)
+            } else if !has_f && has_x {
+                // Turner B in 5-rule Triage: ((▽ (▽ ax)) (K df)) z -> df (ax z)
+                let d = mk_triage_nabla(pool);
+                let k = mk_triage_k(pool);
+                let df = decr_bvar(f);
+                let ax = abstract_triage_var(x, pool);
+                let d_ax = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(ax));
+                let dd_ax = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(d_ax));
+                let k_df = AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(df));
+                AbsTerm::App(Box::new(dd_ax), Box::new(k_df))
+            } else if has_f && !has_x {
+                // Turner C in 5-rule Triage: ((▽ (▽ (K dx))) af) z -> (af z) dx
+                let d = mk_triage_nabla(pool);
+                let k = mk_triage_k(pool);
+                let dx = decr_bvar(x);
+                let af = abstract_triage_var(f, pool);
+                let k_dx = AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(dx));
+                let d_kdx = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(k_dx));
+                let dd_kdx = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(d_kdx));
+                AbsTerm::App(Box::new(dd_kdx), Box::new(af))
             } else {
                 let s = mk_triage_s(pool);
                 let af = abstract_triage_var(f, pool);
