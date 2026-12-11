@@ -16,7 +16,29 @@
   - **Capability-Checked Execution (`DIALECT_CAP`):** Deterministic interpreter (`eval_cap_expr`) running `DIALECT_CAP` + `DIALECT_ARITH` programs directly on `CapHeap`.
 - **`src/syntax.rs` (Phase L4b):** S-expression reader (`read_sexps`), Flatt sets-of-scopes hygienic macro expander (`defmacro`), surface elaborator (`lam`, `let`, `pair`/`fst`/`snd`, `+`/`-`/`*`/`neg`, `Δ`/`tapp`, `▽`/`napp`/`triage`, `(match ... (leaf ...) ((stem u) ...) ((fork u v) ...))`, `#hash` prefix resolution, named defs, `?meta` vars), and `LatticeSession` supporting `(def)`, `(rule)`, `(prove)`, `(assert-eq)`, `(check-pred)`, and `(prove-jet)`.
 
-## Verification & Tests
+## Verification, Tests & Benchmarks
+
+Verified with `cargo verus verify` (zero `assume` / `admit` / `external_body` in `lattice` and `slate`):
+- **`vstd`**: **2,357 verified, 0 errors**
+- **`strata`**: **547 verified, 0 errors**
+- **`slate`**: **369 verified, 0 errors**
+- **`lattice`**: **145 verified, 0 errors**
+- **Tests**: `cargo test --release` passes **19/19** (`l1_tests` 5/5, `l2_tests` 3/3, `l3_tests` 3/3, `l4_tests` 4/4, `l4b_tests` 4/4).
+
+Measured in `--release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) via `lattice-bench`:
+
+| Benchmark | Result |
+|---|---|
+| Raw Rust arithmetic baseline `((x+0)*1 + (y-y) + 7)` | **0.8 ns/op** |
+| `verify_proof()` alone (9 proof steps) | **178.7 ns/op** (~19.9 ns/step) |
+| `EGraph::simplify_and_verify` (`arith` + AC rules, 3 / 6 iters) | **773.05 µs/op** / **15.47 ms/op** |
+| `lower_arith_to_ssa_with_proof` + `verify_proof` / `eval_ssa()` | **15.77 µs/op** / **255.5 ns/op** |
+| `EGraph::simplify_and_verify` (`CapReduce` forwarding + atten) / `eval_cap_expr()` | **59.21 µs/op** / **248.6 ns/op** |
+| Fast Option A `EGraph::prove_equiv` (`core fst(pair) == id`) | **9.38 µs/op** |
+| `verify_jet_against_triage` (fast + 5-rule `▽` denotation oracle) | **15.36 µs/op** |
+| Turner `{I,K,B,C,S}` `denote_core_to_triage` + DAG-memoized `triage_eval` (`compose K I ▽`) | **14.80 µs/op** |
+| `export_term_wire` (12 nodes) / `import_term_wire_bounded` (914 B) | **32.87 µs/op** / **18.20 µs/op** |
+| `TermBundle::from_bytes + import_bundle` (4,306 B w/ `ProofCert`, open DB / fresh DB) | **162.32 µs/op** / **7.62 ms/op** |
 
 ```bash
 source "$HOME/.cargo/env"
@@ -26,4 +48,6 @@ verus --crate-type=lib --cfg verus_only src/lib.rs --triggers-mode silent
 cargo verus verify
 # Runtime integration tests (release):
 cargo test --release
+# Release benchmarks (opt-level=3, LTO=thin):
+cargo run --release --manifest-path bench/Cargo.toml
 ```

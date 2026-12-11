@@ -31,7 +31,8 @@ Every milestone must pass `cargo verus verify` (zero `assume`/`admit`) and `carg
 
 ### Phase L4 — Twizzler Capability Dialect (`cap`) & Surface Macro/Dialect Tower
 - **L4a *(Completed)*:** Twizzler-style object-relative capability/FOT kernel (`src/cap.rs`), `DIALECT_CAP` + `ProofStep::CapReduce` (`attenuation` fusion, read-only slice load-after-store forwarding, cross-object commutation, dead-store-before-`secure_scrub` elimination), `strata::val64::Ref44` capability offset & FOT Merkle codecs, e-graph optimization, and `eval_cap_expr`.
-- **L4b *(Next)*:** Programmable homoiconic reader/expander tower (Red/Racket-inspired surface syntax on top of the verified core), allowing users to write programs, custom dialects, and equational proofs in-language whose verified lemmas extend L2's rewrite database.
+- **L4b *(Completed)*:** Programmable homoiconic S-expression reader (`src/syntax.rs`), Flatt sets-of-scopes hygienic macros (`defmacro`), Unison `#hash` & named bindings (`LatticeStore`), `(def)`/`(rule)`/`(prove)`/`(assert-eq)`/`(check-pred)`/`(prove-jet)` forms, 5-rule Triage Calculus (`▽`, `DIALECT_TRIAGE`, `TriageReduce`, Turner `{I, K, B, C, S}` abstraction, DAG-memoized evaluation, `(match)` over Leaf/Stem/Fork, and `verify_jet_against_triage` oracle), plus `Arboricx`-style portable proof-carrying `TermBundle` / `ProofCert` over `STRATA01` with Verus-verified `check_pool_wf`.
+- **Benchmarks (`lattice/bench/`):** Release (`opt-level = 3`, `lto = "thin"`) suite benchmarking `EGraph::simplify_and_verify`, `verify_proof`, `DIALECT_SSA` lowering/exec, `DIALECT_CAP` optimization/exec, Option A fast path vs. 5-rule `▽` Triage oracle, and `STRATA01` / `TermBundle` roundtrips.
 
 ### Phase L5 — Self-Hosting Bootstrap & Native Machine Code Backends
 - Self-host the reader, macro expander, e-graph engine, and WASM/`aarch64`/`x86_64` lowering dialects in the language itself, with Verus-checked translation-validation certificates stored in `slate`.
