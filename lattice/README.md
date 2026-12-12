@@ -9,7 +9,7 @@
 - **`src/cap.rs` (Verus-verified, Phase L4):** Twizzler-inspired object-relative capability & FOT kernel (`CapHeap`, `CapPtr`, `FOTEntry`, `PERM_{READ,WRITE,EXEC,GRANT,SCRUB,ALL}`), monotonic attenuation (`attenuate`), generation-checked loads/stores (`cap_load`/`cap_store`), Foreign Object Table cross-object edges (`add_fot_edge`/`deref_fot`), and full-region `secure_scrub_region` (zeroes all words and bumps generation to invalidate stale aliases).
 - **`src/dialect.rs`:** `TermBuilder`, `ProofBuilder`, starter `RuleBook` (`core`, `arith`, `ssa`, `cap`), proof-producing evaluators (`eval_arith_with_proof`, `beta_step_with_proof`, `tree_eval_with_proof`, `triage_eval_with_proof`), pure `Δ` & `▽` combinators (`I`, `K`, `B`, `S`, `triage_fst_comb`, `triage_snd_comb`), `strata::val64` position-independent `Ref44` capability offset encoding + `StrataStore` FOT Merkle codecs (`encode_cap_strata`/`decode_cap_strata`), and `strata` `Val64` Merkle hashing + `STRATA01` wire serialization (`export_term_wire` / `import_term_wire`).
 - **`src/store.rs`:** `LatticeStore<S>` backed by `slate::SlateDb`, storing content-addressed terms, Unison-style named bindings (`define_name`/`resolve_name`/`resolve_hash_prefix`), persisted rewrite rules (`put_rule`/`load_rules`), verified equivalence proofs (`put_verified_proof`), and Datalog equivalence queries (`query_proved_eq`).
-- **`src/egraph.rs` (Phase L2 + L4):** Proof-producing slotted/de-Bruijn `EGraph` with Nieuwenhuis-Oliveras proof-forest explanation (`explain`, `prove_equiv`), bounded equality saturation (`saturate_with_budget`) combining `RuleBook` axioms with `ConstFold`, `BetaReduce`, `TreeReduce`, `TriageReduce`, and `CapReduce`, `simplify_and_verify` (certified by `verify_proof`), and `slate`-backed relational e-matching (`materialize_slate_db` / `ematch_via_slate_query`) leveraging `slate::wcoj` Leapfrog Triejoin on cyclic patterns.
+- **`src/egraph.rs` (Phase L2 + L4):** Proof-producing slotted/de-Bruijn `EGraph` with Nieuwenhuis-Oliveras proof-forest explanation (`explain`, `prove_equiv`), stratified equality saturation (`saturate_directed` for shrinking/lowering rules + `ConstFold`, `BetaReduce`, `TreeReduce`, `TriageReduce`, `CapReduce`, plus cost-filtered bounded structural/AC rounds in `simplify_and_verify` certified by `verify_proof`), dense `Vec`-backed classes with `FxHash`, inline `SmallChildren`/`SmallEnv`, `(dialect, op)` indexing, upward dirty-class propagation, and incremental `slate`-backed relational e-matching (`sync_slate_db` / `ematch_via_slate_incremental` alongside fresh `ematch_via_slate_query`) leveraging `slate::wcoj` Leapfrog Triejoin on cyclic patterns.
 - **`src/lower.rs` (Phase L3 + L4):**
   - **Core λ-Calculus → Pure Tree Calculus (`Δ`) & 5-Rule Triage (`▽`):** Bracket abstraction (`lower_core_to_tree`, `denote_core_to_triage`) eliminating binders via combinators built strictly from `Δ` or `▽`, with machine-checked equivalence certificates (`lower_and_prove_core_app_equiv`) and jet soundness oracle (`verify_jet_against_triage`: proves fast compilation equivalences directly in `core`/`arith` while cross-checking denotational equivalence under 5-rule `▽` Triage).
   - **Arith → SSA (`DIALECT_SSA`):** Linear ANF `OP_SSA_LET` register-chain lowering (`lower_arith_to_ssa_with_proof`) with complete `ProofPool` translation-validation proofs checked by `verify_proof` and deterministic `eval_ssa` execution.
@@ -30,15 +30,17 @@ Measured in `--release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) v
 | Benchmark | Result |
 |---|---|
 | Raw Rust arithmetic baseline `((x+0)*1 + (y-y) + 7)` | **0.8 ns/op** |
-| `verify_proof()` alone (9 proof steps) | **178.7 ns/op** (~19.9 ns/step) |
-| `EGraph::simplify_and_verify` (`arith` + AC rules, 3 / 6 iters) | **773.05 µs/op** / **15.47 ms/op** |
-| `lower_arith_to_ssa_with_proof` + `verify_proof` / `eval_ssa()` | **15.77 µs/op** / **255.5 ns/op** |
-| `EGraph::simplify_and_verify` (`CapReduce` forwarding + atten) / `eval_cap_expr()` | **59.21 µs/op** / **248.6 ns/op** |
-| Fast Option A `EGraph::prove_equiv` (`core fst(pair) == id`) | **9.38 µs/op** |
-| `verify_jet_against_triage` (fast + 5-rule `▽` denotation oracle) | **15.36 µs/op** |
-| Turner `{I,K,B,C,S}` `denote_core_to_triage` + DAG-memoized `triage_eval` (`compose K I ▽`) | **14.80 µs/op** |
-| `export_term_wire` (12 nodes) / `import_term_wire_bounded` (914 B) | **32.87 µs/op** / **18.20 µs/op** |
-| `TermBundle::from_bytes + import_bundle` (4,306 B w/ `ProofCert`, open DB / fresh DB) | **162.32 µs/op** / **7.62 ms/op** |
+| `verify_proof()` alone (9 proof steps) | **178.6 ns/op** (~19.8 ns/step) |
+| `EGraph::simplify_and_verify` (`arith` + AC rules, 3 / 6 iters) | **15.53 µs/op** / **15.50 µs/op** *(50× / 998× faster)* |
+| `ematch_via_slate_query` (fresh `SlateDb` per call) | **8.01 ms/op** |
+| `ematch_via_slate_incremental` (cached `SlateDb`, 0-delta / +1 enode delta) | **6.87 µs/op** / **228.79 µs/op** *(1,166× / 35× faster)* |
+| `lower_arith_to_ssa_with_proof` + `verify_proof` / `eval_ssa()` | **15.53 µs/op** / **314.2 ns/op** |
+| `EGraph::simplify_and_verify` (`CapReduce` forwarding + atten) / `eval_cap_expr()` | **43.67 µs/op** / **260.9 ns/op** |
+| Fast Option A `EGraph::prove_equiv` (`core fst(pair) == id`) | **3.65 µs/op** |
+| `verify_jet_against_triage` (fast + 5-rule `▽` denotation oracle) | **9.87 µs/op** |
+| Turner `{I,K,B,C,S}` `denote_core_to_triage` + DAG-memoized `triage_eval` (`compose K I ▽`) | **15.01 µs/op** |
+| `export_term_wire` (12 nodes) / `import_term_wire_bounded` (914 B) | **36.65 µs/op** / **17.90 µs/op** |
+| `TermBundle::from_bytes + import_bundle` (1,667 B w/ `ProofCert`, open DB / fresh DB) | **216.77 µs/op** / **9.50 ms/op** |
 
 ```bash
 source "$HOME/.cargo/env"

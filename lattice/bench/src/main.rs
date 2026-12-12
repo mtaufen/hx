@@ -92,6 +92,36 @@ fn main() {
         black_box((best, proofs.steps.len(), pr));
     });
 
+    // Benchmark fresh vs incremental `slate` relational e-matching
+    let mut eg_slate = EGraph::new();
+    let _r_slate = eg_slate.add_term(&alg_pool, alg_expr);
+    let mut pat_tb = TermBuilder::new();
+    let m0 = pat_tb.meta(0);
+    let m1 = pat_tb.meta(1);
+    let pat_add = pat_tb.add(m0, m1);
+    let pat_pool = pat_tb.into_pool();
+    bench("ematch_via_slate_query (fresh SlateDb per call)", 200, || {
+        let m = eg_slate.ematch_via_slate_query(&pat_pool, pat_add).unwrap();
+        black_box(m.len());
+    });
+    // Prime persistent slate_cache once, then measure cached incremental queries (0-delta + query)
+    let _ = eg_slate.ematch_via_slate_incremental(&pat_pool, pat_add).unwrap();
+    bench("ematch_via_slate_incremental (cached SlateDb, 0-delta)", 1_000, || {
+        let m = eg_slate.ematch_via_slate_incremental(&pat_pool, pat_add).unwrap();
+        black_box(m.len());
+    });
+    let mut eg_inc = EGraph::new();
+    let _ = eg_inc.add_term(&alg_pool, alg_expr);
+    let _ = eg_inc.sync_slate_db().unwrap();
+    let mut delta_val = 100i64;
+    bench("ematch_via_slate_incremental (+1 new enode delta sync)", 500, || {
+        delta_val += 1;
+        let z = eg_inc.add_i64(delta_val);
+        let _ = eg_inc.add_op(lattice::DIALECT_ARITH, lattice::OP_ARITH_ADD, 0, &[z, z]);
+        let m = eg_inc.ematch_via_slate_incremental(&pat_pool, pat_add).unwrap();
+        black_box(m.len());
+    });
+
     // Standalone verify_proof speed on pre-built ProofPool
     let mut eg_pre = EGraph::new();
     let root_pre = eg_pre.add_term(&alg_pool, alg_expr);

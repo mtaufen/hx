@@ -122,4 +122,55 @@ fn test_egraph_slate_relational_ematching_and_cyclic_wcoj() {
         .expect("slate ematch cyclic pattern");
     assert_eq!(matches_cyc.len(), 1);
     assert_eq!(matches_cyc[0].0, eg.find(prod_nid));
+
+    // 3. Incremental persistent SlateDb cache (`ematch_via_slate_incremental`):
+    //    sync initial nodes, add a new expression `(a + b) * (b + a)`, then saturate/merge
+    //    and verify incremental matches stay identical to a fresh `ematch_via_slate_query`!
+    let inc_sub1 = eg
+        .ematch_via_slate_incremental(&rules.pats, sub_rule.lhs)
+        .expect("inc ematch sub1");
+    assert_eq!(inc_sub1.len(), 1);
+
+    let mut b2 = TermBuilder::new();
+    let sa = b2.sym(30);
+    let sb = b2.sym(40);
+    let ab = b2.add(sa, sb);
+    let ba = b2.add(sb, sa);
+    let prod2 = b2.mul(ab, ba);
+    let pool2 = b2.into_pool();
+    let _prod2_nid = eg.add_term(&pool2, prod2);
+
+    let inc_cyc2 = eg
+        .ematch_via_slate_incremental(&pat_pool, p_prod)
+        .expect("inc ematch cyc2");
+    assert_eq!(inc_cyc2.len(), 2);
+
+    // Trigger merges & congruence rebuild (`x - x -> 0` and `(a + 0) -> a`)
+    let mut b3 = TermBuilder::new();
+    let s30 = b3.sym(30);
+    let z30 = b3.i64(0);
+    let a_plus_0 = b3.add(s30, z30);
+    let pool3 = b3.into_pool();
+    let _a0_nid = eg.add_term(&pool3, a_plus_0);
+    eg.saturate_directed(&rules, 4, 4096);
+
+    let mut inc_after = eg
+        .ematch_via_slate_incremental(&pat_pool, p_prod)
+        .expect("inc ematch after merge");
+    let mut fresh_after = eg
+        .ematch_via_slate_query(&pat_pool, p_prod)
+        .expect("fresh ematch after merge");
+    let norm = |v: Vec<(u32, std::collections::HashMap<u32, u32>)>| {
+        let mut out: Vec<(u32, Vec<(u32, u32)>)> = v
+            .into_iter()
+            .map(|(c, m)| {
+                let mut pairs: Vec<(u32, u32)> = m.into_iter().collect();
+                pairs.sort();
+                (c, pairs)
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(norm(inc_after.drain(..).collect()), norm(fresh_after.drain(..).collect()));
 }
