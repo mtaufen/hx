@@ -24,12 +24,14 @@ Every milestone must pass `cargo verus verify` (zero `assume`/`admit`) and `carg
 - `src/dialect.rs` + `src/store.rs`: Starter dialects (`core`, `arith`, `tree`) + `slate` persistence (`LatticeStore`) storing hashed terms, dialect specs, and verified proofs.
 
 ### Phase L2 — `slate`-Native Proof-Producing Slotted E-Graph (`egglog`) *(Completed)*
-- Congruence closure (union-find with proof-forest / explain tracking), slotted binder alpha-normalization, e-matching compiled onto `slate` WCOJ + semi-naive fixpoint rules, and minimal proof-certificate extraction verified by L1.
+- Congruence closure (union-find with Nieuwenhuis-Oliveras proof-forest / `explain` tracking), slotted/de-Bruijn binder handling, dense `Vec`-backed classes with `FxHash`, inline `SmallChildren`/`SmallEnv`, `(dialect, op)` indexing, and upward dirty-class propagation in `rebuild()`.
+- Stratified equality saturation: Stratum 0 (`saturate_directed`) runs shrinking/lowering rules + built-in reductions (`ConstFold`, `BetaReduce`, `TreeReduce`, `TriageReduce`, `CapReduce`) to fixed point; Stratum 1 runs cost-filtered bounded structural/AC rounds (`comm`/`assoc`) in `simplify_and_verify`.
+- `slate`-backed relational e-matching (`materialize_slate_db` / `ematch_via_slate_query` and persistent incremental delta sync `sync_slate_db` / `ematch_via_slate_incremental`) compiling cyclic multi-join patterns onto `slate::wcoj` Leapfrog Triejoin, plus minimal proof-certificate extraction verified by L1 (`verify_proof`).
 
 ### Phase L3 — Pyrosome-Style Modular Dialect Verification & Lowering Targets *(Completed)*
 - Composable dialect definitions & lowering passes (`core` → pure Tree Calculus `Δ` via bracket abstraction `{I, K, S}`, and `arith` → linear ANF `ssa` register chains), with complete translation-validation proof certificates verified by `verify_proof`.
 
-### Phase L4 — Twizzler Capability Dialect (`cap`) & Surface Macro/Dialect Tower
+### Phase L4 — Twizzler Capability Dialect (`cap`) & Surface Macro/Dialect Tower *(Completed)*
 - **L4a *(Completed)*:** Twizzler-style object-relative capability/FOT kernel (`src/cap.rs`), `DIALECT_CAP` + `ProofStep::CapReduce` (`attenuation` fusion, read-only slice load-after-store forwarding, cross-object commutation, dead-store-before-`secure_scrub` elimination), `strata::val64::Ref44` capability offset & FOT Merkle codecs, e-graph optimization, and `eval_cap_expr`.
 - **L4b *(Completed)*:** Programmable homoiconic S-expression reader (`src/syntax.rs`), Flatt sets-of-scopes hygienic macros (`defmacro`), Unison `#hash` & named bindings (`LatticeStore`), `(def)`/`(rule)`/`(prove)`/`(assert-eq)`/`(check-pred)`/`(prove-jet)` forms, 5-rule Triage Calculus (`▽`, `DIALECT_TRIAGE`, `TriageReduce`, Turner `{I, K, B, C, S}` abstraction, DAG-memoized evaluation, `(match)` over Leaf/Stem/Fork, and `verify_jet_against_triage` oracle), plus `Arboricx`-style portable proof-carrying `TermBundle` / `ProofCert` over `STRATA01` with Verus-verified `check_pool_wf`.
 - **Benchmarks (`lattice/bench/`):** Release (`opt-level = 3`, `lto = "thin"`) suite benchmarking `EGraph::simplify_and_verify`, `verify_proof`, `DIALECT_SSA` lowering/exec, `DIALECT_CAP` optimization/exec, Option A fast path vs. 5-rule `▽` Triage oracle, and `STRATA01` / `TermBundle` roundtrips.

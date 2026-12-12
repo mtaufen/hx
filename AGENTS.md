@@ -1,8 +1,9 @@
 # hx Repository Agent Guide
 
 This repository hosts experimental, formally verified, high-performance systems crates in Rust + [Verus](https://github.com/verus-lang/verus):
-- `strata/` — Hybrid transient/CoW `Val64` data-structure engine, canonical BLAKE3 Merkle DAG, and anti-DAG-bomb `STRATA01` wire format.
-- `slate/` *(planned)* — Embedded database format & Datalog query engine built natively on `strata` (inspired by Datalevin and TigerBeetle).
+- `strata/` — Hybrid transient/CoW `Val64` data-structure engine, canonical BLAKE3 Merkle DAG, and anti-DAG-bomb `STRATA01` wire format (`547` verified).
+- `slate/` — Embedded ACID EAV/AVE/VAE Datalog & MVCC database built natively on `strata`, with `wcoj` Leapfrog Triejoin, adaptive indexes, and group-commit WAL (`369` verified).
+- `lattice/` — Formally verified homoiconic dialect kernel (`TermPool` + `verify_proof`), proof-producing slotted e-graph (`EGraph` + incremental `SlateDb` WCOJ), multi-dialect lowering (`core` → `Δ`/`▽` Triage, `arith` → `ssa`, Twizzler `cap`), sets-of-scopes hygienic macros, and portable `TermBundle`s (`145` verified).
 
 ## Toolchain & Verification Workflow
 
@@ -12,12 +13,14 @@ Always load Cargo/Rust into PATH and run **both** Verus verification and `cargo 
 source "$HOME/.cargo/env"
 # Fast Verus verification (pure-Rust verified path, zero axioms/admits):
 verus --crate-type=lib src/lib.rs --triggers-mode silent
-# Full Cargo + Verus verification (with Cargo features):
+# Full Cargo + Verus verification (with Cargo dependencies):
 cargo verus verify
 # Runtime unit/integration tests & release benchmarks:
-cargo test
+cargo test --release
 cargo run --release --manifest-path bench/Cargo.toml
 ```
+
+(In `slate/` and `lattice/`, `verus --crate-type=lib src/lib.rs --triggers-mode silent` verifies the `#[cfg(not(verus_only))]`-gated pure-Rust kernel, while `cargo verus verify` verifies the full crate dependency graph.)
 
 Current environment toolchain: `rustc 1.100.0`, `verus 0.2026.11.29.f823b28` (`~/.local/bin/verus`).
 
