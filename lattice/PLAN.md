@@ -1,22 +1,28 @@
-# LATTICE Roadmap — Verifying Multi-Dialect Compiler, E-Graph Proof Kernel & Self-Hosting Language
+# LATTICE Roadmap — Verified Tree-Calculus Proof Assistant, Multi-Arch Compiler & Unison-Style Runtime
 
-**LATTICE** is the language, proof-producing compiler, and computational layer built on top of [`strata`](../strata) (content-addressed `Val64` Merkle DAGs) and [`slate`](../slate) (ACID EAV/AVE/VAE Datalog + CAS blobs + MVCC).
+**LATTICE** is the language, proof assistant, proof-producing multi-architecture compiler, and content-addressed runtime built on top of [`strata`](../strata) (content-addressed `Val64` Merkle DAGs) and [`slate`](../slate) (ACID EAV/AVE/VAE Datalog + CAS blobs + MVCC).
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full v2 core theory, Verus kernel specification, Ontology-as-VCS schema, and RVSDG/MachIR compiler pipeline.
 
 ## Architectural Thesis
 
-1. **Core Semantics (`Val64`-Homoiconic Dialect Core + Optional `tree` (`Δ`) Dialect)**:
-   - Every IR/AST node across every dialect is stored as an immutable, hash-consed, BLAKE3-addressed `strata` `Val64` record (`KIND_RECORD` with interned `Shape`), indexed and queried in `slate` (Unison-style codebase-as-database + Racket/Red-style homoiconicity).
-   - The compiler IR follows **Pyrosome** (modular dependently-sorted equational dialects over explicit substitutions / slotted binders) + **MLIR** (composable dialects lowering incrementally across `core` → `anf/cps` → `scf/ssa` → `wasm`/`native`), while supporting Barry Jay's **Tree Calculus (`Δ`)** as a first-class embedded dialect for pure intensional reflection experiments.
-2. **Trusted Equational Kernel (Verus-Verified)**:
-   - A small Verus-verified proof-certificate checker (`Refl`, `Symm`, `Trans`, `Cong`, `AxiomInst`, `BetaReduce`, `TreeReduce`, `ConstFold`) checks equational derivations `lhs ≡ rhs` emitted by untrusted e-graphs, tactics, or self-hosted compiler passes.
-3. **E-Graph + Datalog Unification (`egglog` on `slate`)**:
-   - Congruence closure + e-matching powered by `slate`'s WCOJ (`src/wcoj.rs`) and semi-naive fixpoint engine (`src/rules.rs`), with slotted binders and proof-witness extraction.
+1. **Canonical Core Semantics (Big-Step CBV 5-Rule Triage Calculus + Ontologies):**
+   - Pure big-step call-by-value **5-rule Triage Calculus** (`Lf`, `Sm`, `Fk`, with Bader / Jay 2026 `S`-rule `△ (△ x) y z ⟶ x z (y z)`) is the single canonical semantic core.
+   - Following Barry Jay's *Typing Rules Become Programs in Tree Calculus* (v4.0), concrete trees are **self-typed** (`c : c`), abstract types are **labels** (`label[n] = S2[K, K1 n]`) declared by an **Ontology `O`**, and tagged values (`tagged[f, n] = f ∘ label[n]`) are computationally transparent (`label[n] @ u ==> u`) and erasable at compile time. Type inference (`infer O`) and type application (`tp O`) are themselves tree-calculus programs with Verus-proved `evaluation_preserves_typing`.
+2. **Trusted Proof Assistant Kernel (`Pf[J]` + Verus `verify_proof` Jet):**
+   - Extensional identities `f =_A g` become first-class abstract proof types `Pf[J]` in `O`, composing into intuitionistic logic over verified judgments.
+   - `lattice`'s Verus-verified linear-time proof-certificate checker (`verify_proof`) serves as the **trusted native jet** for `Pf[J]`'s guard, enforcing a strict boundary between trusted kernel axioms and derived theorems.
+3. **Ontology-as-VCS (`TermNode::Ref` + Unison-Style Codebase on `slate`):**
+   - Every term, type, and proof is stored as an immutable, hash-consed, BLAKE3-addressed `strata` `Val64` DAG with first-class hash references (`TermNode::Ref`) and SCC mutual-recursion hashing (`TermNode::CycleRef`).
+   - Immutable **Namespaces** (encoding the active Ontology `O`), **Causals**, **Branches**, and **Proof-Carrying Patches** (`old_hash -> new_hash` backed by `Pf[old =_A new]`) live natively in `slate`.
+4. **Multi-Arch Native Compilation (`pe` + `OptimiseL` + RVSDG + E-Graph + MachIR):**
+   - Intensional partial evaluation (`pe`, typed by `OptimiseL` with typed Futamura projections) and tag erasure lower `Core + Jets + DIALECT_CAP + Ability` into a hierarchical acyclic **RVSDG**, optimized by our `slate`-backed proof-producing `EGraph` (`egglog` + `wcoj`) and lowered via declarative target dialects to `wasm32`, `aarch64`, `x86_64`, and `riscv64` (cached in `slate` by `(term_hash, target_arch)`).
 
 ---
 
 ## Phased Milestones (L1–L6)
 
-Every milestone must pass `cargo verus verify` (zero `assume`/`admit`) and `cargo test` with zero warnings.
+Every milestone must pass `cargo verus verify` (zero `assume`/`admit`), `cargo test --release` with zero warnings in `lattice`, and release benchmarks (`lattice/bench`).
 
 ### Phase L1 — Dialect-Generic `Val64` Term Kernel & Verus Proof Checker *(Completed)*
 - `src/term.rs`: Verus-verified flat acyclic `TermPool` (`Op`, `BVar`, `Meta`, `ConstI64`, `ConstSym`), capture-avoiding `shift_bvar`/`subst_bvar0`, `instantiate_meta`, hash-consing, and canonical `strata` `Val64` + BLAKE3 serialization.
@@ -31,13 +37,28 @@ Every milestone must pass `cargo verus verify` (zero `assume`/`admit`) and `carg
 ### Phase L3 — Pyrosome-Style Modular Dialect Verification & Lowering Targets *(Completed)*
 - Composable dialect definitions & lowering passes (`core` → pure Tree Calculus `Δ` via bracket abstraction `{I, K, S}`, and `arith` → linear ANF `ssa` register chains), with complete translation-validation proof certificates verified by `verify_proof`.
 
-### Phase L4 — Twizzler Capability Dialect (`cap`) & Surface Macro/Dialect Tower *(Completed)*
+### Phase L4 — Capability Dialect, Surface Tower, Core Theory & Unison VCS
 - **L4a *(Completed)*:** Twizzler-style object-relative capability/FOT kernel (`src/cap.rs`), `DIALECT_CAP` + `ProofStep::CapReduce` (`attenuation` fusion, read-only slice load-after-store forwarding, cross-object commutation, dead-store-before-`secure_scrub` elimination), `strata::val64::Ref44` capability offset & FOT Merkle codecs, e-graph optimization, and `eval_cap_expr`.
-- **L4b *(Completed)*:** Programmable homoiconic S-expression reader (`src/syntax.rs`), Flatt sets-of-scopes hygienic macros (`defmacro`), Unison `#hash` & named bindings (`LatticeStore`), `(def)`/`(rule)`/`(prove)`/`(assert-eq)`/`(check-pred)`/`(prove-jet)` forms, 5-rule Triage Calculus (`▽`, `DIALECT_TRIAGE`, `TriageReduce`, Turner `{I, K, B, C, S}` abstraction, DAG-memoized evaluation, `(match)` over Leaf/Stem/Fork, and `verify_jet_against_triage` oracle), plus `Arboricx`-style portable proof-carrying `TermBundle` / `ProofCert` over `STRATA01` with Verus-verified `check_pool_wf`.
-- **Benchmarks (`lattice/bench/`):** Release (`opt-level = 3`, `lto = "thin"`) suite benchmarking `EGraph::simplify_and_verify`, `verify_proof`, `DIALECT_SSA` lowering/exec, `DIALECT_CAP` optimization/exec, Option A fast path vs. 5-rule `▽` Triage oracle, and `STRATA01` / `TermBundle` roundtrips.
+- **L4b *(Completed)*:** Programmable homoiconic S-expression reader (`src/syntax.rs`), Flatt sets-of-scopes hygienic macros (`defmacro`), Unison `#hash` & named bindings (`LatticeStore`), `(def)`/`(rule)`/`(prove)`/`(assert-eq)`/`(check-pred)`/`(prove-jet)` forms, initial 5-rule Triage Calculus (`▽`, `DIALECT_TRIAGE`, `TriageReduce`, Turner `{I, K, B, C, S}` abstraction, DAG-memoized evaluation, `(match)` over Leaf/Stem/Fork, and `verify_jet_against_triage`), portable proof-carrying `TermBundle` / `ProofCert` over `STRATA01`, and `LTO = thin` release benchmarks (`lattice/bench/`).
+- **L4c *(Next)* — Core Theory Consolidation & Verus Ontology Kernel:**
+  - **CRITICAL:** Fix `TriageReduce` Rule 2 (`S`) from `(y z) (x z)` to `(x z) (y z)` across `src/proof.rs`, `src/dialect.rs`, `src/egraph.rs`, `src/lower.rs`, and tests, matching both Bader's Triage Calculus and Barry Jay's 2026 `typing-rules-as-programs`.
+  - Remove duplicate dialect/op constants in `src/term.rs` and unify `DIALECT_TREE` + `DIALECT_TRIAGE` around canonical big-step CBV 5-rule Triage Calculus (`src/tree_core.rs`: `Lf`, `Sm`, `Fk`, `evaln`, `eval_deterministic`, `run_tree` / `run_sound`, `label_app` / `evaln_tagged_inv`).
+  - Implement and Verus-verify Ontology-driven typing (`src/ontology.rs`: `infer`, `tp`, `decl_sound`, `evaluation_preserves_typing`, `no_runtime_label`) with built-in `Fun`, `Sg`, `Pf`, `OptimiseL`, and Jet declarations.
+  - Wire Verus-verified `verify_proof` as the native jet for `Pf[J]`, enforce Axiom vs. Derived Theorem separation on `RuleBook`, and upgrade jet verification to universal `Pf` proofs.
+- **L4d — Unison-Style VCS & `TermNode::Ref` on `slate`:**
+  - Add first-class `TermNode::Ref` and `TermNode::CycleRef` (SCC mutual-recursion hashing) to `TermPool` and `STRATA01` wire codecs.
+  - Replace flat mutable `:name/sym` with immutable **Namespaces** (encoding the active Ontology `O`), **Causals**, **Branches**, **Proof-Carrying Patches**, and artifact caching in `LatticeStore`.
+  - Switch `LatticeStore` lookups from full `scan_ave_attr` scans to indexed `slate` AVE / `LongKeyIndex` queries and expose VCS commands (`branch`, `commit`, `patch`, `deps`, `merge`).
 
-### Phase L5 — Self-Hosting Bootstrap & Native Machine Code Backends
-- Self-host the reader, macro expander, e-graph engine, and WASM/`aarch64`/`x86_64` lowering dialects in the language itself, with Verus-checked translation-validation certificates stored in `slate`.
+### Phase L5 — Multi-Architecture Compiler, Tiered Runtime & Self-Hosting
+- **L5a — RVSDG Middle-End, Tag Erasure & `wasm32` Backend:**
+  - Implement `pe` (intensional partial evaluation, typed by `OptimiseL` with Futamura projections) and verified tag erasure (`tagged[f, n] -> f`).
+  - Add `DIALECT_RVSDG` (`Gamma`, `Theta`, `Lambda`, `Apply`, linear `DIALECT_CAP` state tokens) optimized by `EGraph`, plus `DIALECT_WASM` lowering, thin `wasm32` emitter, and `(term_hash, wasm32)` caching in `slate` differentially tested against `run_tree`.
+- **L5b — Native Multi-Arch Backends (`aarch64`, `x86_64`, `riscv64`), Tiered Runtime & Self-Hosting:**
+  - Add `DIALECT_MACHIR`, declarative ISLE-style instruction-selection `RuleBook`s per target, shared SSA register allocation, and thin binary emitters.
+  - Build Tier-0 tree/bytecode VM + Tier-1 `(term_hash, target_arch)` native JIT/AOT cache benchmarked against raw Rust (`lattice/bench`).
+  - Self-host the S-expression reader, macro expander, and `pe`/Futamura specializer inside `lattice` itself with Verus-checked translation-validation certificates stored in `slate`.
 
-### Phase L6 — DBOS Effect Runtime & Multi-Node Dynamic Consensus
-- `dbos` effect dialect (`TxRead`, `TxWrite`, `Spawn`, `Await`, `CapCheck`) compiled onto `slate` `GroupCommitDb`, plus `STRATA01` hash-sync + dynamic consensus over `slate` WAL epochs.
+### Phase L6 — `Ability` Dialect, DBOS Effect Runtime & Distributed Hash-Sync
+- Add `DIALECT_ABILITY` (algebraic effects lowered via evidence-passing for tail-resumptive effects and delimited continuations for general effects), implementing DBOS (`TxRead`, `TxWrite`, `Spawn`, `Await`, `CapCheck`) as standard abilities over `slate::GroupCommitDb`.
+- Implement `STRATA01` hash-sync + dynamic consensus over `slate` WAL epochs for Unison-style distributed closure execution inside `DIALECT_CAP` sandboxes.
