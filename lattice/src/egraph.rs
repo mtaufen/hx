@@ -2220,7 +2220,7 @@ impl EGraph {
                             .copied()
                             .find(|&id| self.is_triage_leaf_enode(id))
                         {
-                            // Rule 2: ((▽ (▽ x)) y) z -> (y z) (x z)
+                            // Rule 2: ((▽ (▽ x)) y) z -> (x z) (y z)
                             let exact_a =
                                 self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[al_leaf, x_nid]);
                             let tf1 =
@@ -2228,9 +2228,9 @@ impl EGraph {
                             let tf2 = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[tf1, y_nid]);
                             let lhs_nid =
                                 self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[tf2, z_orig]);
-                            let yz = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[y_nid, z_orig]);
                             let xz = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[x_nid, z_orig]);
-                            let rhs_nid = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[yz, xz]);
+                            let yz = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[y_nid, z_orig]);
+                            let rhs_nid = self.add_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[xz, yz]);
                             if self.find_mut(lhs_nid) == self.find_mut(z_app_nid)
                                 && self.union_with_justif(
                                     lhs_nid,

@@ -196,13 +196,6 @@ fn mk_triage_i(pool: &mut TermPool) -> u32 {
     i
 }
 
-fn mk_triage_s(pool: &mut TermPool) -> u32 {
-    let mut b = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
-    let s = b.triage_s();
-    *pool = b.into_pool();
-    s
-}
-
 fn mk_triage_fst_comb(pool: &mut TermPool) -> u32 {
     let mut tb = TermBuilder::from_pool(std::mem::replace(pool, TermPool::new()));
     let out = tb.triage_fst_comb();
@@ -352,33 +345,33 @@ fn abstract_triage_var(t: &AbsTerm, pool: &mut TermPool) -> AbsTerm {
                 // Eta reduction: λv. f v ==> f
                 decr_bvar(f)
             } else if !has_f && has_x {
-                // Turner B in 5-rule Triage: ((▽ (▽ ax)) (K df)) z -> df (ax z)
+                // Turner B in 5-rule Triage: ((▽ (▽ (K df))) ax) z -> df (ax z)
                 let d = mk_triage_nabla(pool);
                 let k = mk_triage_k(pool);
                 let df = decr_bvar(f);
                 let ax = abstract_triage_var(x, pool);
-                let d_ax = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(ax));
-                let dd_ax = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(d_ax));
                 let k_df = AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(df));
-                AbsTerm::App(Box::new(dd_ax), Box::new(k_df))
+                let d_kdf = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(k_df));
+                let dd_kdf = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(d_kdf));
+                AbsTerm::App(Box::new(dd_kdf), Box::new(ax))
             } else if has_f && !has_x {
-                // Turner C in 5-rule Triage: ((▽ (▽ (K dx))) af) z -> (af z) dx
+                // Turner C in 5-rule Triage: ((▽ (▽ af)) (K dx)) z -> (af z) dx
                 let d = mk_triage_nabla(pool);
                 let k = mk_triage_k(pool);
                 let dx = decr_bvar(x);
                 let af = abstract_triage_var(f, pool);
+                let d_af = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(af));
+                let dd_af = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(d_af));
                 let k_dx = AbsTerm::App(Box::new(AbsTerm::Node(k)), Box::new(dx));
-                let d_kdx = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(k_dx));
-                let dd_kdx = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(d_kdx));
-                AbsTerm::App(Box::new(dd_kdx), Box::new(af))
+                AbsTerm::App(Box::new(dd_af), Box::new(k_dx))
             } else {
-                let s = mk_triage_s(pool);
+                // Direct S fork: ((▽ (▽ af)) ax) z -> (af z) (ax z)
+                let d = mk_triage_nabla(pool);
                 let af = abstract_triage_var(f, pool);
                 let ax = abstract_triage_var(x, pool);
-                AbsTerm::App(
-                    Box::new(AbsTerm::App(Box::new(AbsTerm::Node(s)), Box::new(af))),
-                    Box::new(ax),
-                )
+                let d_af = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(af));
+                let dd_af = AbsTerm::App(Box::new(AbsTerm::Node(d)), Box::new(d_af));
+                AbsTerm::App(Box::new(dd_af), Box::new(ax))
             }
         }
     }
@@ -454,6 +447,27 @@ pub fn verify_jet_against_triage(
         return Err("triage normal forms diverge!".to_string());
     }
     Ok((eg, fast_proofs, fast_root, lhs_nf, rhs_nf))
+}
+
+/// Universally certifies a jet equivalence (`lhs_core ≡ rhs_core`) without pointwise sample
+/// arguments: proves `lhs_core ≡ rhs_core` in `EGraph`, verifies the certificate through
+/// Verus `verify_proof`, and mints a first-class `PfWitness` inhabiting `Pf[lhs = rhs]`.
+pub fn verify_jet_universal(
+    pool: &TermPool,
+    rules: &RuleBook,
+    lhs_core: u32,
+    rhs_core: u32,
+) -> Result<(EGraph, ProofPool, u32, crate::dialect::PfWitness), String> {
+    let mut eg = EGraph::new();
+    let l_nid = eg.add_term(pool, lhs_core);
+    let r_nid = eg.add_term(pool, rhs_core);
+    let (proofs, root) = eg
+        .prove_equiv(rules, l_nid, r_nid, 12)
+        .map_err(|e| format!("universal jet proof error: {:?}", e))?
+        .ok_or_else(|| "e-graph could not universally prove lhs_core ≡ rhs_core".to_string())?;
+    let witness = crate::dialect::mint_pf_witness(rules, &eg.pool, &proofs, root)
+        .map_err(|e| format!("Pf[J] jet verification failed: {:?}", e))?;
+    Ok((eg, proofs, root, witness))
 }
 
 /// Normalizes a pure `core` application `(f @ args[0] @ ... @ args[k-1])` using β-reduction

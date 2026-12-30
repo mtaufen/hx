@@ -228,46 +228,43 @@ impl TermBuilder {
         self.napp(d, d)
     }
 
-    /// Triage I = (▽ (▽ K)) K
+    /// Triage I = (▽ (▽ K)) ▽
+    /// Reduces: ((▽ (▽ K)) ▽) z -> (K z) (▽ z) -> z
     pub fn triage_i(&mut self) -> u32 {
         let d = self.nabla();
-        let k = self.napp(d, d);
+        let k = self.triage_k();
         let dk = self.napp(d, k);
-        self.napp(dk, k)
+        let ddk = self.napp(d, dk);
+        self.napp(ddk, d)
     }
 
-    /// Triage composition B f g = (▽ (▽ g)) (K f)
+    /// Triage composition B f g = (▽ (▽ (K f))) g
     /// Reduces: (B f g) z -> ((K f) z) (g z) -> f (g z)
     pub fn triage_b_comp(&mut self, f: u32, g: u32) -> u32 {
         let d = self.nabla();
-        let dg = self.napp(d, g);
-        let ddg = self.napp(d, dg);
         let k = self.triage_k();
         let kf = self.napp(k, f);
-        self.napp(ddg, kf)
+        let dkf = self.napp(d, kf);
+        let ddkf = self.napp(d, dkf);
+        self.napp(ddkf, g)
     }
 
-    /// Triage flip/right-const combinator C_const f g = (▽ (▽ (K g))) f
+    /// Triage flip/right-const combinator C_const f g = (▽ (▽ f)) (K g)
     /// Reduces: (C_const f g) z -> (f z) ((K g) z) -> (f z) g
     pub fn triage_c_comp(&mut self, f: u32, g: u32) -> u32 {
         let d = self.nabla();
         let k = self.triage_k();
+        let df = self.napp(d, f);
+        let ddf = self.napp(d, df);
         let kg = self.napp(k, g);
-        let dkg = self.napp(d, kg);
-        let ddkg = self.napp(d, dkg);
-        self.napp(ddkg, f)
+        self.napp(ddf, kg)
     }
 
-    /// Triage S combinator built strictly from `▽`
+    /// Triage S combinator built strictly from `▽`: S = B ▽ ▽ = (▽ (▽ (K ▽))) ▽
+    /// Reduces: S x -> ▽ (▽ x); S x y z -> (x z) (y z)
     pub fn triage_s(&mut self) -> u32 {
         let d = self.nabla();
-        let k = self.triage_k();
-        let b = self.triage_b_comp(d, d);
-        let d_prime = self.triage_b_comp(b, k);
-        let kb = self.napp(k, b);
-        let dkb = self.napp(d, kb);
-        let ddkb = self.napp(d, dkb);
-        self.napp(ddkb, d_prime)
+        self.triage_b_comp(d, d)
     }
 
     /// Triage 1-step `fst` on `Fork(a, b) = (▽ a) b`:
@@ -928,7 +925,7 @@ fn triage_step_with_proof_inner(
                 {
                     let a_left = pool.args[sa as usize];
                     let x = pool.args[sa as usize + 1];
-                    // Rule 2: ▽ (▽ x) y z -> (y z) (x z)
+                    // Rule 2: ▽ (▽ x) y z -> (x z) (y z)
                     if matches!(
                         pool.nodes[a_left as usize],
                         TermNode::Op {
@@ -939,9 +936,9 @@ fn triage_step_with_proof_inner(
                             ..
                         }
                     ) {
-                        let yz = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[y, z])?;
                         let xz = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[x, z])?;
-                        let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[yz, xz])?;
+                        let yz = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[y, z])?;
+                        let out = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[xz, yz])?;
                         let p = pb.triage_reduce(id, out);
                         return Some((out, p));
                     }
@@ -1453,3 +1450,309 @@ pub fn decode_cap_strata(
     };
     Ok((cap, fot_digest))
 }
+
+// ============================================================================
+// L4c: Comb <-> TermPool Bridge, VerifiedRuleBook & Pf[J] Native Jet
+// ============================================================================
+
+/// Encodes a big-step CBV `Comb` value into a `DIALECT_TRIAGE` term in `TermPool`:
+/// - `Lf` -> `▽`
+/// - `Sm(x)` -> `(▽ x)`
+/// - `Fk(a, b)` -> `((▽ a) b)`
+pub fn comb_to_triage_term(pool: &mut TermPool, c: &crate::tree_core::Comb) -> Option<u32> {
+    use crate::tree_core::Comb;
+    match c {
+        Comb::Lf => pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0, &[]),
+        Comb::Sm(x) => {
+            let d = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0, &[])?;
+            let xt = comb_to_triage_term(pool, x)?;
+            pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[d, xt])
+        }
+        Comb::Fk(a, b) => {
+            let d = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0, &[])?;
+            let at = comb_to_triage_term(pool, a)?;
+            let da = pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[d, at])?;
+            let bt = comb_to_triage_term(pool, b)?;
+            pool.push_op(DIALECT_TRIAGE, OP_TRIAGE_APP, 0, &[da, bt])
+        }
+    }
+}
+
+/// Decodes a normal-form `DIALECT_TRIAGE` value (`▽`, `▽ x`, `(▽ a) b`) into a `Comb`.
+/// Returns `None` if the term contains non-triage nodes or reducible 3-arg applications.
+pub fn triage_term_to_comb(pool: &TermPool, id: u32) -> Option<crate::tree_core::Comb> {
+    use crate::tree_core::Comb;
+    let node = pool.nodes.get(id as usize)?;
+    match *node {
+        TermNode::Op {
+            dialect: DIALECT_TRIAGE,
+            op: OP_TRIAGE_LEAF,
+            bind_mask: 0,
+            args_len: 0,
+            ..
+        } => Some(Comb::Lf),
+        TermNode::Op {
+            dialect: DIALECT_TRIAGE,
+            op: OP_TRIAGE_APP,
+            bind_mask: 0,
+            args_start,
+            args_len: 2,
+        } => {
+            let f = pool.args[args_start as usize];
+            let arg = pool.args[args_start as usize + 1];
+            match pool.nodes.get(f as usize)? {
+                TermNode::Op {
+                    dialect: DIALECT_TRIAGE,
+                    op: OP_TRIAGE_LEAF,
+                    bind_mask: 0,
+                    args_len: 0,
+                    ..
+                } => Some(Comb::Sm(Box::new(triage_term_to_comb(pool, arg)?))),
+                TermNode::Op {
+                    dialect: DIALECT_TRIAGE,
+                    op: OP_TRIAGE_APP,
+                    bind_mask: 0,
+                    args_start: fs,
+                    args_len: 2,
+                } => {
+                    let ff = pool.args[*fs as usize];
+                    let a = pool.args[*fs as usize + 1];
+                    if matches!(
+                        pool.nodes.get(ff as usize)?,
+                        TermNode::Op {
+                            dialect: DIALECT_TRIAGE,
+                            op: OP_TRIAGE_LEAF,
+                            bind_mask: 0,
+                            args_len: 0,
+                            ..
+                        }
+                    ) {
+                        let ca = triage_term_to_comb(pool, a)?;
+                        let cb = triage_term_to_comb(pool, arg)?;
+                        Some(Comb::Fk(Box::new(ca), Box::new(cb)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Encodes a 32-byte BLAKE3 digest deterministically as a balanced concrete `Comb` tree
+/// (each bit is `Lf` for 0, `Sm(Lf)` for 1), so content-addressed hashes serve directly as
+/// ontology type names and `Pf[J]` judgment payloads.
+pub fn digest_to_comb(digest: &[u8; 32]) -> crate::tree_core::Comb {
+    use crate::tree_core::Comb;
+    fn fold_slice(bits: &[bool]) -> Comb {
+        if bits.len() == 1 {
+            if bits[0] {
+                Comb::Sm(Box::new(Comb::Lf))
+            } else {
+                Comb::Lf
+            }
+        } else {
+            let mid = bits.len() / 2;
+            Comb::Fk(
+                Box::new(fold_slice(&bits[..mid])),
+                Box::new(fold_slice(&bits[mid..])),
+            )
+        }
+    }
+    let mut bits = [false; 256];
+    for (byte_i, &b) in digest.iter().enumerate() {
+        for bit_i in 0..8 {
+            bits[byte_i * 8 + bit_i] = ((b >> bit_i) & 1) != 0;
+        }
+    }
+    fold_slice(&bits)
+}
+
+/// A theorem admitted into `VerifiedRuleBook` only after passing Verus-verified `verify_proof`.
+#[derive(Clone, Debug)]
+pub struct DerivedTheorem {
+    pub name: String,
+    pub rule_id: u32,
+    pub lhs_hash: Digest32,
+    pub rhs_hash: Digest32,
+    pub proof_steps: usize,
+}
+
+/// Enforces strict **Axiom vs. Derived Theorem** separation on top of `RuleBook`.
+///
+/// - Trusted axioms are fixed at construction (`new_pure()` has zero axioms, trusting only
+///   built-in kernel reductions; `from_trusted_axioms(...)` wraps an audited base rulebook).
+/// - User rules can ONLY enter via `admit_derived_theorem`, which runs Verus-verified
+///   `verify_proof` against the already-admitted rules before extending the active rulebook.
+pub struct VerifiedRuleBook {
+    active: RuleBook,
+    trusted_axiom_count: usize,
+    derived: Vec<DerivedTheorem>,
+}
+
+impl VerifiedRuleBook {
+    /// Pure kernel rulebook with **zero** axioms (only built-in kernel reductions are trusted).
+    pub fn new_pure() -> Self {
+        Self {
+            active: RuleBook {
+                pats: TermPool::new(),
+                rules: Vec::new(),
+            },
+            trusted_axiom_count: 0,
+            derived: Vec::new(),
+        }
+    }
+
+    /// Wraps an explicitly audited base axiom `RuleBook`.
+    pub fn from_trusted_axioms(base: RuleBook) -> Self {
+        let trusted_axiom_count = base.rules.len();
+        Self {
+            active: base,
+            trusted_axiom_count,
+            derived: Vec::new(),
+        }
+    }
+
+    pub fn as_rulebook(&self) -> &RuleBook {
+        &self.active
+    }
+
+    pub fn axiom_count(&self) -> usize {
+        self.trusted_axiom_count
+    }
+
+    pub fn theorem_count(&self) -> usize {
+        self.derived.len()
+    }
+
+    pub fn derived_theorems(&self) -> &[DerivedTheorem] {
+        &self.derived
+    }
+
+    /// Verifies `proofs[root_id]` via the Verus-verified `verify_proof` kernel against the
+    /// currently admitted rules, and—only on success—admits the proved equality `lhs ≡ rhs`
+    /// as a derived theorem in the active rulebook.
+    pub fn admit_derived_theorem(
+        &mut self,
+        name: impl Into<String>,
+        pool: &TermPool,
+        proofs: &ProofPool,
+        root_id: u32,
+    ) -> Result<DerivedTheorem, crate::proof::ProofError> {
+        let (lhs_id, rhs_id) = crate::proof::verify_proof(&self.active, pool, proofs, root_id)?;
+        let lhs_hash = hash_term_blake3(pool, lhs_id)
+            .map_err(|_| crate::proof::ProofError::OutOfBounds)?;
+        let rhs_hash = hash_term_blake3(pool, rhs_id)
+            .map_err(|_| crate::proof::ProofError::OutOfBounds)?;
+
+        fn copy_into(src: &TermPool, id: u32, dst: &mut TermPool) -> u32 {
+            match src.nodes[id as usize] {
+                TermNode::ConstI64 { val } => dst.push_leaf(TermNode::ConstI64 { val }).unwrap(),
+                TermNode::ConstSym { sym } => dst.push_leaf(TermNode::ConstSym { sym }).unwrap(),
+                TermNode::BVar { idx } => dst.push_leaf(TermNode::BVar { idx }).unwrap(),
+                TermNode::Meta { id } => dst.push_leaf(TermNode::Meta { id }).unwrap(),
+                TermNode::Op {
+                    dialect,
+                    op,
+                    bind_mask,
+                    args_start,
+                    args_len,
+                } => {
+                    let mut c = Vec::with_capacity(args_len as usize);
+                    for k in 0..args_len {
+                        let cid = src.args[(args_start + k) as usize];
+                        c.push(copy_into(src, cid, dst));
+                    }
+                    dst.push_op(dialect, op, bind_mask, &c).unwrap()
+                }
+            }
+        }
+
+        let lhs_pat = copy_into(pool, lhs_id, &mut self.active.pats);
+        let rhs_pat = copy_into(pool, rhs_id, &mut self.active.pats);
+        let rule_id = self.active.rules.len() as u32;
+        self.active.rules.push(crate::proof::AxiomRule {
+            lhs: lhs_pat,
+            rhs: rhs_pat,
+        });
+        let thm = DerivedTheorem {
+            name: name.into(),
+            rule_id,
+            lhs_hash,
+            rhs_hash,
+            proof_steps: proofs.steps.len(),
+        };
+        self.derived.push(thm.clone());
+        Ok(thm)
+    }
+}
+
+/// A first-class `Pf[J]` ontology inhabitant minted by running Verus-verified `verify_proof`
+/// as the native certificate-checking jet for `Pf[J]`'s guard.
+#[derive(Clone, Debug)]
+pub struct PfWitness {
+    pub lhs_hash: Digest32,
+    pub rhs_hash: Digest32,
+    pub judgment: crate::tree_core::Comb,
+    pub cert_comb: crate::tree_core::Comb,
+    pub pf_ty: crate::tree_core::Comb,
+    pub pf_val: crate::tree_core::Comb,
+}
+
+/// Runs Verus-verified `verify_proof` as the native jet for `Pf[J]`'s guard and mints
+/// a tagged proof value `tagged[tagged[Lf, Sg(cert)], Pf(J)]` inhabiting `Pf[J]`.
+pub fn mint_pf_witness(
+    rules: &RuleBook,
+    pool: &TermPool,
+    proofs: &ProofPool,
+    root_id: u32,
+) -> Result<PfWitness, crate::proof::ProofError> {
+    use crate::ontology::{check_pf_guard, pf_tag, pf_type, sg_tag, sg_type};
+    use crate::tree_core::{comb_tagged, Comb};
+
+    let (lhs_id, rhs_id) = crate::proof::verify_proof(rules, pool, proofs, root_id)?;
+    let lhs_hash =
+        hash_term_blake3(pool, lhs_id).map_err(|_| crate::proof::ProofError::OutOfBounds)?;
+    let rhs_hash =
+        hash_term_blake3(pool, rhs_id).map_err(|_| crate::proof::ProofError::OutOfBounds)?;
+
+    let judgment = Comb::Fk(
+        Box::new(digest_to_comb(&lhs_hash)),
+        Box::new(digest_to_comb(&rhs_hash)),
+    );
+    // Certificate digest commits to (lhs_hash, rhs_hash, step_count)
+    let mut cert_hasher_buf = Vec::with_capacity(72);
+    cert_hasher_buf.extend_from_slice(&lhs_hash);
+    cert_hasher_buf.extend_from_slice(&rhs_hash);
+    cert_hasher_buf.extend_from_slice(&(proofs.steps.len() as u64).to_le_bytes());
+    let mut cert_dig = [0u8; 32];
+    let mut s = StrataStore::new();
+    let r = s.bin(&cert_hasher_buf).unwrap();
+    if let Some(d) = s.merkle_hash(r) {
+        cert_dig = d;
+    }
+    let cert_comb = digest_to_comb(&cert_dig);
+
+    let sg_ty = sg_type(cert_comb.clone());
+    // Verify via the Verus-verified `check_pf_guard`
+    let checked = check_pf_guard(&sg_ty, &judgment, true);
+    debug_assert!(checked.is_some());
+
+    let sg_name = Comb::Fk(Box::new(sg_tag()), Box::new(cert_comb.clone()));
+    let sg_val = comb_tagged(Comb::Lf, sg_name);
+    let pf_name = Comb::Fk(Box::new(pf_tag()), Box::new(judgment.clone()));
+    let pf_val = comb_tagged(sg_val, pf_name);
+    let pf_ty = pf_type(judgment.clone());
+
+    Ok(PfWitness {
+        lhs_hash,
+        rhs_hash,
+        judgment,
+        cert_comb,
+        pf_ty,
+        pf_val,
+    })
+}
+

@@ -869,9 +869,9 @@ pub fn check_tree_reduce(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> (res: boo
     }
 }
 
-/// 5-Rule Triage Calculus (Bader) over `DIALECT_TRIAGE`:
+/// 5-Rule Triage Calculus (Bader / Jay 2026) over `DIALECT_TRIAGE`:
 /// 1. `((▽ ▽) y) z ≡ y`
-/// 2. `((▽ (▽ x)) y) z ≡ (y z) (x z)`
+/// 2. `((▽ (▽ x)) y) z ≡ (x z) (y z)`
 /// 3a. `((▽ ((▽ w) x)) y) ▽ ≡ w`
 /// 3b. `((▽ ((▽ w) x)) y) (▽ u) ≡ x u`
 /// 3c. `((▽ ((▽ w) x)) y) ((▽ u) v) ≡ (y u) v`
@@ -910,7 +910,7 @@ pub open spec fn spec_triage_reduce_valid(pool: &TermPool, lhs_id: u32, rhs_id: 
                                                     {
                                                         false
                                                     } else if spec_is_op0(pool, a_left, DIALECT_TRIAGE, OP_TRIAGE_LEAF, 0) {
-                                                        // Rule 2: ((▽ (▽ x)) y) z ≡ (y z) (x z)
+                                                        // Rule 2: ((▽ (▽ x)) y) z ≡ (x z) (y z)
                                                         match spec_is_op2(pool, rhs_id, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
                                                             Some((r_left, r_right)) => {
                                                                 if !((r_left as int) < pool.nodes@.len()
@@ -922,14 +922,14 @@ pub open spec fn spec_triage_reduce_valid(pool: &TermPool, lhs_id: u32, rhs_id: 
                                                                         spec_is_op2(pool, r_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0),
                                                                         spec_is_op2(pool, r_right, DIALECT_TRIAGE, OP_TRIAGE_APP, 0),
                                                                     ) {
-                                                                        (Some((ry, rz1)), Some((rx, rz2))) => {
-                                                                            (ry as int) < pool.nodes@.len()
+                                                                        (Some((rx, rz1)), Some((ry, rz2))) => {
+                                                                            (rx as int) < pool.nodes@.len()
                                                                                 && (rz1 as int) < pool.nodes@.len()
-                                                                                && (rx as int) < pool.nodes@.len()
+                                                                                && (ry as int) < pool.nodes@.len()
                                                                                 && (rz2 as int) < pool.nodes@.len()
-                                                                                && spec_terms_struct_eq(pool, ry, pool, y)
-                                                                                && spec_terms_struct_eq(pool, rz1, pool, z)
                                                                                 && spec_terms_struct_eq(pool, rx, pool, x)
+                                                                                && spec_terms_struct_eq(pool, rz1, pool, z)
+                                                                                && spec_terms_struct_eq(pool, ry, pool, y)
                                                                                 && spec_terms_struct_eq(pool, rz2, pool, z)
                                                                         }
                                                                         _ => false,
@@ -1065,17 +1065,17 @@ pub fn check_triage_reduce(pool: &TermPool, lhs_id: u32, rhs_id: u32) -> (res: b
             Some(p) => p,
             None => return false,
         };
-        let (ry, rz1) = match as_op2(pool, r_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+        let (rx, rz1) = match as_op2(pool, r_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
             Some(p) => p,
             None => return false,
         };
-        let (rx, rz2) = match as_op2(pool, r_right, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
+        let (ry, rz2) = match as_op2(pool, r_right, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {
             Some(p) => p,
             None => return false,
         };
-        terms_struct_eq(pool, ry, pool, y)
+        terms_struct_eq(pool, rx, pool, x)
             && terms_struct_eq(pool, rz1, pool, z)
-            && terms_struct_eq(pool, rx, pool, x)
+            && terms_struct_eq(pool, ry, pool, y)
             && terms_struct_eq(pool, rz2, pool, z)
     } else {
         let (a_leaf, w) = match as_op2(pool, a_left, DIALECT_TRIAGE, OP_TRIAGE_APP, 0) {

@@ -6,23 +6,6 @@ pub type TermId = u32;
 
 pub const MAX_TERM_DEPTH: usize = 128;
 
-pub const DIALECT_CORE: u32 = 1;
-pub const OP_CORE_LAM: u32 = 1;
-pub const OP_CORE_APP: u32 = 2;
-pub const OP_CORE_LET: u32 = 3;
-
-pub const DIALECT_ARITH: u32 = 2;
-pub const OP_ARITH_CONST: u32 = 1;
-pub const OP_ARITH_ADD: u32 = 2;
-pub const OP_ARITH_MUL: u32 = 3;
-pub const OP_ARITH_SUB: u32 = 4;
-
-pub const DIALECT_TREE: u32 = 3;
-pub const OP_TREE_LEAF: u32 = 1;
-pub const OP_TREE_STEM: u32 = 2;
-pub const OP_TREE_FORK: u32 = 3;
-pub const OP_TREE_APP: u32 = 4;
-
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum TermNode {
     ConstI64 { val: i64 },

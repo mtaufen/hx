@@ -20,14 +20,14 @@ fn l4b_triage_five_rules_and_egraph_verified() {
     let ky = b.napp(k, y);
     let r1_lhs = b.napp(ky, z);
 
-    // Rule 2: ((▽ (▽ x)) y) z -> (y z) (x z)
+    // Rule 2: ((▽ (▽ x)) y) z -> (x z) (y z)
     let dx = b.napp(d, x);
     let ddx = b.napp(d, dx);
     let ddxy = b.napp(ddx, y);
     let r2_lhs = b.napp(ddxy, z);
-    let yz = b.napp(y, z);
     let xz = b.napp(x, z);
-    let r2_rhs = b.napp(yz, xz);
+    let yz = b.napp(y, z);
+    let r2_rhs = b.napp(xz, yz);
 
     // Rule 3a: triage w x y ▽ -> w
     let r3a_lhs = b.triage(w, x, y, d);

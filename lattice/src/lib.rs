@@ -1,6 +1,8 @@
 pub mod cap;
 pub mod term;
 pub mod proof;
+pub mod tree_core;
+pub mod ontology;
 #[cfg(not(verus_only))]
 pub mod dialect;
 #[cfg(not(verus_only))]
@@ -24,4 +26,12 @@ pub use proof::{
     OP_TRIAGE_LEAF,
 };
 pub use term::{MAX_TERM_DEPTH, TermNode, TermPool};
+pub use tree_core::{
+    clone_comb, comb_app, comb_appr, comb_eq, comb_i, comb_k, comb_k1, comb_ki, comb_label,
+    comb_s2, comb_tagged, comb_triage, label_of, run_tree, tag_of, Comb,
+};
+pub use ontology::{
+    check_pf_guard, fun_tag, fun_type, infer_concrete, is_concrete, opt_tag, opt_type, pf_tag,
+    pf_type, sg_tag, sg_type, tp_apply_core,
+};
 
