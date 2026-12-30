@@ -3,7 +3,7 @@
 This repository hosts experimental, formally verified, high-performance systems crates in Rust + [Verus](https://github.com/verus-lang/verus):
 - `strata/` — Hybrid transient/CoW `Val64` data-structure engine, canonical BLAKE3 Merkle DAG, and anti-DAG-bomb `STRATA01` wire format (`547` verified).
 - `slate/` — Embedded ACID EAV/AVE/VAE Datalog & MVCC database built natively on `strata`, with `wcoj` Leapfrog Triejoin, adaptive indexes, and group-commit WAL (`369` verified).
-- `lattice/` — Formally verified homoiconic dialect kernel (`TermPool` + `verify_proof`), big-step CBV 5-rule Triage Calculus (`tree_core`) + Ontology typing kernel (`ontology`), proof-producing slotted e-graph (`EGraph` + incremental `SlateDb` WCOJ), multi-dialect lowering (`core` → `Δ`/`▽` Triage, `arith` → `ssa`, Twizzler `cap`), sets-of-scopes hygienic macros, and portable `TermBundle`s (`190` verified).
+- `lattice/` — Formally verified homoiconic dialect kernel (`TermPool` w/ `Ref`/`CycleRef` + `verify_proof`), big-step CBV 5-rule Triage Calculus (`tree_core`) + Ontology typing kernel (`ontology`), proof-producing slotted e-graph (`EGraph` + incremental `SlateDb` WCOJ), multi-dialect lowering (`core` → `Δ`/`▽` Triage, `arith` → `ssa`, Twizzler `cap`), Unison-style VCS (Namespaces, Causals, Branches, 3-way merge, Proof-Carrying Patches, artifact cache), sets-of-scopes hygienic macros, and portable `TermBundle`s (`193` verified).
 
 ## Toolchain & Verification Workflow
 

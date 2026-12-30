@@ -1,13 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use slate::collation::{encode_bytes_key16, CollationKey16, RANK_BIN, RANK_STR};
 use slate::{
     AttrSchema, Cardinality, EntityArg, MemStorage, SlateDb, SlateError, TxBuilder, TxVal,
     UniqueMode, ValueType,
 };
-use strata::strata::StrataRef;
+use strata::strata::{StrataRef, StrataStore};
 use strata::val64::Val64;
 
 use crate::dialect::{
-    export_term_wire, hash_term_blake3, import_term_wire, import_term_wire_bounded,
-    StrataCodecError,
+    collect_term_refs, export_term_wire, hash_scc_component, hash_term_blake3, import_term_wire,
+    import_term_wire_bounded, rewrite_term_refs, StrataCodecError,
 };
 use crate::proof::{verify_proof, ProofError, ProofPool, ProofStep, RuleBook};
 use crate::term::{check_pool_wf, TermNode, TermPool};
@@ -19,6 +22,8 @@ pub enum LatticeStoreError {
     Proof(ProofError),
     NotFound,
     CorruptEntry,
+    /// A proof-carrying patch edit was rejected because no verified proof connects old_hash ≡ new_hash.
+    UnverifiedPatchEdit,
 }
 
 impl From<SlateError> for LatticeStoreError {
@@ -66,6 +71,10 @@ impl<S: slate::Storage> LatticeStore<S> {
         db.define_attr(":term/dialect", AttrSchema::new(ValueType::Int));
         db.define_attr(":term/op", AttrSchema::new(ValueType::Int));
         db.define_attr(":term/wire", AttrSchema::new(ValueType::Bin));
+        db.define_attr(
+            ":term/dep",
+            AttrSchema::new(ValueType::Bin).cardinality(Cardinality::Many),
+        );
 
         db.define_attr(
             ":proof/lhs-hash",
@@ -91,11 +100,70 @@ impl<S: slate::Storage> LatticeStore<S> {
         );
         db.define_attr(":rule/lhs-hash", AttrSchema::new(ValueType::Bin));
         db.define_attr(":rule/rhs-hash", AttrSchema::new(ValueType::Bin));
+
+        // Unison-style VCS: immutable Namespaces, Proof-Carrying Patches, Causals, Branches
+        db.define_attr(
+            ":ns/hash",
+            AttrSchema::new(ValueType::Bin).unique(UniqueMode::Identity),
+        );
+        db.define_attr(":ns/wire", AttrSchema::new(ValueType::Bin));
+
+        db.define_attr(
+            ":patch/hash",
+            AttrSchema::new(ValueType::Bin).unique(UniqueMode::Identity),
+        );
+        db.define_attr(":patch/wire", AttrSchema::new(ValueType::Bin));
+
+        db.define_attr(
+            ":causal/hash",
+            AttrSchema::new(ValueType::Bin).unique(UniqueMode::Identity),
+        );
+        db.define_attr(":causal/wire", AttrSchema::new(ValueType::Bin));
+
+        db.define_attr(
+            ":branch/name",
+            AttrSchema::new(ValueType::Str).unique(UniqueMode::Identity),
+        );
+        db.define_attr(":branch/head", AttrSchema::new(ValueType::Bin));
+
+        // Content-addressed compiled artifact cache: (term_hash, target_arch, opt_level) -> code + proof
+        db.define_attr(
+            ":cache/key",
+            AttrSchema::new(ValueType::Bin).unique(UniqueMode::Identity),
+        );
+        db.define_attr(":cache/code", AttrSchema::new(ValueType::Bin));
+        db.define_attr(":cache/proof", AttrSchema::new(ValueType::Bin));
+
         Ok(Self { db })
+    }
+
+    fn find_eid_by_bin_attr(&self, attr: &str, target: &[u8]) -> Result<Option<u64>, LatticeStoreError> {
+        let a = self.db.attr_id(attr).ok_or(LatticeStoreError::NotFound)?;
+        let k = encode_bytes_key16(RANK_BIN, target);
+        for ent in self.db.scan_ave_range(a, &k, &k)? {
+            if let Some(bytes) = self.read_bin_val(ent.v) {
+                if bytes.as_slice() == target {
+                    return Ok(Some(ent.e));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_eid_by_str_attr(&self, attr: &str, target: &str) -> Result<Option<u64>, LatticeStoreError> {
+        let a = self.db.attr_id(attr).ok_or(LatticeStoreError::NotFound)?;
+        let k = encode_bytes_key16(RANK_STR, target.as_bytes());
+        for ent in self.db.scan_ave_range(a, &k, &k)? {
+            if self.read_str_val(ent.v).as_deref() == Some(target) {
+                return Ok(Some(ent.e));
+            }
+        }
+        Ok(None)
     }
 
     pub fn put_term(&mut self, pool: &TermPool, id: u32) -> Result<[u8; 32], LatticeStoreError> {
         let (digest, wire) = export_term_wire(pool, id)?;
+        let deps = collect_term_refs(pool, id);
         let hash_bytes = digest.to_vec();
         let mut tx = TxBuilder::new();
         let tmp = -1;
@@ -113,6 +181,12 @@ impl<S: slate::Storage> LatticeStore<S> {
             TermNode::Meta { .. } => {
                 tx.push_assert(EntityArg::Temp(tmp), ":term/kind", TxVal::Str("meta".into()));
             }
+            TermNode::Ref { .. } => {
+                tx.push_assert(EntityArg::Temp(tmp), ":term/kind", TxVal::Str("ref".into()));
+            }
+            TermNode::CycleRef { .. } => {
+                tx.push_assert(EntityArg::Temp(tmp), ":term/kind", TxVal::Str("cycle_ref".into()));
+            }
             TermNode::Op { dialect, op, .. } => {
                 tx.push_assert(EntityArg::Temp(tmp), ":term/kind", TxVal::Str("op".into()));
                 tx.push_assert(
@@ -124,21 +198,71 @@ impl<S: slate::Storage> LatticeStore<S> {
             }
         }
         tx.push_assert(EntityArg::Temp(tmp), ":term/wire", TxVal::Bin(wire));
+        for dep in deps {
+            tx.push_assert(EntityArg::Temp(tmp), ":term/dep", TxVal::Bin(dep.to_vec()));
+        }
         self.db.transact(tx)?;
         Ok(digest)
     }
 
-    pub fn find_term_eid(&self, hash: &[u8; 32]) -> Result<Option<u64>, LatticeStoreError> {
-        let a_hash = self.db.attr_id(":term/hash").ok_or(LatticeStoreError::NotFound)?;
-        let entries = self.db.scan_ave_attr(a_hash)?;
-        for ent in entries {
-            if let Some(bytes) = self.read_bin_val(ent.v) {
-                if bytes.as_slice() == hash {
-                    return Ok(Some(ent.e));
+    /// Stores each member of a mutually recursive SCC and returns `(scc_hash, member_hashes)`.
+    pub fn put_scc(
+        &mut self,
+        pool: &TermPool,
+        member_ids: &[u32],
+    ) -> Result<([u8; 32], Vec<[u8; 32]>), LatticeStoreError> {
+        for &mid in member_ids {
+            self.put_term(pool, mid)?;
+        }
+        Ok(hash_scc_component(pool, member_ids)?)
+    }
+
+    /// Returns all direct `TermNode::Ref` digests that `hash` depends on.
+    pub fn get_term_deps(&self, hash: &[u8; 32]) -> Result<Vec<[u8; 32]>, LatticeStoreError> {
+        let Some(eid) = self.find_term_eid(hash)? else {
+            return Ok(Vec::new());
+        };
+        let a_dep = self.db.attr_id(":term/dep").ok_or(LatticeStoreError::NotFound)?;
+        let mut out = BTreeSet::new();
+        for ent in self.db.scan_eav(eid, Some(a_dep))? {
+            if let Some(b) = self.read_bin_val(ent.v) {
+                if b.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&b);
+                    out.insert(arr);
                 }
             }
         }
-        Ok(None)
+        Ok(out.into_iter().collect())
+    }
+
+    /// Indexed reverse-dependency lookup: returns all stored term hashes that directly
+    /// reference `target_hash` via `TermNode::Ref`.
+    pub fn get_reverse_deps(&self, target_hash: &[u8; 32]) -> Result<Vec<[u8; 32]>, LatticeStoreError> {
+        let a_dep = self.db.attr_id(":term/dep").ok_or(LatticeStoreError::NotFound)?;
+        let a_hash = self.db.attr_id(":term/hash").ok_or(LatticeStoreError::NotFound)?;
+        let k = encode_bytes_key16(RANK_BIN, target_hash);
+        let mut out = BTreeSet::new();
+        for ent in self.db.scan_ave_range(a_dep, &k, &k)? {
+            if let Some(b) = self.read_bin_val(ent.v) {
+                if b.as_slice() == target_hash {
+                    for he in self.db.scan_eav(ent.e, Some(a_hash))? {
+                        if let Some(hb) = self.read_bin_val(he.v) {
+                            if hb.len() == 32 {
+                                let mut arr = [0u8; 32];
+                                arr.copy_from_slice(&hb);
+                                out.insert(arr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    pub fn find_term_eid(&self, hash: &[u8; 32]) -> Result<Option<u64>, LatticeStoreError> {
+        self.find_eid_by_bin_attr(":term/hash", hash)
     }
 
     fn read_bin_val(&self, raw: u64) -> Option<Vec<u8>> {
@@ -228,8 +352,9 @@ impl<S: slate::Storage> LatticeStore<S> {
             .db
             .attr_id(":proof/rhs-hash")
             .ok_or(LatticeStoreError::NotFound)?;
+        let k = encode_bytes_key16(RANK_BIN, lhs_hash);
         let mut out = Vec::new();
-        for ent in self.db.scan_ave_attr(a_lhs)? {
+        for ent in self.db.scan_ave_range(a_lhs, &k, &k)? {
             if let Some(bytes) = self.read_bin_val(ent.v) {
                 if bytes.as_slice() == lhs_hash {
                     for re in self.db.scan_eav(ent.e, Some(a_rhs))? {
@@ -278,26 +403,25 @@ impl<S: slate::Storage> LatticeStore<S> {
         name: &str,
         out_pool: &mut TermPool,
     ) -> Result<Option<([u8; 32], u32)>, LatticeStoreError> {
-        let a_sym = self.db.attr_id(":name/sym").ok_or(LatticeStoreError::NotFound)?;
+        let Some(eid) = self.find_eid_by_str_attr(":name/sym", name)? else {
+            return Ok(None);
+        };
         let a_hash = self.db.attr_id(":name/hash").ok_or(LatticeStoreError::NotFound)?;
-        for ent in self.db.scan_ave_attr(a_sym)? {
-            if self.read_str_val(ent.v).as_deref() == Some(name) {
-                for he in self.db.scan_eav(ent.e, Some(a_hash))? {
-                    if let Some(hb) = self.read_bin_val(he.v) {
-                        if hb.len() == 32 {
-                            let mut digest = [0u8; 32];
-                            digest.copy_from_slice(&hb);
-                            let tid = self.get_term(&digest, out_pool)?;
-                            return Ok(Some((digest, tid)));
-                        }
-                    }
+        for he in self.db.scan_eav(eid, Some(a_hash))? {
+            if let Some(hb) = self.read_bin_val(he.v) {
+                if hb.len() == 32 {
+                    let mut digest = [0u8; 32];
+                    digest.copy_from_slice(&hb);
+                    let tid = self.get_term(&digest, out_pool)?;
+                    return Ok(Some((digest, tid)));
                 }
             }
         }
         Ok(None)
     }
 
-    /// Resolves a hex hash prefix (like Unison `#abcd...`) against stored `:term/hash` entries.
+    /// Resolves a hex hash prefix (like Unison `#abcd...`) against stored `:term/hash` entries
+    /// using an indexed `CollationKey16` range scan when at least 2 hex characters are given.
     pub fn resolve_hash_prefix(
         &self,
         hex_prefix: &str,
@@ -305,8 +429,56 @@ impl<S: slate::Storage> LatticeStore<S> {
     ) -> Result<Option<([u8; 32], u32)>, LatticeStoreError> {
         let a_hash = self.db.attr_id(":term/hash").ok_or(LatticeStoreError::NotFound)?;
         let prefix_lower = hex_prefix.to_ascii_lowercase();
+        let entries = if prefix_lower.len() >= 2 && prefix_lower.is_ascii() {
+            let full_bytes = (prefix_lower.len() / 2).min(14);
+            let mut lo_buf = [0u8; 14];
+            let mut hi_buf = [0xFFu8; 14];
+            let mut ok = true;
+            for i in 0..full_bytes {
+                match u8::from_str_radix(&prefix_lower[2 * i..2 * i + 2], 16) {
+                    Ok(b) => {
+                        lo_buf[i] = b;
+                        hi_buf[i] = b;
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && prefix_lower.len() % 2 == 1 && full_bytes < 14 {
+                if let Ok(nib) =
+                    u8::from_str_radix(&prefix_lower[2 * full_bytes..2 * full_bytes + 1], 16)
+                {
+                    lo_buf[full_bytes] = nib << 4;
+                    hi_buf[full_bytes] = (nib << 4) | 0x0F;
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                let mut lo_k = [0u8; 16];
+                let mut hi_k = [0u8; 16];
+                lo_k[0] = RANK_BIN;
+                lo_k[1..15].copy_from_slice(&lo_buf);
+                lo_k[15] = 0;
+                hi_k[0] = RANK_BIN;
+                hi_k[1..15].copy_from_slice(&hi_buf);
+                hi_k[15] = 15;
+                self.db.scan_ave_range(
+                    a_hash,
+                    &CollationKey16 { bytes: lo_k },
+                    &CollationKey16 { bytes: hi_k },
+                )?
+            } else {
+                return Ok(None);
+            }
+        } else {
+            self.db.scan_ave_attr(a_hash)?
+        };
+
         let mut found: Option<[u8; 32]> = None;
-        for ent in self.db.scan_ave_attr(a_hash)? {
+        for ent in entries {
             if let Some(bytes) = self.read_bin_val(ent.v) {
                 if bytes.len() == 32 {
                     let mut hex = String::with_capacity(64);
@@ -615,11 +787,23 @@ impl TermBundle {
                             put_u32(&mut out, args_start);
                             put_u32(&mut out, args_len);
                         }
+                        TermNode::Ref { hash_idx } => {
+                            out.push(5);
+                            put_u32(&mut out, hash_idx);
+                        }
+                        TermNode::CycleRef { member_idx } => {
+                            out.push(6);
+                            put_u32(&mut out, member_idx);
+                        }
                     }
                 }
                 put_u32(&mut out, c.pool.args.len() as u32);
                 for &a in &c.pool.args {
                     put_u32(&mut out, a);
+                }
+                put_u32(&mut out, c.pool.hashes.len() as u32);
+                for h in &c.pool.hashes {
+                    out.extend_from_slice(h);
                 }
                 put_u32(&mut out, c.proofs.steps.len() as u32);
                 for s in &c.proofs.steps {
@@ -773,6 +957,12 @@ impl TermBundle {
                         args_start: get_u32(bytes, &mut pos)?,
                         args_len: get_u32(bytes, &mut pos)?,
                     },
+                    5 => TermNode::Ref {
+                        hash_idx: get_u32(bytes, &mut pos)?,
+                    },
+                    6 => TermNode::CycleRef {
+                        member_idx: get_u32(bytes, &mut pos)?,
+                    },
                     _ => return Err(LatticeStoreError::CorruptEntry),
                 };
                 pool.nodes.push(node);
@@ -784,6 +974,16 @@ impl TermBundle {
             pool.args.reserve(n_args);
             for _ in 0..n_args {
                 pool.args.push(get_u32(bytes, &mut pos)?);
+            }
+            let n_hashes = get_u32(bytes, &mut pos)? as usize;
+            if n_hashes > max_nodes {
+                return Err(LatticeStoreError::CorruptEntry);
+            }
+            pool.hashes.reserve(n_hashes);
+            for _ in 0..n_hashes {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+                pool.hashes.push(h);
             }
 
             let n_steps = get_u32(bytes, &mut pos)? as usize;
@@ -892,3 +1092,830 @@ impl TermBundle {
         })
     }
 }
+
+// ============================================================================
+// Phase L4d: Unison-Style Content-Addressed VCS & Artifact Cache on `slate`
+// ============================================================================
+
+/// Immutable content-addressed Unison-style namespace mapping human names to 32-byte
+/// BLAKE3 term, type, and proof digests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Namespace {
+    pub terms: BTreeMap<String, [u8; 32]>,
+    pub types: BTreeMap<String, [u8; 32]>,
+    pub proofs: BTreeMap<String, [u8; 32]>,
+}
+
+/// A single term replacement inside a Proof-Carrying Patch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchEdit {
+    pub new_hash: [u8; 32],
+    /// Optional `(lhs_hash, rhs_hash)` verified proof reference connecting `old_hash ≡ new_hash`.
+    pub proof_lhs_rhs: Option<([u8; 32], [u8; 32])>,
+}
+
+/// Proof-Carrying Patch mapping `old_term_hash -> PatchEdit`.
+///
+/// When `require_verified_proof = true`, `LatticeStore::apply_patch` checks that every
+/// edit has a verified proof in `slate` connecting `old_hash ≡ new_hash` before
+/// auto-propagating `TermNode::Ref` rewrites across dependent definitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Patch {
+    pub edits: BTreeMap<[u8; 32], PatchEdit>,
+}
+
+/// Immutable Causal history node (content-addressed commit DAG).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Causal {
+    pub ns_hash: [u8; 32],
+    pub parents: Vec<[u8; 32]>,
+    pub patch_hash: Option<[u8; 32]>,
+    pub message: String,
+}
+
+/// A 3-way namespace merge conflict on a single name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeConflict {
+    pub kind: &'static str,
+    pub name: String,
+    pub base: Option<[u8; 32]>,
+    pub ours: Option<[u8; 32]>,
+    pub theirs: Option<[u8; 32]>,
+}
+
+/// Outcome of a 3-way branch merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeResult {
+    pub merged: Namespace,
+    pub conflicts: Vec<MergeConflict>,
+    /// Populated when `conflicts.is_empty()` and the merge commit was persisted & advanced.
+    pub causal_hash: Option<[u8; 32]>,
+}
+
+const NS_MAGIC: &[u8; 8] = b"LATNS001";
+const PATCH_MAGIC: &[u8; 8] = b"LATPT001";
+const CAUSAL_MAGIC: &[u8; 8] = b"LATCS001";
+
+fn hash_canonical_blob(tag: &[u8], wire: &[u8]) -> Result<[u8; 32], LatticeStoreError> {
+    let mut store = StrataStore::new();
+    let t = store
+        .bin(tag)
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))?;
+    let w = store
+        .bin(wire)
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))?;
+    let rec = store
+        .record_new(&[(b"t", t), (b"w", w)])
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))?;
+    store
+        .merkle_hash(rec)
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))
+}
+
+fn put_name_map(out: &mut Vec<u8>, map: &BTreeMap<String, [u8; 32]>) {
+    put_u32(out, map.len() as u32);
+    for (k, v) in map {
+        put_u32(out, k.len() as u32);
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(v);
+    }
+}
+
+fn get_name_map(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Result<BTreeMap<String, [u8; 32]>, LatticeStoreError> {
+    let n = get_u32(bytes, pos)? as usize;
+    let mut map = BTreeMap::new();
+    for _ in 0..n {
+        let len = get_u32(bytes, pos)? as usize;
+        let kb = get_bytes(bytes, pos, len)?;
+        let k = String::from_utf8(kb.to_vec()).map_err(|_| LatticeStoreError::CorruptEntry)?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(get_bytes(bytes, pos, 32)?);
+        map.insert(k, h);
+    }
+    Ok(map)
+}
+
+impl Namespace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(NS_MAGIC);
+        put_name_map(&mut out, &self.terms);
+        put_name_map(&mut out, &self.types);
+        put_name_map(&mut out, &self.proofs);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LatticeStoreError> {
+        if bytes.len() < 8 || &bytes[0..8] != NS_MAGIC {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let mut pos = 8usize;
+        let terms = get_name_map(bytes, &mut pos)?;
+        let types = get_name_map(bytes, &mut pos)?;
+        let proofs = get_name_map(bytes, &mut pos)?;
+        if pos != bytes.len() {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Ok(Self {
+            terms,
+            types,
+            proofs,
+        })
+    }
+
+    pub fn content_hash(&self) -> Result<[u8; 32], LatticeStoreError> {
+        hash_canonical_blob(NS_MAGIC, &self.to_bytes())
+    }
+}
+
+impl Patch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_edit(
+        &mut self,
+        old_hash: [u8; 32],
+        new_hash: [u8; 32],
+        proof_lhs_rhs: Option<([u8; 32], [u8; 32])>,
+    ) {
+        self.edits.insert(
+            old_hash,
+            PatchEdit {
+                new_hash,
+                proof_lhs_rhs,
+            },
+        );
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(PATCH_MAGIC);
+        put_u32(&mut out, self.edits.len() as u32);
+        for (old_h, edit) in &self.edits {
+            out.extend_from_slice(old_h);
+            out.extend_from_slice(&edit.new_hash);
+            match edit.proof_lhs_rhs {
+                None => out.push(0),
+                Some((l, r)) => {
+                    out.push(1);
+                    out.extend_from_slice(&l);
+                    out.extend_from_slice(&r);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LatticeStoreError> {
+        if bytes.len() < 8 || &bytes[0..8] != PATCH_MAGIC {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let mut pos = 8usize;
+        let n = get_u32(bytes, &mut pos)? as usize;
+        let mut edits = BTreeMap::new();
+        for _ in 0..n {
+            let mut old_h = [0u8; 32];
+            old_h.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+            let mut new_h = [0u8; 32];
+            new_h.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+            let has_p = *get_bytes(bytes, &mut pos, 1)?.first().unwrap();
+            let proof_lhs_rhs = match has_p {
+                0 => None,
+                1 => {
+                    let mut l = [0u8; 32];
+                    l.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+                    let mut r = [0u8; 32];
+                    r.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+                    Some((l, r))
+                }
+                _ => return Err(LatticeStoreError::CorruptEntry),
+            };
+            edits.insert(
+                old_h,
+                PatchEdit {
+                    new_hash: new_h,
+                    proof_lhs_rhs,
+                },
+            );
+        }
+        if pos != bytes.len() {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Ok(Self { edits })
+    }
+
+    pub fn content_hash(&self) -> Result<[u8; 32], LatticeStoreError> {
+        hash_canonical_blob(PATCH_MAGIC, &self.to_bytes())
+    }
+}
+
+impl Causal {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(CAUSAL_MAGIC);
+        out.extend_from_slice(&self.ns_hash);
+        put_u32(&mut out, self.parents.len() as u32);
+        for p in &self.parents {
+            out.extend_from_slice(p);
+        }
+        match self.patch_hash {
+            None => out.push(0),
+            Some(ph) => {
+                out.push(1);
+                out.extend_from_slice(&ph);
+            }
+        }
+        put_u32(&mut out, self.message.len() as u32);
+        out.extend_from_slice(self.message.as_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LatticeStoreError> {
+        if bytes.len() < 8 || &bytes[0..8] != CAUSAL_MAGIC {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        let mut pos = 8usize;
+        let mut ns_hash = [0u8; 32];
+        ns_hash.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+        let n_parents = get_u32(bytes, &mut pos)? as usize;
+        let mut parents = Vec::with_capacity(n_parents);
+        for _ in 0..n_parents {
+            let mut p = [0u8; 32];
+            p.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+            parents.push(p);
+        }
+        let has_patch = *get_bytes(bytes, &mut pos, 1)?.first().unwrap();
+        let patch_hash = match has_patch {
+            0 => None,
+            1 => {
+                let mut ph = [0u8; 32];
+                ph.copy_from_slice(get_bytes(bytes, &mut pos, 32)?);
+                Some(ph)
+            }
+            _ => return Err(LatticeStoreError::CorruptEntry),
+        };
+        let msg_len = get_u32(bytes, &mut pos)? as usize;
+        let msg_b = get_bytes(bytes, &mut pos, msg_len)?;
+        let message =
+            String::from_utf8(msg_b.to_vec()).map_err(|_| LatticeStoreError::CorruptEntry)?;
+        if pos != bytes.len() {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Ok(Self {
+            ns_hash,
+            parents,
+            patch_hash,
+            message,
+        })
+    }
+
+    pub fn content_hash(&self) -> Result<[u8; 32], LatticeStoreError> {
+        hash_canonical_blob(CAUSAL_MAGIC, &self.to_bytes())
+    }
+}
+
+fn merge_name_maps(
+    kind: &'static str,
+    base: &BTreeMap<String, [u8; 32]>,
+    ours: &BTreeMap<String, [u8; 32]>,
+    theirs: &BTreeMap<String, [u8; 32]>,
+    conflicts: &mut Vec<MergeConflict>,
+) -> BTreeMap<String, [u8; 32]> {
+    let mut keys = BTreeSet::new();
+    for k in base.keys().chain(ours.keys()).chain(theirs.keys()) {
+        keys.insert(k.clone());
+    }
+    let mut out = BTreeMap::new();
+    for k in keys {
+        let b = base.get(&k).copied();
+        let o = ours.get(&k).copied();
+        let t = theirs.get(&k).copied();
+        if o == t {
+            if let Some(h) = o {
+                out.insert(k, h);
+            }
+        } else if o == b {
+            if let Some(h) = t {
+                out.insert(k, h);
+            }
+        } else if t == b {
+            if let Some(h) = o {
+                out.insert(k, h);
+            }
+        } else {
+            // Both sides diverged from base differently.
+            if let Some(h) = o {
+                out.insert(k.clone(), h);
+            }
+            conflicts.push(MergeConflict {
+                kind,
+                name: k,
+                base: b,
+                ours: o,
+                theirs: t,
+            });
+        }
+    }
+    out
+}
+
+/// Computes the canonical 32-byte artifact cache key for `(term_hash, target_arch, opt_level)`.
+pub fn artifact_cache_key(
+    term_hash: &[u8; 32],
+    target_arch: &str,
+    opt_level: u8,
+) -> Result<[u8; 32], LatticeStoreError> {
+    let mut store = StrataStore::new();
+    let h = store
+        .bin(term_hash)
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))?;
+    let a = store
+        .bin(target_arch.as_bytes())
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))?;
+    let o = store
+        .int(opt_level as i64)
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))?;
+    let rec = store
+        .record_new(&[(b"h", h), (b"a", a), (b"o", o)])
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))?;
+    store
+        .merkle_hash(rec)
+        .ok_or(LatticeStoreError::Codec(StrataCodecError::StrataAllocFailed))
+}
+
+impl<S: slate::Storage> LatticeStore<S> {
+    /// Persists an immutable content-addressed `Namespace` and returns its BLAKE3 hash.
+    pub fn put_namespace(&mut self, ns: &Namespace) -> Result<[u8; 32], LatticeStoreError> {
+        let wire = ns.to_bytes();
+        let hash = hash_canonical_blob(NS_MAGIC, &wire)?;
+        let mut tx = TxBuilder::new();
+        let tmp = -1;
+        tx.push_assert(EntityArg::Temp(tmp), ":ns/hash", TxVal::Bin(hash.to_vec()));
+        tx.push_assert(EntityArg::Temp(tmp), ":ns/wire", TxVal::Bin(wire));
+        self.db.transact(tx)?;
+        Ok(hash)
+    }
+
+    pub fn get_namespace(&self, hash: &[u8; 32]) -> Result<Namespace, LatticeStoreError> {
+        let eid = self
+            .find_eid_by_bin_attr(":ns/hash", hash)?
+            .ok_or(LatticeStoreError::NotFound)?;
+        let a_wire = self.db.attr_id(":ns/wire").ok_or(LatticeStoreError::NotFound)?;
+        let entries = self.db.scan_eav(eid, Some(a_wire))?;
+        let ent = entries.first().ok_or(LatticeStoreError::NotFound)?;
+        let wire = self
+            .read_bin_val(ent.v)
+            .ok_or(LatticeStoreError::CorruptEntry)?;
+        if &hash_canonical_blob(NS_MAGIC, &wire)? != hash {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Namespace::from_bytes(&wire)
+    }
+
+    /// Persists an immutable content-addressed `Patch` and returns its BLAKE3 hash.
+    pub fn put_patch(&mut self, patch: &Patch) -> Result<[u8; 32], LatticeStoreError> {
+        let wire = patch.to_bytes();
+        let hash = hash_canonical_blob(PATCH_MAGIC, &wire)?;
+        let mut tx = TxBuilder::new();
+        let tmp = -1;
+        tx.push_assert(EntityArg::Temp(tmp), ":patch/hash", TxVal::Bin(hash.to_vec()));
+        tx.push_assert(EntityArg::Temp(tmp), ":patch/wire", TxVal::Bin(wire));
+        self.db.transact(tx)?;
+        Ok(hash)
+    }
+
+    pub fn get_patch(&self, hash: &[u8; 32]) -> Result<Patch, LatticeStoreError> {
+        let eid = self
+            .find_eid_by_bin_attr(":patch/hash", hash)?
+            .ok_or(LatticeStoreError::NotFound)?;
+        let a_wire = self
+            .db
+            .attr_id(":patch/wire")
+            .ok_or(LatticeStoreError::NotFound)?;
+        let entries = self.db.scan_eav(eid, Some(a_wire))?;
+        let ent = entries.first().ok_or(LatticeStoreError::NotFound)?;
+        let wire = self
+            .read_bin_val(ent.v)
+            .ok_or(LatticeStoreError::CorruptEntry)?;
+        if &hash_canonical_blob(PATCH_MAGIC, &wire)? != hash {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Patch::from_bytes(&wire)
+    }
+
+    /// Returns `true` if a verified proof in `slate` connects `a ≡ b` (in either direction).
+    pub fn has_verified_equiv(&self, a: &[u8; 32], b: &[u8; 32]) -> Result<bool, LatticeStoreError> {
+        if a == b {
+            return Ok(true);
+        }
+        if self.query_proved_eq(a)?.iter().any(|h| h == b) {
+            return Ok(true);
+        }
+        if self.query_proved_eq(b)?.iter().any(|h| h == a) {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Applies a `Patch` to `ns`, propagating `TermNode::Ref` rewrites across dependent
+    /// terms in `ns` until fixed point.
+    ///
+    /// When `require_verified_proof == true`, every edit `(old_hash -> new_hash)` in `patch`
+    /// MUST have a verified equivalence proof persisted in `slate` (checked via `has_verified_equiv`),
+    /// otherwise `Err(LatticeStoreError::UnverifiedPatchEdit)` is returned.
+    ///
+    /// Returns `(updated_namespace, propagated_changes)` where each change is `(name, old_hash, new_hash)`.
+    pub fn apply_patch(
+        &mut self,
+        ns: &Namespace,
+        patch: &Patch,
+        require_verified_proof: bool,
+    ) -> Result<(Namespace, Vec<(String, [u8; 32], [u8; 32])>), LatticeStoreError> {
+        if require_verified_proof {
+            for (old_h, edit) in &patch.edits {
+                if !self.has_verified_equiv(old_h, &edit.new_hash)? {
+                    return Err(LatticeStoreError::UnverifiedPatchEdit);
+                }
+            }
+        }
+
+        let mut rewrites: BTreeMap<[u8; 32], [u8; 32]> = patch
+            .edits
+            .iter()
+            .map(|(old_h, edit)| (*old_h, edit.new_hash))
+            .collect();
+
+        let mut updated = ns.clone();
+        let mut changes: Vec<(String, [u8; 32], [u8; 32])> = Vec::new();
+
+        // Step 1: apply direct replacements in namespace term bindings.
+        for (name, h) in updated.terms.iter_mut() {
+            if let Some(&new_h) = rewrites.get(h) {
+                if new_h != *h {
+                    changes.push((name.clone(), *h, new_h));
+                    *h = new_h;
+                }
+            }
+        }
+
+        // Step 2: fixed-point propagation of `TermNode::Ref` rewrites across dependent terms.
+        let max_iters = updated.terms.len().saturating_add(1);
+        for _ in 0..max_iters {
+            let mut any_changed = false;
+            let snapshot: Vec<(String, [u8; 32])> =
+                updated.terms.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            for (name, cur_h) in snapshot {
+                let mut src_pool = TermPool::new();
+                let Ok(src_tid) = self.get_term(&cur_h, &mut src_pool) else {
+                    continue;
+                };
+                let mut dst_pool = TermPool::new();
+                let (new_tid, changed) =
+                    rewrite_term_refs(&src_pool, src_tid, &rewrites, &mut dst_pool);
+                if changed {
+                    let new_h = self.put_term(&dst_pool, new_tid)?;
+                    if new_h != cur_h {
+                        updated.terms.insert(name.clone(), new_h);
+                        rewrites.insert(cur_h, new_h);
+                        changes.push((name, cur_h, new_h));
+                        any_changed = true;
+                    }
+                }
+            }
+            if !any_changed {
+                break;
+            }
+        }
+
+        Ok((updated, changes))
+    }
+
+    /// Persists an immutable content-addressed `Causal` commit node and returns its BLAKE3 hash.
+    pub fn put_causal(&mut self, causal: &Causal) -> Result<[u8; 32], LatticeStoreError> {
+        let wire = causal.to_bytes();
+        let hash = hash_canonical_blob(CAUSAL_MAGIC, &wire)?;
+        let mut tx = TxBuilder::new();
+        let tmp = -1;
+        tx.push_assert(
+            EntityArg::Temp(tmp),
+            ":causal/hash",
+            TxVal::Bin(hash.to_vec()),
+        );
+        tx.push_assert(EntityArg::Temp(tmp), ":causal/wire", TxVal::Bin(wire));
+        self.db.transact(tx)?;
+        Ok(hash)
+    }
+
+    pub fn get_causal(&self, hash: &[u8; 32]) -> Result<Causal, LatticeStoreError> {
+        let eid = self
+            .find_eid_by_bin_attr(":causal/hash", hash)?
+            .ok_or(LatticeStoreError::NotFound)?;
+        let a_wire = self
+            .db
+            .attr_id(":causal/wire")
+            .ok_or(LatticeStoreError::NotFound)?;
+        let entries = self.db.scan_eav(eid, Some(a_wire))?;
+        let ent = entries.first().ok_or(LatticeStoreError::NotFound)?;
+        let wire = self
+            .read_bin_val(ent.v)
+            .ok_or(LatticeStoreError::CorruptEntry)?;
+        if &hash_canonical_blob(CAUSAL_MAGIC, &wire)? != hash {
+            return Err(LatticeStoreError::CorruptEntry);
+        }
+        Causal::from_bytes(&wire)
+    }
+
+    /// Creates or updates a mutable branch pointer (`:branch/name -> :branch/head`).
+    pub fn set_branch_head(
+        &mut self,
+        branch: &str,
+        causal_hash: [u8; 32],
+    ) -> Result<(), LatticeStoreError> {
+        let mut tx = TxBuilder::new();
+        let tmp = -1;
+        tx.push_assert(
+            EntityArg::Temp(tmp),
+            ":branch/name",
+            TxVal::Str(branch.to_string()),
+        );
+        tx.push_assert(
+            EntityArg::Temp(tmp),
+            ":branch/head",
+            TxVal::Bin(causal_hash.to_vec()),
+        );
+        self.db.transact(tx)?;
+        Ok(())
+    }
+
+    /// Reads the current Causal head hash of `branch`, if it exists.
+    pub fn get_branch_head(&self, branch: &str) -> Result<Option<[u8; 32]>, LatticeStoreError> {
+        let Some(eid) = self.find_eid_by_str_attr(":branch/name", branch)? else {
+            return Ok(None);
+        };
+        let a_head = self
+            .db
+            .attr_id(":branch/head")
+            .ok_or(LatticeStoreError::NotFound)?;
+        for he in self.db.scan_eav(eid, Some(a_head))? {
+            if let Some(hb) = self.read_bin_val(he.v) {
+                if hb.len() == 32 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&hb);
+                    return Ok(Some(h));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Commits `ns` (and optional `patch`) onto `branch`, creating a new `Causal` whose
+    /// parent is the previous head of `branch` (if any), and advancing `branch`.
+    pub fn commit_namespace(
+        &mut self,
+        branch: &str,
+        ns: &Namespace,
+        patch: Option<&Patch>,
+        message: &str,
+    ) -> Result<[u8; 32], LatticeStoreError> {
+        let ns_hash = self.put_namespace(ns)?;
+        let patch_hash = match patch {
+            Some(p) => Some(self.put_patch(p)?),
+            None => None,
+        };
+        let parents = match self.get_branch_head(branch)? {
+            Some(prev) => vec![prev],
+            None => Vec::new(),
+        };
+        let causal = Causal {
+            ns_hash,
+            parents,
+            patch_hash,
+            message: message.to_string(),
+        };
+        let ch = self.put_causal(&causal)?;
+        self.set_branch_head(branch, ch)?;
+        Ok(ch)
+    }
+
+    /// Loads the `Namespace` at the head of `branch`.
+    pub fn get_branch_namespace(&self, branch: &str) -> Result<Option<Namespace>, LatticeStoreError> {
+        let Some(head) = self.get_branch_head(branch)? else {
+            return Ok(None);
+        };
+        let causal = self.get_causal(&head)?;
+        Ok(Some(self.get_namespace(&causal.ns_hash)?))
+    }
+
+    /// Traverses the Causal history of `branch` in BFS order up to `max_commits`.
+    pub fn branch_history(
+        &self,
+        branch: &str,
+        max_commits: usize,
+    ) -> Result<Vec<([u8; 32], Causal)>, LatticeStoreError> {
+        let Some(head) = self.get_branch_head(branch)? else {
+            return Ok(Vec::new());
+        };
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let mut out = Vec::new();
+        queue.push_back(head);
+        while let Some(ch) = queue.pop_front() {
+            if out.len() >= max_commits || !seen.insert(ch) {
+                continue;
+            }
+            let causal = self.get_causal(&ch)?;
+            for &p in &causal.parents {
+                if !seen.contains(&p) {
+                    queue.push_back(p);
+                }
+            }
+            out.push((ch, causal));
+        }
+        Ok(out)
+    }
+
+    /// Finds the nearest common ancestor (LCA) of two Causal hashes via BFS.
+    fn find_lca(
+        &self,
+        a: [u8; 32],
+        b: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, LatticeStoreError> {
+        let mut anc_a = BTreeSet::new();
+        let mut qa = VecDeque::new();
+        qa.push_back(a);
+        while let Some(cur) = qa.pop_front() {
+            if !anc_a.insert(cur) {
+                continue;
+            }
+            let c = self.get_causal(&cur)?;
+            for &p in &c.parents {
+                qa.push_back(p);
+            }
+        }
+
+        let mut seen_b = BTreeSet::new();
+        let mut qb = VecDeque::new();
+        qb.push_back(b);
+        while let Some(cur) = qb.pop_front() {
+            if anc_a.contains(&cur) {
+                return Ok(Some(cur));
+            }
+            if !seen_b.insert(cur) {
+                continue;
+            }
+            let c = self.get_causal(&cur)?;
+            for &p in &c.parents {
+                qb.push_back(p);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Performs a 3-way namespace merge of `source_branch` into `target_branch`.
+    ///
+    /// If there are zero conflicts, persists a 2-parent merge `Causal` and advances
+    /// `target_branch` to the new merge commit. If conflicts exist, returns them without
+    /// modifying `target_branch`.
+    pub fn merge_branch(
+        &mut self,
+        target_branch: &str,
+        source_branch: &str,
+        message: &str,
+    ) -> Result<MergeResult, LatticeStoreError> {
+        let ours_head = self
+            .get_branch_head(target_branch)?
+            .ok_or(LatticeStoreError::NotFound)?;
+        let theirs_head = self
+            .get_branch_head(source_branch)?
+            .ok_or(LatticeStoreError::NotFound)?;
+
+        let ours_ns = self.get_namespace(&self.get_causal(&ours_head)?.ns_hash)?;
+        let theirs_ns = self.get_namespace(&self.get_causal(&theirs_head)?.ns_hash)?;
+        let base_ns = match self.find_lca(ours_head, theirs_head)? {
+            Some(lca_h) => self.get_namespace(&self.get_causal(&lca_h)?.ns_hash)?,
+            None => Namespace::new(),
+        };
+
+        let mut conflicts = Vec::new();
+        let merged = Namespace {
+            terms: merge_name_maps(
+                "term",
+                &base_ns.terms,
+                &ours_ns.terms,
+                &theirs_ns.terms,
+                &mut conflicts,
+            ),
+            types: merge_name_maps(
+                "type",
+                &base_ns.types,
+                &ours_ns.types,
+                &theirs_ns.types,
+                &mut conflicts,
+            ),
+            proofs: merge_name_maps(
+                "proof",
+                &base_ns.proofs,
+                &ours_ns.proofs,
+                &theirs_ns.proofs,
+                &mut conflicts,
+            ),
+        };
+
+        if conflicts.is_empty() {
+            let ns_hash = self.put_namespace(&merged)?;
+            let causal = Causal {
+                ns_hash,
+                parents: vec![ours_head, theirs_head],
+                patch_hash: None,
+                message: message.to_string(),
+            };
+            let ch = self.put_causal(&causal)?;
+            self.set_branch_head(target_branch, ch)?;
+            Ok(MergeResult {
+                merged,
+                conflicts,
+                causal_hash: Some(ch),
+            })
+        } else {
+            Ok(MergeResult {
+                merged,
+                conflicts,
+                causal_hash: None,
+            })
+        }
+    }
+
+    /// Stores a compiled machine-code artifact (and optional proof bytes) keyed by
+    /// `(term_hash, target_arch, opt_level)` in the content-addressed artifact cache.
+    pub fn put_cached_artifact(
+        &mut self,
+        term_hash: &[u8; 32],
+        target_arch: &str,
+        opt_level: u8,
+        code: &[u8],
+        proof_bytes: Option<&[u8]>,
+    ) -> Result<[u8; 32], LatticeStoreError> {
+        let key = artifact_cache_key(term_hash, target_arch, opt_level)?;
+        let mut tx = TxBuilder::new();
+        let tmp = -1;
+        tx.push_assert(EntityArg::Temp(tmp), ":cache/key", TxVal::Bin(key.to_vec()));
+        tx.push_assert(
+            EntityArg::Temp(tmp),
+            ":cache/code",
+            TxVal::Bin(code.to_vec()),
+        );
+        if let Some(pb) = proof_bytes {
+            tx.push_assert(
+                EntityArg::Temp(tmp),
+                ":cache/proof",
+                TxVal::Bin(pb.to_vec()),
+            );
+        }
+        self.db.transact(tx)?;
+        Ok(key)
+    }
+
+    /// Looks up a cached compiled artifact for `(term_hash, target_arch, opt_level)`.
+    pub fn get_cached_artifact(
+        &self,
+        term_hash: &[u8; 32],
+        target_arch: &str,
+        opt_level: u8,
+    ) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, LatticeStoreError> {
+        let key = artifact_cache_key(term_hash, target_arch, opt_level)?;
+        let Some(eid) = self.find_eid_by_bin_attr(":cache/key", &key)? else {
+            return Ok(None);
+        };
+        let a_code = self
+            .db
+            .attr_id(":cache/code")
+            .ok_or(LatticeStoreError::NotFound)?;
+        let a_proof = self
+            .db
+            .attr_id(":cache/proof")
+            .ok_or(LatticeStoreError::NotFound)?;
+        let code = self
+            .db
+            .scan_eav(eid, Some(a_code))?
+            .into_iter()
+            .next()
+            .and_then(|e| self.read_bin_val(e.v))
+            .ok_or(LatticeStoreError::CorruptEntry)?;
+        let proof = self
+            .db
+            .scan_eav(eid, Some(a_proof))?
+            .into_iter()
+            .next()
+            .and_then(|e| self.read_bin_val(e.v));
+        Ok(Some((code, proof)))
+    }
+}
+

@@ -45,13 +45,13 @@ Every milestone must pass `cargo verus verify` (zero `assume`/`admit`), `cargo t
   - Removed duplicate dialect/op constants in `src/term.rs` and added Verus-verified big-step CBV 5-rule Triage Calculus (`src/tree_core.rs`: `Comb`, `spec_evaln_opt`, `lemma_eval_deterministic`, `run_tree`, `lemma_label_app`, `lemma_evaln_tagged_inv` / `lemma_evaln_tagged_fwd`).
   - Implemented and Verus-verified Ontology-driven typing (`src/ontology.rs`: `lemma_concrete_is_self_typed`, `lemma_bare_label_untyped`, `lemma_no_junk`, `lemma_app_sound`, `lemma_evaluation_preserves_typing`, `lemma_core_ontology_sound`, `lemma_pf_holds`, `lemma_unprovable_pf_uninhabited`, `tp_apply_core`, `check_pf_guard`).
   - Wired Verus-verified `verify_proof` as the native jet for `Pf[J]` (`mint_pf_witness`), added `VerifiedRuleBook` enforcing Axiom vs. Derived Theorem separation, and added universal jet certification (`verify_jet_universal`).
-- **L4d *(Next)* — Unison-Style VCS & `TermNode::Ref` on `slate`:**
-  - Add first-class `TermNode::Ref` and `TermNode::CycleRef` (SCC mutual-recursion hashing) to `TermPool` and `STRATA01` wire codecs.
-  - Replace flat mutable `:name/sym` with immutable **Namespaces** (encoding the active Ontology `O`), **Causals**, **Branches**, **Proof-Carrying Patches**, and artifact caching in `LatticeStore`.
-  - Switch `LatticeStore` lookups from full `scan_ave_attr` scans to indexed `slate` AVE / `LongKeyIndex` queries and expose VCS commands (`branch`, `commit`, `patch`, `deps`, `merge`).
+- **L4d *(Completed)* — Unison-Style VCS & `TermNode::Ref` on `slate`:**
+  - Added Verus-verified `TermNode::Ref { hash_idx }` and `TermNode::CycleRef { member_idx }` (plus `TermPool::hashes` and hash-value equality across pools) to `src/term.rs`, `STRATA01` wire codecs, `EGraph` + `slate` relational e-matching, `TermBundle` serialization, `collect_term_refs`/`rewrite_term_refs`, and Unison-style canonical SCC mutual-recursion hashing (`hash_scc_component`/`put_scc`).
+  - Built immutable **Namespaces**, **Causals**, **Branches**, **3-way branch merge** (`merge_branch` with LCA discovery and conflict reporting), **Proof-Carrying Patches** (`Patch`/`apply_patch` rejecting unproved edits when `require_verified_proof = true` and transitively auto-propagating `TermNode::Ref` rewrites), and `(term_hash, target_arch, opt_level)` compiled artifact caching in `LatticeStore`.
+  - Upgraded `LatticeStore` lookups (`find_term_eid`, `resolve_name`, `resolve_hash_prefix`, `query_proved_eq`, `get_reverse_deps`) to indexed `slate` `CollationKey16` `scan_ave_range` queries, tracked `:term/dep` edges on `put_term`, and wired `(ref name|#hash)`, `(branch)`, `(commit)`, and `(deps)` into `LatticeSession` (`tests/l4d_tests.rs`).
 
 ### Phase L5 — Multi-Architecture Compiler, Tiered Runtime & Self-Hosting
-- **L5a — RVSDG Middle-End, Tag Erasure & `wasm32` Backend:**
+- **L5a *(Next)* — RVSDG Middle-End, Tag Erasure & `wasm32` Backend:**
   - Implement `pe` (intensional partial evaluation, typed by `OptimiseL` with Futamura projections) and verified tag erasure (`tagged[f, n] -> f`).
   - Add `DIALECT_RVSDG` (`Gamma`, `Theta`, `Lambda`, `Apply`, linear `DIALECT_CAP` state tokens) optimized by `EGraph`, plus `DIALECT_WASM` lowering, thin `wasm32` emitter, and `(term_hash, wasm32)` caching in `slate` differentially tested against `run_tree`.
 - **L5b — Native Multi-Arch Backends (`aarch64`, `x86_64`, `riscv64`), Tiered Runtime & Self-Hosting:**

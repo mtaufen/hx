@@ -12,6 +12,10 @@ pub enum TermNode {
     ConstSym { sym: u32 },
     BVar { idx: u32 },
     Meta { id: u32 },
+    /// Content-addressed BLAKE3 hash reference into `TermPool::hashes[hash_idx]`.
+    Ref { hash_idx: u32 },
+    /// Intra-SCC mutual-recursion reference `(scc_hash, member_idx)` (Unison-style).
+    CycleRef { member_idx: u32 },
     Op {
         dialect: u32,
         op: u32,
@@ -25,10 +29,39 @@ pub enum TermNode {
 pub struct TermPool {
     pub nodes: Vec<TermNode>,
     pub args: Vec<u32>,
+    pub hashes: Vec<[u8; 32]>,
 }
 
-pub open spec fn spec_node_wf(nodes: Seq<TermNode>, args: Seq<u32>, idx: int) -> bool {
+/// Verified byte-for-byte equality on 32-byte BLAKE3 digests.
+pub fn hashes_eq(a: &[u8; 32], b: &[u8; 32]) -> (res: bool)
+    ensures
+        res == (a@ == b@),
+{
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            forall |j: int| 0 <= j < (i as int) ==> a@[j] == b@[j],
+        decreases 32 - i,
+    {
+        if a[i] != b[i] {
+            assert(a@[i as int] != b@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(a@ =~= b@);
+    true
+}
+
+pub open spec fn spec_node_wf(
+    nodes: Seq<TermNode>,
+    args: Seq<u32>,
+    hashes: Seq<[u8; 32]>,
+    idx: int,
+) -> bool {
     match nodes[idx] {
+        TermNode::Ref { hash_idx } => (hash_idx as int) < hashes.len(),
         TermNode::Op { args_start, args_len, .. } => {
             (args_start as int) + (args_len as int) <= args.len()
                 && (forall |k: int|
@@ -42,35 +75,47 @@ pub open spec fn spec_node_wf(nodes: Seq<TermNode>, args: Seq<u32>, idx: int) ->
 pub open spec fn spec_pool_wf(pool: &TermPool) -> bool {
     pool.nodes@.len() <= u32::MAX as int
         && pool.args@.len() <= u32::MAX as int
+        && pool.hashes@.len() <= u32::MAX as int
         && (forall |i: int| 0 <= i && i < pool.nodes@.len()
-            ==> #[trigger] spec_node_wf(pool.nodes@, pool.args@, i))
+            ==> #[trigger] spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, i))
 }
 
 pub fn check_pool_wf(pool: &TermPool) -> (res: bool)
     ensures
         res == spec_pool_wf(pool),
 {
-    if pool.nodes.len() > (u32::MAX as usize) || pool.args.len() > (u32::MAX as usize) {
+    if pool.nodes.len() > (u32::MAX as usize)
+        || pool.args.len() > (u32::MAX as usize)
+        || pool.hashes.len() > (u32::MAX as usize)
+    {
         return false;
     }
     let n = pool.nodes.len();
     let m = pool.args.len();
+    let h = pool.hashes.len();
     let mut i: usize = 0;
     while i < n
         invariant
             0 <= i <= n,
             n == pool.nodes@.len(),
             m == pool.args@.len(),
+            h == pool.hashes@.len(),
             forall |j: int| 0 <= j && j < (i as int)
-                ==> #[trigger] spec_node_wf(pool.nodes@, pool.args@, j),
+                ==> #[trigger] spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, j),
         decreases n - i,
     {
         match pool.nodes[i] {
+            TermNode::Ref { hash_idx } => {
+                if (hash_idx as usize) >= h {
+                    assert(!spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, i as int));
+                    return false;
+                }
+            }
             TermNode::Op { args_start, args_len, .. } => {
                 let s = args_start as usize;
                 let l = args_len as usize;
                 if s > m || l > m - s {
-                    assert(!spec_node_wf(pool.nodes@, pool.args@, i as int));
+                    assert(!spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, i as int));
                     return false;
                 }
                 let end = s + l;
@@ -85,6 +130,7 @@ pub fn check_pool_wf(pool: &TermPool) -> (res: bool)
                         0 <= i < n,
                         n == pool.nodes@.len(),
                         m == pool.args@.len(),
+                        h == pool.hashes@.len(),
                         match pool.nodes@[i as int] {
                             TermNode::Op { args_start: a_s, args_len: a_l, .. } =>
                                 a_s == args_start && a_l == args_len,
@@ -96,7 +142,7 @@ pub fn check_pool_wf(pool: &TermPool) -> (res: bool)
                 {
                     if (pool.args[k] as usize) >= i {
                         assert((args_start as int) <= (k as int) && (k as int) < (args_start as int) + (args_len as int));
-                        assert(!spec_node_wf(pool.nodes@, pool.args@, i as int));
+                        assert(!spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, i as int));
                         return false;
                     }
                     k += 1;
@@ -119,9 +165,9 @@ pub proof fn lemma_op_wf(pool: &TermPool, id: u32)
         spec_pool_wf(pool),
         (id as int) < pool.nodes@.len(),
     ensures
-        spec_node_wf(pool.nodes@, pool.args@, id as int),
+        spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, id as int),
 {
-    assert(spec_node_wf(pool.nodes@, pool.args@, id as int));
+    assert(spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, id as int));
 }
 
 pub proof fn lemma_op_child_lt(pool: &TermPool, id: u32, start: u32, len: u32, k: int)
@@ -195,6 +241,14 @@ pub open spec fn spec_terms_struct_eq(
             (TermNode::ConstSym { sym: s1 }, TermNode::ConstSym { sym: s2 }) => s1 == s2,
             (TermNode::BVar { idx: i1 }, TermNode::BVar { idx: i2 }) => i1 == i2,
             (TermNode::Meta { id: m1 }, TermNode::Meta { id: m2 }) => m1 == m2,
+            (TermNode::Ref { hash_idx: h1 }, TermNode::Ref { hash_idx: h2 }) => {
+                (h1 as int) < p1.hashes@.len()
+                    && (h2 as int) < p2.hashes@.len()
+                    && p1.hashes@[h1 as int]@ == p2.hashes@[h2 as int]@
+            }
+            (TermNode::CycleRef { member_idx: c1 }, TermNode::CycleRef { member_idx: c2 }) => {
+                c1 == c2
+            }
             (
                 TermNode::Op { dialect: d1, op: o1, bind_mask: b1, args_start: s1, args_len: l1 },
                 TermNode::Op { dialect: d2, op: o2, bind_mask: b2, args_start: s2, args_len: l2 },
@@ -231,6 +285,12 @@ pub fn terms_struct_eq(p1: &TermPool, id1: u32, p2: &TermPool, id2: u32) -> (res
         (TermNode::ConstSym { sym: s1 }, TermNode::ConstSym { sym: s2 }) => s1 == s2,
         (TermNode::BVar { idx: i1 }, TermNode::BVar { idx: i2 }) => i1 == i2,
         (TermNode::Meta { id: m1 }, TermNode::Meta { id: m2 }) => m1 == m2,
+        (TermNode::Ref { hash_idx: h1 }, TermNode::Ref { hash_idx: h2 }) => {
+            assert(spec_node_wf(p1.nodes@, p1.args@, p1.hashes@, id1 as int));
+            assert(spec_node_wf(p2.nodes@, p2.args@, p2.hashes@, id2 as int));
+            hashes_eq(&p1.hashes[h1 as usize], &p2.hashes[h2 as usize])
+        }
+        (TermNode::CycleRef { member_idx: c1 }, TermNode::CycleRef { member_idx: c2 }) => c1 == c2,
         (
             TermNode::Op { dialect: d1, op: o1, bind_mask: b1, args_start: s1, args_len: l1 },
             TermNode::Op { dialect: d2, op: o2, bind_mask: b2, args_start: s2, args_len: l2 },
@@ -369,6 +429,23 @@ pub open spec fn spec_matches_inst(
         false
     } else {
         match pats.nodes@[pat_id as int] {
+            TermNode::Op { dialect: pd, op: po, bind_mask: pb, args_start: ps, args_len: pl } => {
+                match terms.nodes@[term_id as int] {
+                    TermNode::Op { dialect: td, op: to, bind_mask: tb, args_start: ts, args_len: tl } => {
+                        pd == td && po == to && pb == tb && pl == tl
+                            && (forall |k: int| 0 <= k && k < (pl as int) ==>
+                                (spec_arg(pats, ps, k) as int) < (pat_id as int)
+                                && spec_matches_inst(
+                                    pats,
+                                    #[trigger] spec_arg(pats, ps, k),
+                                    terms,
+                                    spec_arg(terms, ts, k),
+                                    env,
+                                ))
+                    }
+                    _ => false,
+                }
+            }
             TermNode::Meta { id: m } => {
                 match spec_lookup_env(env, m) {
                     Some(bound_id) => spec_terms_struct_eq(terms, bound_id, terms, term_id),
@@ -393,20 +470,19 @@ pub open spec fn spec_matches_inst(
                     _ => false,
                 }
             }
-            TermNode::Op { dialect: pd, op: po, bind_mask: pb, args_start: ps, args_len: pl } => {
+            TermNode::Ref { hash_idx: ph } => {
                 match terms.nodes@[term_id as int] {
-                    TermNode::Op { dialect: td, op: to, bind_mask: tb, args_start: ts, args_len: tl } => {
-                        pd == td && po == to && pb == tb && pl == tl
-                            && (forall |k: int| 0 <= k && k < (pl as int) ==>
-                                (spec_arg(pats, ps, k) as int) < (pat_id as int)
-                                && spec_matches_inst(
-                                    pats,
-                                    #[trigger] spec_arg(pats, ps, k),
-                                    terms,
-                                    spec_arg(terms, ts, k),
-                                    env,
-                                ))
+                    TermNode::Ref { hash_idx: th } => {
+                        (ph as int) < pats.hashes@.len()
+                            && (th as int) < terms.hashes@.len()
+                            && pats.hashes@[ph as int]@ == terms.hashes@[th as int]@
                     }
+                    _ => false,
+                }
+            }
+            TermNode::CycleRef { member_idx: pc } => {
+                match terms.nodes@[term_id as int] {
+                    TermNode::CycleRef { member_idx: tc } => pc == tc,
                     _ => false,
                 }
             }
@@ -455,6 +531,18 @@ pub fn matches_inst(
         },
         TermNode::BVar { idx: pi } => match tn {
             TermNode::BVar { idx: ti } => pi == ti,
+            _ => false,
+        },
+        TermNode::Ref { hash_idx: ph } => match tn {
+            TermNode::Ref { hash_idx: th } => {
+                assert(spec_node_wf(pats.nodes@, pats.args@, pats.hashes@, pat_id as int));
+                assert(spec_node_wf(terms.nodes@, terms.args@, terms.hashes@, term_id as int));
+                hashes_eq(&pats.hashes[ph as usize], &terms.hashes[th as usize])
+            }
+            _ => false,
+        },
+        TermNode::CycleRef { member_idx: pc } => match tn {
+            TermNode::CycleRef { member_idx: tc } => pc == tc,
             _ => false,
         },
         TermNode::Op { dialect: pd, op: po, bind_mask: pb, args_start: ps, args_len: pl } => {
@@ -544,28 +632,6 @@ pub open spec fn spec_is_shifted(
         false
     } else {
         match pool.nodes@[src_id as int] {
-            TermNode::ConstI64 { val: v1 } => match pool.nodes@[out_id as int] {
-                TermNode::ConstI64 { val: v2 } => v1 == v2,
-                _ => false,
-            },
-            TermNode::ConstSym { sym: s1 } => match pool.nodes@[out_id as int] {
-                TermNode::ConstSym { sym: s2 } => s1 == s2,
-                _ => false,
-            },
-            TermNode::Meta { id: m1 } => match pool.nodes@[out_id as int] {
-                TermNode::Meta { id: m2 } => m1 == m2,
-                _ => false,
-            },
-            TermNode::BVar { idx: i1 } => match pool.nodes@[out_id as int] {
-                TermNode::BVar { idx: i2 } => {
-                    if i1 < cutoff {
-                        i2 == i1
-                    } else {
-                        (i1 as int) + (delta as int) <= u32::MAX as int && i2 == i1 + delta
-                    }
-                }
-                _ => false,
-            },
             TermNode::Op { dialect: d1, op: o1, bind_mask: b1, args_start: s1, args_len: l1 } => {
                 match pool.nodes@[out_id as int] {
                     TermNode::Op { dialect: d2, op: o2, bind_mask: b2, args_start: s2, args_len: l2 } => {
@@ -585,6 +651,40 @@ pub open spec fn spec_is_shifted(
                     _ => false,
                 }
             }
+            TermNode::ConstI64 { val: v1 } => match pool.nodes@[out_id as int] {
+                TermNode::ConstI64 { val: v2 } => v1 == v2,
+                _ => false,
+            },
+            TermNode::ConstSym { sym: s1 } => match pool.nodes@[out_id as int] {
+                TermNode::ConstSym { sym: s2 } => s1 == s2,
+                _ => false,
+            },
+            TermNode::Meta { id: m1 } => match pool.nodes@[out_id as int] {
+                TermNode::Meta { id: m2 } => m1 == m2,
+                _ => false,
+            },
+            TermNode::Ref { hash_idx: h1 } => match pool.nodes@[out_id as int] {
+                TermNode::Ref { hash_idx: h2 } => {
+                    (h1 as int) < pool.hashes@.len()
+                        && (h2 as int) < pool.hashes@.len()
+                        && pool.hashes@[h1 as int]@ == pool.hashes@[h2 as int]@
+                }
+                _ => false,
+            },
+            TermNode::CycleRef { member_idx: c1 } => match pool.nodes@[out_id as int] {
+                TermNode::CycleRef { member_idx: c2 } => c1 == c2,
+                _ => false,
+            },
+            TermNode::BVar { idx: i1 } => match pool.nodes@[out_id as int] {
+                TermNode::BVar { idx: i2 } => {
+                    if i1 < cutoff {
+                        i2 == i1
+                    } else {
+                        (i1 as int) + (delta as int) <= u32::MAX as int && i2 == i1 + delta
+                    }
+                }
+                _ => false,
+            },
         }
     }
 }
@@ -679,6 +779,18 @@ pub fn is_shifted(
             TermNode::Meta { id: m2 } => m1 == m2,
             _ => false,
         },
+        TermNode::Ref { hash_idx: h1 } => match n2 {
+            TermNode::Ref { hash_idx: h2 } => {
+                assert(spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, src_id as int));
+                assert(spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, out_id as int));
+                hashes_eq(&pool.hashes[h1 as usize], &pool.hashes[h2 as usize])
+            }
+            _ => false,
+        },
+        TermNode::CycleRef { member_idx: c1 } => match n2 {
+            TermNode::CycleRef { member_idx: c2 } => c1 == c2,
+            _ => false,
+        },
         TermNode::BVar { idx: i1 } => match n2 {
             TermNode::BVar { idx: i2 } => {
                 if i1 < cutoff {
@@ -764,16 +876,19 @@ pub fn is_shifted(
                         }
                         if !is_shifted(pool, c1, delta, next_cut, c2) {
                             proof {
-                                assert(spec_arg(pool, s1, k as int) == c1);
-                                assert(spec_arg(pool, s2, k as int) == c2);
-                                assert(!spec_is_shifted(
-                                    pool,
-                                    spec_arg(pool, s1, k as int),
-                                    delta,
-                                    spec_next_depth(b1, k as int, cutoff),
-                                    spec_arg(pool, s2, k as int),
-                                ));
-                                assert(!spec_is_shifted(pool, src_id, delta, cutoff, out_id));
+                                assert(!spec_is_shifted(pool, src_id, delta, cutoff, out_id)) by {
+                                    reveal_with_fuel(spec_is_shifted, 2);
+                                    assert(spec_arg(pool, s1, k as int) == c1);
+                                    assert(spec_arg(pool, s2, k as int) == c2);
+                                    assert(0 <= (k as int) && (k as int) < (l1 as int));
+                                    assert(!spec_is_shifted(
+                                        pool,
+                                        spec_arg(pool, s1, k as int),
+                                        delta,
+                                        spec_next_depth(b1, k as int, cutoff),
+                                        spec_arg(pool, s2, k as int),
+                                    ));
+                                };
                             }
                             return false;
                         }
@@ -854,6 +969,18 @@ pub open spec fn spec_is_subst_bvar(
             },
             TermNode::Meta { id: m1 } => match pool.nodes@[out_id as int] {
                 TermNode::Meta { id: m2 } => m1 == m2,
+                _ => false,
+            },
+            TermNode::Ref { hash_idx: h1 } => match pool.nodes@[out_id as int] {
+                TermNode::Ref { hash_idx: h2 } => {
+                    (h1 as int) < pool.hashes@.len()
+                        && (h2 as int) < pool.hashes@.len()
+                        && pool.hashes@[h1 as int]@ == pool.hashes@[h2 as int]@
+                }
+                _ => false,
+            },
+            TermNode::CycleRef { member_idx: c1 } => match pool.nodes@[out_id as int] {
+                TermNode::CycleRef { member_idx: c2 } => c1 == c2,
                 _ => false,
             },
             TermNode::Op { dialect: d1, op: o1, bind_mask: b1, args_start: s1, args_len: l1 } => {
@@ -986,6 +1113,18 @@ pub fn is_subst_bvar(
             TermNode::Meta { id: m2 } => m1 == m2,
             _ => false,
         },
+        TermNode::Ref { hash_idx: h1 } => match on {
+            TermNode::Ref { hash_idx: h2 } => {
+                assert(spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, body_id as int));
+                assert(spec_node_wf(pool.nodes@, pool.args@, pool.hashes@, out_id as int));
+                hashes_eq(&pool.hashes[h1 as usize], &pool.hashes[h2 as usize])
+            }
+            _ => false,
+        },
+        TermNode::CycleRef { member_idx: c1 } => match on {
+            TermNode::CycleRef { member_idx: c2 } => c1 == c2,
+            _ => false,
+        },
         TermNode::Op { dialect: d1, op: o1, bind_mask: b1, args_start: s1, args_len: l1 } => {
             match on {
                 TermNode::Op { dialect: d2, op: o2, bind_mask: b2, args_start: s2, args_len: l2 } => {
@@ -1108,16 +1247,22 @@ impl TermPool {
         ensures
             spec_pool_wf(&p),
             p.nodes@.len() == 0,
+            p.hashes@.len() == 0,
     {
-        TermPool { nodes: Vec::new(), args: Vec::new() }
+        TermPool { nodes: Vec::new(), args: Vec::new(), hashes: Vec::new() }
     }
 
     pub fn push_leaf(&mut self, node: TermNode) -> (res: Option<u32>)
         requires
             spec_pool_wf(old(self)),
             !(node matches TermNode::Op { .. }),
+            match node {
+                TermNode::Ref { hash_idx } => (hash_idx as int) < old(self).hashes@.len(),
+                _ => true,
+            },
         ensures
             spec_pool_wf(final(self)),
+            final(self).hashes@ == old(self).hashes@,
             match res {
                 Some(id) => (id as int) < final(self).nodes@.len()
                     && final(self).nodes@.len() == old(self).nodes@.len() + 1
@@ -1136,9 +1281,52 @@ impl TermPool {
         self.nodes.push(node);
         proof {
             assert forall |idx: int| 0 <= idx && idx < self.nodes@.len()
-                implies #[trigger] spec_node_wf(self.nodes@, self.args@, idx) by {
+                implies #[trigger] spec_node_wf(self.nodes@, self.args@, self.hashes@, idx) by {
                 if idx < (id as int) {
-                    assert(spec_node_wf(old(self).nodes@, old(self).args@, idx));
+                    assert(spec_node_wf(old(self).nodes@, old(self).args@, old(self).hashes@, idx));
+                }
+            };
+        }
+        Some(id)
+    }
+
+    /// Appends a content-addressed 32-byte BLAKE3 hash reference `TermNode::Ref`.
+    pub fn push_ref(&mut self, hash: [u8; 32]) -> (res: Option<u32>)
+        requires
+            spec_pool_wf(old(self)),
+        ensures
+            spec_pool_wf(final(self)),
+            match res {
+                Some(id) => (id as int) < final(self).nodes@.len()
+                    && final(self).nodes@.len() == old(self).nodes@.len() + 1
+                    && (id as int) == old(self).nodes@.len()
+                    && final(self).hashes@.len() == old(self).hashes@.len() + 1
+                    && final(self).nodes@[id as int] == (TermNode::Ref {
+                        hash_idx: old(self).hashes@.len() as u32,
+                    })
+                    && final(self).hashes@[old(self).hashes@.len() as int] == hash
+                    && final(self).args@ == old(self).args@
+                    && (forall |i: int| 0 <= i && i < old(self).nodes@.len()
+                        ==> final(self).nodes@[i] == old(self).nodes@[i])
+                    && (forall |h: int| 0 <= h && h < old(self).hashes@.len()
+                        ==> final(self).hashes@[h] == old(self).hashes@[h]),
+                None => final(self).nodes@ == old(self).nodes@
+                    && final(self).args@ == old(self).args@
+                    && final(self).hashes@ == old(self).hashes@,
+            },
+    {
+        if self.nodes.len() >= u32::MAX as usize || self.hashes.len() >= u32::MAX as usize {
+            return None;
+        }
+        let hash_idx = self.hashes.len() as u32;
+        self.hashes.push(hash);
+        let id = self.nodes.len() as u32;
+        self.nodes.push(TermNode::Ref { hash_idx });
+        proof {
+            assert forall |idx: int| 0 <= idx && idx < self.nodes@.len()
+                implies #[trigger] spec_node_wf(self.nodes@, self.args@, self.hashes@, idx) by {
+                if idx < (id as int) {
+                    assert(spec_node_wf(old(self).nodes@, old(self).args@, old(self).hashes@, idx));
                 }
             };
         }
@@ -1158,6 +1346,7 @@ impl TermPool {
                 ==> (children@[k] as int) < old(self).nodes@.len(),
         ensures
             spec_pool_wf(final(self)),
+            final(self).hashes@ == old(self).hashes@,
             match res {
                 Some(id) => (id as int) < final(self).nodes@.len()
                     && final(self).nodes@.len() == old(self).nodes@.len() + 1
@@ -1193,6 +1382,7 @@ impl TermPool {
                 0 <= i <= children@.len(),
                 (args_start as int) == old(self).args@.len(),
                 self.nodes@ == old(self).nodes@,
+                self.hashes@ == old(self).hashes@,
                 self.args@.len() == (args_start as int) + i,
                 forall |j: int| 0 <= j && j < (args_start as int)
                     ==> self.args@[j] == old(self).args@[j],
@@ -1212,10 +1402,10 @@ impl TermPool {
             args_len,
         });
         assert forall |idx: int| 0 <= idx && idx < self.nodes@.len()
-            implies #[trigger] spec_node_wf(self.nodes@, self.args@, idx) by {
+            implies #[trigger] spec_node_wf(self.nodes@, self.args@, self.hashes@, idx) by {
             if idx < (id as int) {
                 assert(self.nodes@[idx] == old(self).nodes@[idx]);
-                assert(spec_node_wf(old(self).nodes@, old(self).args@, idx));
+                assert(spec_node_wf(old(self).nodes@, old(self).args@, old(self).hashes@, idx));
             } else {
                 assert forall |k: int|
                     (args_start as int) <= k && k < (args_start as int) + (args_len as int)
@@ -1237,6 +1427,7 @@ impl TermPool {
             spec_pool_wf(final(self)),
             final(self).nodes@.len() >= old(self).nodes@.len(),
             final(self).args@.len() >= old(self).args@.len(),
+            final(self).hashes@ == old(self).hashes@,
             forall |i: int| 0 <= i && i < old(self).nodes@.len() ==> final(self).nodes@[i] == old(self).nodes@[i],
             forall |j: int| 0 <= j && j < old(self).args@.len() ==> final(self).args@[j] == old(self).args@[j],
             match res {
@@ -1253,7 +1444,12 @@ impl TermPool {
         }
         let node = self.nodes[src_id as usize];
         match node {
-            TermNode::ConstI64 { .. } | TermNode::ConstSym { .. } | TermNode::Meta { .. } => {
+            TermNode::ConstI64 { .. }
+            | TermNode::ConstSym { .. }
+            | TermNode::Meta { .. }
+            | TermNode::Ref { .. }
+            | TermNode::CycleRef { .. } => {
+                assert(spec_node_wf(self.nodes@, self.args@, self.hashes@, src_id as int));
                 self.push_leaf(node)
             }
             TermNode::BVar { idx } => {
@@ -1280,6 +1476,7 @@ impl TermPool {
                         0 <= k <= args_len,
                         spec_pool_wf(self),
                         spec_pool_extends(old(self), self),
+                        self.hashes@ == old(self).hashes@,
                         (src_id as int) < old(self).nodes@.len(),
                         old(self).nodes@[src_id as int] == (TermNode::Op {
                             dialect,
@@ -1461,7 +1658,12 @@ impl TermPool {
     {
         let bn = self.nodes[body_id as usize];
         match bn {
-            TermNode::ConstI64 { .. } | TermNode::ConstSym { .. } | TermNode::Meta { .. } => {
+            TermNode::ConstI64 { .. }
+            | TermNode::ConstSym { .. }
+            | TermNode::Meta { .. }
+            | TermNode::Ref { .. }
+            | TermNode::CycleRef { .. } => {
+                assert(spec_node_wf(self.nodes@, self.args@, self.hashes@, body_id as int));
                 self.push_leaf(bn)
             }
             TermNode::BVar { idx } => {
@@ -1651,8 +1853,10 @@ pub open spec fn spec_pool_extends(p_old: &TermPool, p_new: &TermPool) -> bool {
     spec_pool_wf(p_old) && spec_pool_wf(p_new)
         && p_old.nodes@.len() <= p_new.nodes@.len()
         && p_old.args@.len() <= p_new.args@.len()
+        && p_old.hashes@.len() <= p_new.hashes@.len()
         && (forall |i: int| 0 <= i && i < p_old.nodes@.len() ==> p_new.nodes@[i] == p_old.nodes@[i])
         && (forall |j: int| 0 <= j && j < p_old.args@.len() ==> p_new.args@[j] == p_old.args@[j])
+        && (forall |h: int| 0 <= h && h < p_old.hashes@.len() ==> p_new.hashes@[h] == p_old.hashes@[h])
 }
 
 pub proof fn lemma_is_shifted_extend(
@@ -1735,6 +1939,8 @@ pub proof fn lemma_is_shifted_extend(
             }
         }
         _ => {
+            assert(spec_node_wf(p_old.nodes@, p_old.args@, p_old.hashes@, src_id as int));
+            assert(spec_node_wf(p_old.nodes@, p_old.args@, p_old.hashes@, out_id as int));
             assert(spec_is_shifted(p_new, src_id, delta, cutoff, out_id)
                 == spec_is_shifted(p_old, src_id, delta, cutoff, out_id));
         }
@@ -1846,6 +2052,8 @@ pub proof fn lemma_is_subst_bvar_extend(
             }
         }
         _ => {
+            assert(spec_node_wf(p_old.nodes@, p_old.args@, p_old.hashes@, body_id as int));
+            assert(spec_node_wf(p_old.nodes@, p_old.args@, p_old.hashes@, out_id as int));
             assert(spec_is_subst_bvar(p_new, body_id, arg_id, depth, out_id)
                 == spec_is_subst_bvar(p_old, body_id, arg_id, depth, out_id));
         }

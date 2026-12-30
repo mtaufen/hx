@@ -21,6 +21,8 @@ enum InternKey {
     ConstSym(u32),
     BVar(u32),
     Meta(u32),
+    Ref([u8; 32]),
+    CycleRef(u32),
     Op {
         dialect: u32,
         op: u32,
@@ -83,6 +85,22 @@ impl TermBuilder {
 
     pub fn meta(&mut self, id: u32) -> u32 {
         self.intern_leaf(InternKey::Meta(id), TermNode::Meta { id })
+    }
+
+    /// Interns a content-addressed `TermNode::Ref` pointing to a 32-byte BLAKE3 digest.
+    pub fn hash_ref(&mut self, hash: [u8; 32]) -> u32 {
+        let key = InternKey::Ref(hash);
+        if let Some(&id) = self.intern.get(&key) {
+            return id;
+        }
+        let id = self.pool.push_ref(hash).expect("TermPool ref capacity exceeded");
+        self.intern.insert(key, id);
+        id
+    }
+
+    /// Interns a mutual-recursion cycle reference (`TermNode::CycleRef`) within an SCC.
+    pub fn cycle_ref(&mut self, member_idx: u32) -> u32 {
+        self.intern_leaf(InternKey::CycleRef(member_idx), TermNode::CycleRef { member_idx })
     }
 
     pub fn op(&mut self, dialect: u32, op: u32, bind_mask: u32, children: &[u32]) -> u32 {
@@ -1153,6 +1171,26 @@ fn encode_term_rec(
                 .record_new(&[(b"k", k), (b"v", v)])
                 .ok_or(StrataCodecError::StrataAllocFailed)?
         }
+        TermNode::Ref { hash_idx } => {
+            let h_bytes = pool
+                .hashes
+                .get(hash_idx as usize)
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            let k = store.int(5).ok_or(StrataCodecError::StrataAllocFailed)?;
+            let h = store.bin(h_bytes).ok_or(StrataCodecError::StrataAllocFailed)?;
+            store
+                .record_new(&[(b"k", k), (b"h", h)])
+                .ok_or(StrataCodecError::StrataAllocFailed)?
+        }
+        TermNode::CycleRef { member_idx } => {
+            let k = store.int(6).ok_or(StrataCodecError::StrataAllocFailed)?;
+            let v = store
+                .int(member_idx as i64)
+                .ok_or(StrataCodecError::StrataAllocFailed)?;
+            store
+                .record_new(&[(b"k", k), (b"v", v)])
+                .ok_or(StrataCodecError::StrataAllocFailed)?
+        }
         TermNode::Op {
             dialect,
             op,
@@ -1313,8 +1351,185 @@ fn decode_term_rec(
                 .push_op(d, o, b, &children)
                 .ok_or(StrataCodecError::StrataAllocFailed)
         }
+        5 => {
+            let h_ref = store
+                .record_get(r, b"h")
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            let bytes = store
+                .read_bytes(h_ref)
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            if bytes.len() != 32 {
+                return Err(StrataCodecError::MalformedRecord);
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&bytes);
+            out_pool
+                .push_ref(hash)
+                .ok_or(StrataCodecError::StrataAllocFailed)
+        }
+        6 => {
+            let v = store
+                .read_i64(
+                    store
+                        .record_get(r, b"v")
+                        .ok_or(StrataCodecError::MalformedRecord)?,
+                )
+                .ok_or(StrataCodecError::MalformedRecord)?;
+            let member_idx = u32::try_from(v).map_err(|_| StrataCodecError::MalformedRecord)?;
+            out_pool
+                .push_leaf(TermNode::CycleRef { member_idx })
+                .ok_or(StrataCodecError::StrataAllocFailed)
+        }
         _ => Err(StrataCodecError::MalformedRecord),
     }
+}
+
+/// Collects all unique 32-byte content digests referenced via `TermNode::Ref`
+/// anywhere within the DAG rooted at `pool[id]`, returned in canonical sorted order.
+pub fn collect_term_refs(pool: &TermPool, id: u32) -> Vec<[u8; 32]> {
+    let mut visited = std::collections::HashSet::new();
+    let mut refs = std::collections::BTreeSet::new();
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(&node) = pool.nodes.get(cur as usize) {
+            match node {
+                TermNode::Ref { hash_idx } => {
+                    if let Some(&h) = pool.hashes.get(hash_idx as usize) {
+                        refs.insert(h);
+                    }
+                }
+                TermNode::Op {
+                    args_start,
+                    args_len,
+                    ..
+                } => {
+                    for k in 0..(args_len as usize) {
+                        if let Some(&cid) = pool.args.get((args_start as usize) + k) {
+                            stack.push(cid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    refs.into_iter().collect()
+}
+
+/// Copies `pool[id]` into `out_pool`, replacing any `TermNode::Ref(old_hash)` present
+/// in `rewrites` with `TermNode::Ref(new_hash)`. Returns `(new_root_id, changed)`.
+pub fn rewrite_term_refs(
+    pool: &TermPool,
+    id: u32,
+    rewrites: &std::collections::BTreeMap<[u8; 32], [u8; 32]>,
+    out_pool: &mut TermPool,
+) -> (u32, bool) {
+    fn rec(
+        pool: &TermPool,
+        id: u32,
+        rewrites: &std::collections::BTreeMap<[u8; 32], [u8; 32]>,
+        out_pool: &mut TermPool,
+        memo: &mut HashMap<u32, (u32, bool)>,
+    ) -> (u32, bool) {
+        if let Some(&res) = memo.get(&id) {
+            return res;
+        }
+        let res = match pool.nodes[id as usize] {
+            TermNode::ConstI64 { val } => (out_pool.push_leaf(TermNode::ConstI64 { val }).unwrap(), false),
+            TermNode::ConstSym { sym } => (out_pool.push_leaf(TermNode::ConstSym { sym }).unwrap(), false),
+            TermNode::BVar { idx } => (out_pool.push_leaf(TermNode::BVar { idx }).unwrap(), false),
+            TermNode::Meta { id: mid } => (out_pool.push_leaf(TermNode::Meta { id: mid }).unwrap(), false),
+            TermNode::CycleRef { member_idx } => (
+                out_pool.push_leaf(TermNode::CycleRef { member_idx }).unwrap(),
+                false,
+            ),
+            TermNode::Ref { hash_idx } => {
+                let h = pool.hashes[hash_idx as usize];
+                if let Some(&new_h) = rewrites.get(&h) {
+                    (out_pool.push_ref(new_h).unwrap(), new_h != h)
+                } else {
+                    (out_pool.push_ref(h).unwrap(), false)
+                }
+            }
+            TermNode::Op {
+                dialect,
+                op,
+                bind_mask,
+                args_start,
+                args_len,
+            } => {
+                let mut children = Vec::with_capacity(args_len as usize);
+                let mut changed = false;
+                for k in 0..(args_len as usize) {
+                    let cid = pool.args[(args_start as usize) + k];
+                    let (new_cid, c_changed) = rec(pool, cid, rewrites, out_pool, memo);
+                    children.push(new_cid);
+                    changed |= c_changed;
+                }
+                (
+                    out_pool.push_op(dialect, op, bind_mask, &children).unwrap(),
+                    changed,
+                )
+            }
+        };
+        memo.insert(id, res);
+        res
+    }
+    let mut memo = HashMap::new();
+    rec(pool, id, rewrites, out_pool, &mut memo)
+}
+
+/// Unison-style canonical Strongly Connected Component (SCC) hashing for mutually recursive
+/// definitions whose internal self-calls are encoded as `TermNode::CycleRef { member_idx }`.
+///
+/// Computes:
+/// - `scc_hash`: canonical STRATA BLAKE3 Merkle hash of the ordered SCC member tuple.
+/// - `member_hashes[i]`: canonical STRATA BLAKE3 Merkle hash of `{ scc: scc_hash, i }` for each
+///   member `i in 0..member_ids.len()`.
+pub fn hash_scc_component(
+    pool: &TermPool,
+    member_ids: &[u32],
+) -> Result<(Digest32, Vec<Digest32>), StrataCodecError> {
+    if member_ids.is_empty() {
+        return Err(StrataCodecError::MalformedRecord);
+    }
+    let mut store = StrataStore::new();
+    let mut encoded = Vec::with_capacity(member_ids.len());
+    for &mid in member_ids {
+        encoded.push(encode_term_strata(pool, mid, &mut store)?);
+    }
+    let vec_ref = store
+        .vec_from_slice(&encoded)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let scc_tag = store.int(7).ok_or(StrataCodecError::StrataAllocFailed)?;
+    let scc_rec = store
+        .record_new(&[(b"k", scc_tag), (b"m", vec_ref)])
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+    let scc_hash = store
+        .merkle_hash(scc_rec)
+        .ok_or(StrataCodecError::StrataAllocFailed)?;
+
+    let mut member_hashes = Vec::with_capacity(member_ids.len());
+    for i in 0..member_ids.len() {
+        let mut mstore = StrataStore::new();
+        let h_ref = mstore
+            .bin(&scc_hash)
+            .ok_or(StrataCodecError::StrataAllocFailed)?;
+        let idx_ref = mstore
+            .int(i as i64)
+            .ok_or(StrataCodecError::StrataAllocFailed)?;
+        let m_rec = mstore
+            .record_new(&[(b"scc", h_ref), (b"i", idx_ref)])
+            .ok_or(StrataCodecError::StrataAllocFailed)?;
+        let mh = mstore
+            .merkle_hash(m_rec)
+            .ok_or(StrataCodecError::StrataAllocFailed)?;
+        member_hashes.push(mh);
+    }
+    Ok((scc_hash, member_hashes))
 }
 
 pub fn hash_term_blake3(pool: &TermPool, id: u32) -> Result<Digest32, StrataCodecError> {
@@ -1653,6 +1868,10 @@ impl VerifiedRuleBook {
                 TermNode::ConstSym { sym } => dst.push_leaf(TermNode::ConstSym { sym }).unwrap(),
                 TermNode::BVar { idx } => dst.push_leaf(TermNode::BVar { idx }).unwrap(),
                 TermNode::Meta { id } => dst.push_leaf(TermNode::Meta { id }).unwrap(),
+                TermNode::Ref { hash_idx } => dst.push_ref(src.hashes[hash_idx as usize]).unwrap(),
+                TermNode::CycleRef { member_idx } => {
+                    dst.push_leaf(TermNode::CycleRef { member_idx }).unwrap()
+                }
                 TermNode::Op {
                     dialect,
                     op,

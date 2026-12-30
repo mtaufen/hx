@@ -11,7 +11,7 @@ use crate::proof::{
     OP_CORE_LAM, OP_CORE_LET, OP_CORE_PAIR, OP_CORE_SND, OP_TREE_APP, OP_TREE_LEAF, OP_TRIAGE_APP,
     OP_TRIAGE_LEAF,
 };
-use crate::store::{LatticeStore, LatticeStoreError};
+use crate::store::{LatticeStore, LatticeStoreError, Namespace};
 use crate::term::{TermNode, TermPool};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +213,17 @@ pub enum EvalOutput {
         term_id: u32,
         hash: [u8; 32],
     },
+    Branch {
+        name: String,
+    },
+    Commit {
+        branch: String,
+        causal_hash: [u8; 32],
+    },
+    Deps {
+        name: String,
+        deps: Vec<[u8; 32]>,
+    },
 }
 
 /// Interactive/batch LATTICE session combining hygienic macros, S-expression elaboration,
@@ -222,6 +233,8 @@ pub struct LatticeSession {
     pub pool: TermPool,
     pub rules: RuleBook,
     pub macros: HashMap<String, MacroDef>,
+    pub current_branch: String,
+    pub current_ns: Namespace,
     next_scope: u64,
 }
 
@@ -235,6 +248,8 @@ impl LatticeSession {
                 rules: Vec::new(),
             },
             macros: HashMap::new(),
+            current_branch: "main".to_string(),
+            current_ns: Namespace::new(),
             next_scope: 1,
         })
     }
@@ -706,6 +721,42 @@ impl LatticeSession {
                             }
                             return Ok(cur);
                         }
+                        "ref" => {
+                            if items.len() != 2 {
+                                return Err(SyntaxError::Elaborate(
+                                    "expected (ref name) or (ref #hash_prefix)".into(),
+                                ));
+                            }
+                            let target = items[1].as_sym_name().ok_or_else(|| {
+                                SyntaxError::Elaborate("ref target must be symbol".into())
+                            })?;
+                            let digest = if let Some(prefix) = target.strip_prefix('#') {
+                                let mut tmp = TermPool::new();
+                                self.store
+                                    .resolve_hash_prefix(prefix, &mut tmp)?
+                                    .map(|(h, _)| h)
+                                    .ok_or_else(|| {
+                                        SyntaxError::Elaborate(format!(
+                                            "unknown hash prefix #{prefix}"
+                                        ))
+                                    })?
+                            } else if let Some(&h) = self.current_ns.terms.get(target) {
+                                h
+                            } else {
+                                let mut tmp = TermPool::new();
+                                self.store
+                                    .resolve_name(target, &mut tmp)?
+                                    .map(|(h, _)| h)
+                                    .ok_or_else(|| {
+                                        SyntaxError::Elaborate(format!(
+                                            "unknown ref target {target}"
+                                        ))
+                                    })?
+                            };
+                            return self.pool.push_ref(digest).ok_or_else(|| {
+                                SyntaxError::Elaborate("TermPool full".into())
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -776,7 +827,69 @@ impl LatticeSession {
                             .to_string();
                         let tid = self.elaborate(&items[2])?;
                         let hash = self.store.define_name(&name, &self.pool, tid)?;
+                        self.current_ns.terms.insert(name.clone(), hash);
                         return Ok(EvalOutput::Def { name, hash });
+                    }
+                    "branch" => {
+                        if items.len() != 2 {
+                            return Err(SyntaxError::Elaborate("expected (branch name)".into()));
+                        }
+                        let name = items[1]
+                            .as_sym_name()
+                            .ok_or_else(|| {
+                                SyntaxError::Elaborate("branch name must be symbol".into())
+                            })?
+                            .to_string();
+                        if let Some(ns) = self.store.get_branch_namespace(&name)? {
+                            self.current_ns = ns;
+                        }
+                        self.current_branch = name.clone();
+                        return Ok(EvalOutput::Branch { name });
+                    }
+                    "commit" => {
+                        if items.len() != 2 {
+                            return Err(SyntaxError::Elaborate("expected (commit message)".into()));
+                        }
+                        let msg = items[1]
+                            .as_sym_name()
+                            .ok_or_else(|| {
+                                SyntaxError::Elaborate("commit message must be symbol".into())
+                            })?
+                            .to_string();
+                        let causal_hash = self.store.commit_namespace(
+                            &self.current_branch,
+                            &self.current_ns,
+                            None,
+                            &msg,
+                        )?;
+                        return Ok(EvalOutput::Commit {
+                            branch: self.current_branch.clone(),
+                            causal_hash,
+                        });
+                    }
+                    "deps" => {
+                        if items.len() != 2 {
+                            return Err(SyntaxError::Elaborate("expected (deps name)".into()));
+                        }
+                        let name = items[1]
+                            .as_sym_name()
+                            .ok_or_else(|| {
+                                SyntaxError::Elaborate("deps target must be symbol".into())
+                            })?
+                            .to_string();
+                        let hash = if let Some(&h) = self.current_ns.terms.get(&name) {
+                            h
+                        } else {
+                            let mut tmp = TermPool::new();
+                            self.store
+                                .resolve_name(&name, &mut tmp)?
+                                .map(|(h, _)| h)
+                                .ok_or_else(|| {
+                                    SyntaxError::Elaborate(format!("unknown def {name}"))
+                                })?
+                        };
+                        let deps = self.store.get_term_deps(&hash)?;
+                        return Ok(EvalOutput::Deps { name, deps });
                     }
                     "rule" => {
                         if items.len() != 4 {
@@ -941,6 +1054,10 @@ fn copy_term_into(src: &TermPool, id: u32, dst: &mut TermPool) -> u32 {
         TermNode::ConstSym { sym } => dst.push_leaf(TermNode::ConstSym { sym }).unwrap(),
         TermNode::BVar { idx } => dst.push_leaf(TermNode::BVar { idx }).unwrap(),
         TermNode::Meta { id: mid } => dst.push_leaf(TermNode::Meta { id: mid }).unwrap(),
+        TermNode::Ref { hash_idx } => dst.push_ref(src.hashes[hash_idx as usize]).unwrap(),
+        TermNode::CycleRef { member_idx } => {
+            dst.push_leaf(TermNode::CycleRef { member_idx }).unwrap()
+        }
         TermNode::Op {
             dialect,
             op,

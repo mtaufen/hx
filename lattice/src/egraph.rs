@@ -70,6 +70,8 @@ pub enum ENodeKey {
     ConstI64(i64),
     ConstSym(u32),
     BVar(u32),
+    Ref([u8; 32]),
+    CycleRef(u32),
     Op {
         dialect: u32,
         op: u32,
@@ -94,6 +96,8 @@ pub enum ENodeKind {
     ConstI64(i64),
     ConstSym(u32),
     BVar(u32),
+    Ref([u8; 32]),
+    CycleRef(u32),
     Op,
 }
 
@@ -166,6 +170,8 @@ enum FastKey {
     ConstI64(i64),
     ConstSym(u32),
     BVar(u32),
+    Ref([u8; 32]),
+    CycleRef(u32),
     Op {
         dialect: u32,
         op: u32,
@@ -397,6 +403,8 @@ impl EGraph {
             ENodeKind::ConstI64(v) => return FastKey::ConstI64(v),
             ENodeKind::ConstSym(s) => return FastKey::ConstSym(s),
             ENodeKind::BVar(i) => return FastKey::BVar(i),
+            ENodeKind::Ref(h) => return FastKey::Ref(h),
+            ENodeKind::CycleRef(c) => return FastKey::CycleRef(c),
             ENodeKind::Op => (),
         };
         let _ = kind_tag;
@@ -560,6 +568,32 @@ impl EGraph {
         self.add_node_with_term(key, tid, 0, 0, 0, Vec::new(), ENodeKind::BVar(idx))
     }
 
+    pub fn add_ref(&mut self, hash: [u8; 32]) -> ENodeId {
+        let key = FastKey::Ref(hash);
+        let tid = if let Some(&t) = self.term_intern.get(&key) {
+            t
+        } else {
+            let t = self.pool.push_ref(hash).expect("EGraph TermPool ref capacity");
+            self.term_intern.insert(key.clone(), t);
+            t
+        };
+        self.add_node_with_term(key, tid, 0, 0, 0, Vec::new(), ENodeKind::Ref(hash))
+    }
+
+    pub fn add_cycle_ref(&mut self, member_idx: u32) -> ENodeId {
+        let key = FastKey::CycleRef(member_idx);
+        let tid = self.alloc_term_leaf(key.clone(), TermNode::CycleRef { member_idx });
+        self.add_node_with_term(
+            key,
+            tid,
+            0,
+            0,
+            0,
+            Vec::new(),
+            ENodeKind::CycleRef(member_idx),
+        )
+    }
+
     pub fn add_op(&mut self, dialect: u32, op: u32, bind_mask: u32, children: &[ENodeId]) -> ENodeId {
         let n = children.len();
         if n <= 5 {
@@ -633,6 +667,8 @@ impl EGraph {
             TermNode::ConstI64 { val } => self.add_i64(val),
             TermNode::ConstSym { sym } => self.add_sym(sym),
             TermNode::BVar { idx } => self.add_bvar(idx),
+            TermNode::Ref { hash_idx } => self.add_ref(src_pool.hashes[hash_idx as usize]),
+            TermNode::CycleRef { member_idx } => self.add_cycle_ref(member_idx),
             TermNode::Meta { id: mid } => panic!("cannot add pattern Meta({}) as concrete e-node", mid),
             TermNode::Op {
                 dialect,
@@ -667,6 +703,11 @@ impl EGraph {
             TermNode::ConstI64 { val } => self.add_i64(val),
             TermNode::ConstSym { sym } => self.add_sym(sym),
             TermNode::BVar { idx } => self.add_bvar(idx),
+            TermNode::Ref { hash_idx } => {
+                let h = self.pool.hashes[hash_idx as usize];
+                self.add_ref(h)
+            }
+            TermNode::CycleRef { member_idx } => self.add_cycle_ref(member_idx),
             TermNode::Meta { id: mid } => panic!("cannot add pattern Meta({}) as concrete e-node", mid),
             TermNode::Op {
                 dialect,
@@ -1035,6 +1076,22 @@ impl EGraph {
                     }
                 }
             }
+            TermNode::Ref { hash_idx } => {
+                let target_h = pat_pool.hashes[hash_idx as usize];
+                for &nid in &self.classes[root_c as usize].nodes {
+                    if matches!(self.enodes[nid as usize].kind, ENodeKind::Ref(h) if h == target_h) {
+                        out.push((nid, env.clone()));
+                    }
+                }
+            }
+            TermNode::CycleRef { member_idx } => {
+                for &nid in &self.classes[root_c as usize].nodes {
+                    if matches!(self.enodes[nid as usize].kind, ENodeKind::CycleRef(c) if c == member_idx)
+                    {
+                        out.push((nid, env.clone()));
+                    }
+                }
+            }
             TermNode::Op {
                 dialect,
                 op,
@@ -1094,6 +1151,8 @@ impl EGraph {
             TermNode::ConstI64 { val } => self.add_i64(val),
             TermNode::ConstSym { sym } => self.add_sym(sym),
             TermNode::BVar { idx } => self.add_bvar(idx),
+            TermNode::Ref { hash_idx } => self.add_ref(pat_pool.hashes[hash_idx as usize]),
+            TermNode::CycleRef { member_idx } => self.add_cycle_ref(member_idx),
             TermNode::Op {
                 dialect,
                 op,
@@ -1349,7 +1408,7 @@ impl EGraph {
     fn enode_cost_using_class_best(&self, nid: ENodeId) -> u32 {
         let rec = &self.enodes[nid as usize];
         match rec.kind {
-            ENodeKind::ConstI64(_) | ENodeKind::ConstSym(_) | ENodeKind::BVar(_) => 1,
+            ENodeKind::ConstI64(_) | ENodeKind::ConstSym(_) | ENodeKind::BVar(_) | ENodeKind::Ref(_) | ENodeKind::CycleRef(_) => 1,
             ENodeKind::Op => {
                 let mut sum = 1u32;
                 for &cnid in &rec.orig_children {
@@ -2444,7 +2503,7 @@ impl EGraph {
                 for &nid in &self.classes[cid_u].nodes {
                     let rec = &self.enodes[nid as usize];
                     let cost = match rec.kind {
-                        ENodeKind::ConstI64(_) | ENodeKind::ConstSym(_) | ENodeKind::BVar(_) => {
+                        ENodeKind::ConstI64(_) | ENodeKind::ConstSym(_) | ENodeKind::BVar(_) | ENodeKind::Ref(_) | ENodeKind::CycleRef(_) => {
                             Some(1u32)
                         }
                         ENodeKind::Op => {
@@ -2496,7 +2555,7 @@ impl EGraph {
         let (_, chosen_nid) = best_cost[rc as usize];
         let rec = self.enodes[chosen_nid as usize].clone();
         match rec.kind {
-            ENodeKind::ConstI64(_) | ENodeKind::ConstSym(_) | ENodeKind::BVar(_) => chosen_nid,
+            ENodeKind::ConstI64(_) | ENodeKind::ConstSym(_) | ENodeKind::BVar(_) | ENodeKind::Ref(_) | ENodeKind::CycleRef(_) => chosen_nid,
             ENodeKind::Op => {
                 let mut new_children = Vec::with_capacity(rec.orig_children.len());
                 for &cnid in &rec.orig_children {
@@ -2805,6 +2864,8 @@ impl EGraph {
         db.define_attr(":eg/i64", AttrSchema::new(ValueType::Int));
         db.define_attr(":eg/sym", AttrSchema::new(ValueType::Int));
         db.define_attr(":eg/bvar", AttrSchema::new(ValueType::Int));
+        db.define_attr(":eg/ref", AttrSchema::new(ValueType::Bin));
+        db.define_attr(":eg/cycle-ref", AttrSchema::new(ValueType::Int));
         db
     }
 
@@ -2895,6 +2956,12 @@ impl EGraph {
                 }
                 ENodeKind::BVar(b) => {
                     tx.push_assert(EntityArg::Temp(tmp), ":eg/bvar", TxVal::Int(b as i64));
+                }
+                ENodeKind::Ref(h) => {
+                    tx.push_assert(EntityArg::Temp(tmp), ":eg/ref", TxVal::Bin(h.to_vec()));
+                }
+                ENodeKind::CycleRef(c) => {
+                    tx.push_assert(EntityArg::Temp(tmp), ":eg/cycle-ref", TxVal::Int(c as i64));
                 }
                 ENodeKind::Op => {
                     let tag = ((rec.dialect as i64) << 32) | (rec.op as i64);
@@ -3019,6 +3086,33 @@ impl EGraph {
                         e: SlateTerm::Var(en_v),
                         a: ":eg/bvar".into(),
                         v: SlateTerm::Const(slate::QueryVal::Int(idx as i64)),
+                    });
+                }
+                TermNode::Ref { hash_idx } => {
+                    let h = pat_pool.hashes[hash_idx as usize];
+                    let en_v = alloc_var(next_var);
+                    clauses.push(WhereClause::Pattern {
+                        e: SlateTerm::Var(en_v),
+                        a: ":eg/class".into(),
+                        v: SlateTerm::Var(cls_var),
+                    });
+                    clauses.push(WhereClause::Pattern {
+                        e: SlateTerm::Var(en_v),
+                        a: ":eg/ref".into(),
+                        v: SlateTerm::Const(slate::QueryVal::Bin(h.to_vec())),
+                    });
+                }
+                TermNode::CycleRef { member_idx } => {
+                    let en_v = alloc_var(next_var);
+                    clauses.push(WhereClause::Pattern {
+                        e: SlateTerm::Var(en_v),
+                        a: ":eg/class".into(),
+                        v: SlateTerm::Var(cls_var),
+                    });
+                    clauses.push(WhereClause::Pattern {
+                        e: SlateTerm::Var(en_v),
+                        a: ":eg/cycle-ref".into(),
+                        v: SlateTerm::Const(slate::QueryVal::Int(member_idx as i64)),
                     });
                 }
                 TermNode::Op {
@@ -3159,6 +3253,12 @@ impl EGraph {
                 }
                 ENodeKind::BVar(b) => {
                     tx.push_assert(EntityArg::Temp(tmp), ":eg/bvar", TxVal::Int(b as i64));
+                }
+                ENodeKind::Ref(h) => {
+                    tx.push_assert(EntityArg::Temp(tmp), ":eg/ref", TxVal::Bin(h.to_vec()));
+                }
+                ENodeKind::CycleRef(c) => {
+                    tx.push_assert(EntityArg::Temp(tmp), ":eg/cycle-ref", TxVal::Int(c as i64));
                 }
                 ENodeKind::Op => {
                     let tag = ((rec.dialect as i64) << 32) | (rec.op as i64);
